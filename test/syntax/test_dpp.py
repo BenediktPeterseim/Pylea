@@ -443,8 +443,8 @@ def _two_returns(a: Bool) -> Bool:
     return z
 
 
-class TestReturnedNames:
-    """What a model returned, read from its source so that an output wire can be named."""
+class TestOutputLabels:
+    """The label of each output: the first name of the variable returned there."""
 
     def test_a_returned_variable_gives_its_name(self):
         @DPP
@@ -452,29 +452,28 @@ class TestReturnedNames:
             carrier = flip(0.01)
             return carrier
 
-        assert screened._returned() == ("carrier",)
+        assert screened._output_names() == ("carrier",)
         assert screened._output_labels() == {0: "carrier"}
 
-    def test_each_element_of_a_returned_tuple_is_named(self):
+    def test_each_element_of_a_returned_tuple_is_labelled(self):
         @DPP
         def pair() -> tuple[Bool, Bool]:
             head = flip(0.5)
             tail = ~head
             return head, tail
 
-        assert pair._returned() == ("head", "tail")
+        assert pair._output_names() == ("head", "tail")
 
-    def test_a_returned_expression_has_no_name_to_show(self):
+    def test_a_returned_expression_has_no_label(self):
         @DPP
         def combined(a: Bool, b: Bool) -> Bool:
             return a & b
 
-        assert combined._returned() == (None,)
+        assert combined._output_names() == (None,)
         assert combined._output_labels() == {}
 
-    def test_a_model_with_two_return_statements_names_neither(self):
-        """Which of them ran is not a property of the source, so reading one would guess."""
-        assert DPP(_two_returns)._returned() == (None,)
+    def test_the_return_statement_that_ran_gives_the_labels(self):
+        assert DPP(_two_returns)._output_names() == ("y",)
 
     def test_a_return_inside_a_nested_function_is_not_the_model_s(self):
         @DPP
@@ -485,14 +484,9 @@ class TestReturnedNames:
             result = double(a) & a
             return result
 
-        assert outer._returned() == ("result",)
+        assert outer._output_names() == ("result",)
 
-    def test_a_model_whose_source_cannot_be_read_names_nothing(self):
-        namespace: dict = {"Bool": Bool, "DPP": DPP}
-        exec("def hidden(a: Bool) -> Bool:\n    b = ~a\n    return b\n", namespace)
-        assert DPP(namespace["hidden"])._returned() == (None,)
-
-    def test_a_returned_value_of_several_bits_is_one_named_position(self):
+    def test_a_returned_value_of_several_bits_is_one_labelled_position(self):
         from pylea import Enum
 
         class Colour(Enum):
@@ -505,27 +499,13 @@ class TestReturnedNames:
 
         assert drawn._output_labels() == {0: "shade"}
 
-    def test_a_simplified_model_keeps_the_names_of_what_it_returns(self):
+    def test_a_simplified_model_keeps_the_labels_of_what_it_returns(self):
         @DPP
         def wasteful() -> Bool:
             answer = flip(0.3) & flip(0.3)
             return answer
 
         assert wasteful.simplified()._output_labels() == {0: "answer"}
-
-    def test_simplifying_does_not_read_the_source(self, monkeypatch):
-        @DPP
-        def wasteful() -> Bool:
-            answer = flip(0.3) & flip(0.3)
-            return answer
-
-        import pylea.syntax.dpp as module
-        read, original = [], module.getsource
-        monkeypatch.setattr(module, "getsource", lambda f: read.append(f) or original(f))
-        simplified = wasteful.simplified()
-        assert read == []
-        assert simplified._output_labels() == {0: "answer"}
-        assert len(read) == 1
 
 
 def test_a_dpp_calling_itself_is_refused_with_its_name():
@@ -903,11 +883,11 @@ class TestPrinting:
 
         lines = str(screened).splitlines()
         assert lines[:3] == ["@DPP", "def screened(today: Weather) -> Bool:",
-                             "    w2 = flip(0.0001)"]
-        assert lines[3] == "    w3, w4 = test(w2)"
+                             "    ill = flip(0.0001)"]
+        assert lines[3] == "    positive, _healthy = test(ill)"
         assert lines[4] == "    w5 = snow"                    # a constant by its value
         assert lines[5] == "    w7 = EQ_Weather(today, w5)"   # a variable of two bits
-        assert lines[6:] == ["    w8 = w3 | w7", "    observe(w8)", "    return w2"]
+        assert lines[6:] == ["    w8 = positive | w7", "    observe(w8)", "    return ill"]
 
     def test_a_single_bit_of_a_wider_variable_is_written_with_its_position(self):
         from pylea import UInt

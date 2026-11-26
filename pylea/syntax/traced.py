@@ -3,12 +3,14 @@
 Tracing a definition runs its function once, over one variable per input, and records each
 step the function takes.  `Traced` holds the part of this that does not depend on what the
 steps are recorded into: reading the input types from the signature of the function,
-making the definition the active one while the function runs, and checking what it returns
-against its return annotation.  `pylea.syntax.dpp.DPP` is the subclass that records the
-steps into the intermediate representation of `pylea.ir`, through three methods:
-`Traced._accepts` says which types its variables may have, `Traced._begin_tracing` makes
-the input variables before the function runs, and `Traced._end_tracing` completes the
-record once it has returned.
+making the definition the active one while the function runs, reading the names of its
+variables when it returns (`pylea.syntax.names`), and checking what it returns against its
+return annotation.  `pylea.syntax.dpp.DPP` is the subclass that records the steps into
+the intermediate representation of `pylea.ir`, through four methods: `Traced._accepts`
+says which types its variables may have, `Traced._begin_tracing` makes the input variables
+before the function runs, `Traced._end_tracing` completes the record once it has returned,
+and `Traced._call_producing` says which call of another definition computes a variable,
+which is where a name continues after ``/``.
 
 The definition being traced is kept per thread and per asyncio task, and
 `active_definition` returns it.  A definition traced while another one is, such as a helper
@@ -18,11 +20,12 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from inspect import Parameter
-from typing import Any, Callable, ClassVar, cast, get_args, get_origin
+from typing import Any, Callable, ClassVar, NamedTuple, get_args, get_origin
 import contextvars
 import inspect
 import sys
 
+from pylea.syntax import names as _names
 from pylea.syntax.variable import DataType, Variable, reads_as
 
 
@@ -162,6 +165,11 @@ class Traced(ABC):
         """Nothing, having completed the record of the steps once the function has returned
         and the output variables are set."""
 
+    @abstractmethod
+    def _call_producing(self, x: Variable) -> tuple[int, Traced] | None:
+        """The position of the step of this definition that calls another definition and
+        computes `x`, and the definition it calls; `None` where `x` is computed otherwise."""
+
     def _trace(self, function: Callable[..., Any], name: str | None,
                scope: Mapping[str, Any]) -> None:
         """Nothing, having made this definition, called `name`, by running `function`.
@@ -195,10 +203,9 @@ class Traced(ABC):
             # Set before the function runs: a call of this definition inside its own body
             # reads its input types before the call is refused.
             inputs = self.__input_variables = self._begin_tracing(input_types)
-            # The tracer passes variables whatever the declared parameter types are, so the
-            # call deliberately escapes the signature.
-            call = cast(Callable[..., Any], function)
-            outputs = self._outputs_of(call(*inputs) if unpacked else call(inputs))
+            result, values = _names.call_reading(function, inputs if unpacked else (inputs,))
+            self.__names = {} if values is None else _names.table(values, self._owns)
+            outputs = self._outputs_of(result)
             self._check_returned(outputs, returned)
             self.__output_variables = outputs
             self._end_tracing()
@@ -212,6 +219,9 @@ class Traced(ABC):
         self.__parameter_names = parameter_names
         self.__input_variables: tuple[Variable, ...] = ()
         self.__output_variables: tuple[Variable, ...] | None = None
+        # Every name of a variable of this definition, read when its function returned;
+        # `None` for a definition not traced from a function.
+        self.__names: dict[str, Variable] | None = None
 
     def _complete(self, inputs: tuple[Variable, ...], outputs: tuple[Variable, ...]) -> None:
         """Nothing, having set the input and output variables; no variable of the definition
@@ -287,6 +297,10 @@ class Traced(ABC):
                                 f"{self._accepted_types}{hint}")
             types.append(t)
         return tuple(types)
+
+    def _owns(self, x) -> bool:
+        """Whether `x` is a variable of this definition."""
+        return self._accepts(type(x)) and x.to_be_used_within() is self
 
     def _outputs_of(self, result) -> tuple[Variable, ...]:
         """The output variables of `result`, what the function returned: a tuple of
@@ -413,3 +427,82 @@ class Traced(ABC):
     def output_types(self) -> tuple[DataType, ...]:
         """The type of each output, in order."""
         return tuple(type(x) for x in self.output_variables())
+
+    def names(self) -> dict[str, DataType]:
+        """Every name of a variable of this definition, with the type of the variable.
+
+        The names are those `pylea.syntax.names` describes, in the order of the
+        identifiers of the function and of the elements within each.  The name of a
+        variable computed by a call of another definition is followed by the names it
+        leads to inside the call:
+
+            >>> from pylea import DPP, Bool, flip
+            >>> @DPP
+            ... def pump() -> Bool:
+            ...     motor = flip(0.01)
+            ...     seal = flip(0.002)
+            ...     return motor | seal
+            >>> @DPP
+            ... def cooling() -> Bool:
+            ...     pumps = [pump(), pump()]
+            ...     return pumps[0] & pumps[1]
+            >>> list(cooling.names())
+            ['pumps[0]', 'pumps[0]/motor', 'pumps[0]/seal',
+             'pumps[1]', 'pumps[1]/motor', 'pumps[1]/seal']
+
+        Raises `ValueError` for a definition not traced from a function, such as the
+        result of `pylea.syntax.dpp.DPP.simplified`, whose variables have no names.
+        """
+        listed: dict[str, DataType] = {}
+        for name, x in self._named_variables().items():
+            listed[name] = type(x)
+            call = self._call_producing(x)
+            if call is not None and call[1].__names is not None:
+                listed.update((f"{name}/{inner}", t) for inner, t in call[1].names().items())
+        return listed
+
+    def _named_variables(self) -> dict[str, Variable]:
+        """Every name of a variable of this definition, not through calls, with the
+        variable; `ValueError` for a definition not traced from a function."""
+        if self.__names is None:
+            raise ValueError(f"{self.__name} was made from a program rather than traced "
+                             "from a function, so its variables have no names")
+        return self.__names
+
+    def _variable_named(self, name: str) -> Named:
+        """The variable `name` names, with the calls leading to it.
+
+        Raises `ValueError` where `name` is not a name, names no variable, or enters a call
+        through a variable that no call computes, and for a definition on the way that was
+        not traced from a function.
+        """
+        segments = _names.parsed(name)
+        definition: Traced = self
+        calls: list[tuple[Traced, int]] = []
+        for i, segment in enumerate(segments):
+            where = (definition.__name if i == 0 else
+                     f"{definition.__name}, called as {'/'.join(segments[:i])!r} in "
+                     f"{self.__name}")
+            known = definition._named_variables()
+            x = known.get(segment)
+            if x is None:
+                raise _names.unknown(segment, where, known)
+            if i == len(segments) - 1:
+                return Named(tuple(calls), definition, x)
+            call = definition._call_producing(x)
+            if call is None:
+                raise ValueError(
+                    f"{'/'.join(segments[:i + 1])!r} in {self.__name} is not computed by a "
+                    f"call of another definition, so {name!r} names nothing inside one")
+            calls.append((definition, call[0]))
+            definition = call[1]
+        raise AssertionError("a name has at least one segment")
+
+
+class Named(NamedTuple):
+    """The variable a name names, in the definition that has it, and the calls leading
+    there: for each definition on the way, the position of the step that calls the next."""
+
+    calls: tuple[tuple[Traced, int], ...]
+    definition: Traced
+    variable: Variable

@@ -33,17 +33,17 @@ the DPP compiled for the exact engine.  `DPP.diagram` draws the traced definitio
 DPP lists its main definition, one line per assignment, and its `repr` gives its signature.
 
 The part of tracing that does not depend on the IR, reading the signature of the function,
-holding the definition being traced and checking what the function returns, is
-`pylea.syntax.traced.Traced`, which `DPP` extends.
+holding the definition being traced, checking what the function returns and reading the
+names of its variables, is `pylea.syntax.traced.Traced`, which `DPP` extends.
 
 Tracing also records the name each call was made through: that of every DPP, table and
 other matrix called, and the value of every constant.  A diagram labels its boxes with these, and the
 listing writes them.  They are held here rather than on `pylea.ir.program.Program`
 because a name is no part of the semantics and no compilation step carries one.
 
-The variables at the interface are named too: an input from the parameter it stands for,
-and an output from the source of the return statement, where what was returned was a
-variable rather than an expression.
+A variable has names too, described in `pylea.syntax.names`: the identifiers it is bound
+to when the function returns.  The listing labels a variable with the first of its names,
+and an input with its parameter, as diagrams of the interface do.
 
 A variable may be of any width.  A constant or a uniform draw wider than 8 bits is
 recorded one bit at a time, since one assignment of ``w`` bits is a tensor of ``2**w``
@@ -55,11 +55,8 @@ from __future__ import annotations
 from typing import Any, Callable, Iterable, Literal, NamedTuple, TypeVar, overload
 from abc import ABC, abstractmethod
 from collections.abc import Iterable as _IterableABC
-import ast
 import numbers
 import sys
-import textwrap
-from inspect import getsource
 from pylea.syntax.variable import DataType, Variable, as_variable, is_bool
 from pylea.syntax.traced import Traced, active_definition
 from pylea.syntax.compiled import Compiled, DEFAULT_KAPPA, check_compile_options
@@ -94,58 +91,6 @@ def _is_variable_type(value) -> bool:
 def _shown(f: ProbabilisticCallable) -> str:
     """What a message calls `f`: what it is written as, where that differs from its name."""
     return getattr(f, "label", None) or f.name()
-
-
-def _returned_names(function, count: int) -> tuple[str | None, ...]:
-    """The identifier each of `count` returned values was written as, where it was one.
-
-    Read from the source of `function`.  A returned expression has no name to show, and a
-    function with more than one return statement has no single statement to read, since
-    which of them ran is not a property of the source; either way the position is left
-    unnamed.  Nothing is named where the source cannot be reached, as for a function
-    defined in a shell.
-
-        >>> def one(a):
-        ...     b = a
-        ...     return b
-        >>> def two(a):
-        ...     return a & a
-        >>> _returned_names(one, 1), _returned_names(two, 1)
-        (('b',), (None,))
-    """
-    blank: tuple[str | None, ...] = (None,) * count
-    try:
-        tree = ast.parse(textwrap.dedent(getsource(function)))
-    except (OSError, TypeError, SyntaxError, IndentationError):
-        return blank
-    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return blank
-
-    returns = [node for node in _own_returns(tree.body[0]) if node.value is not None]
-    if len(returns) != 1:
-        return blank
-    value = returns[0].value
-    parts = value.elts if isinstance(value, ast.Tuple) else [value]
-    if len(parts) != count:
-        return blank
-    return tuple(p.id if isinstance(p, ast.Name) else None for p in parts)
-
-
-def _own_returns(function_node) -> list:
-    """The return statements of `function_node` itself, not those of a function inside it."""
-    found = []
-
-    def visit(node) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda,
-                                  ast.ClassDef)):
-                continue
-            if isinstance(child, ast.Return):
-                found.append(child)
-            visit(child)
-
-    visit(function_node)
-    return found
 
 
 class _Assembly(NamedTuple):
@@ -217,19 +162,25 @@ def _variable_labels(names, variables) -> dict[int, str]:
 class _VariableNames:
     """How `DPP.__str__` writes the variables of one body.
 
-    An input is written by its parameter name where it has one; any other variable as
-    ``w`` and its first wire.  A variable of several bits is a group of wires, taken from
-    the inputs and then from `groups`, the first group holding a wire keeping it; a run of
-    wires equal to a group is written as one name, and a single wire of it as the name
-    and its position.
+    An input is written by its parameter name where it has one, another variable by its
+    label, and a variable without either as ``w`` and its first wire.  A variable of
+    several bits is a group of wires, taken from the inputs, then from the variables with
+    labels, the wider first, and then from `groups`, the first group holding a wire
+    keeping it; a run of wires equal to a group is written as one name, and a single wire
+    of it as the name and its position.  A label already written for other wires is not
+    used again.
     """
 
-    def __init__(self, groups, inputs, labels: dict[int, str]) -> None:
+    def __init__(self, groups, inputs, input_labels: dict[int, str],
+                 labels: dict[tuple[int, ...], str]) -> None:
         self._group_of: dict[int, tuple[int, ...]] = {}
         self._name: dict[tuple[int, ...], str] = {}
         self._bit: dict[int, str] = {}
+        self._used: set[str] = set()
         for i, x in enumerate(inputs):
-            self._add(tuple(b.wire for b in x.bits()), labels.get(i))
+            self._add(tuple(b.wire for b in x.bits()), input_labels.get(i))
+        for wires, label in sorted(labels.items(), key=lambda item: -len(item[0])):
+            self._add(wires, label)
         for g in groups:
             self._add(tuple(g), None)
 
@@ -237,7 +188,10 @@ class _VariableNames:
         if (not wires or len(set(wires)) != len(wires)
                 or any(w in self._group_of or w in self._bit for w in wires)):
             return
+        if name in self._used:
+            name = None
         name = name or f"w{wires[0]}"
+        self._used.add(name)
         if len(wires) == 1:
             self._bit[wires[0]] = name
             return
@@ -502,10 +456,13 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             del caller
         self.__traced = True
         self.__assembly: _Assembly | None = None
-        # Read from the source only if a diagram asks for it, since most DPPs are never
-        # drawn.
-        self.__defining_function = defining_function
-        self.__output_names: tuple[str | None, ...] | None = None
+        # The label of each output, for a DPP made from a program; a traced DPP takes its
+        # labels from its names.
+        self.__output_names: tuple[str | None, ...] = ()
+        # Each variable's wires with its label, and the step producing each wire, made the
+        # first time they are asked for.
+        self.__labels: dict[tuple[int, ...], str] | None = None
+        self.__producers: dict[int, int] | None = None
         self.__compiled: dict = {}
         self.__simplified: DPP | None = None
         self.__is_discardable: bool | None = None
@@ -569,13 +526,13 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
     def _from_program(cls, program: Program, input_types: tuple[DataType, ...],
                       output_types: tuple[DataType, ...], name: str,
                       parameter_names: tuple[str, ...] = (),
-                      defining_function=None) -> DPP:
+                      output_names: tuple[str | None, ...] = ()) -> DPP:
         """A `DPP` standing for `program`, with the given interface and name.
 
         For a `Program` that was not traced from a function, which is what `simplified`
         returns.  The root body must carry one wire per bit the types declare, and
-        `ValueError` says so where it does not.  The outputs are named from the source of
-        `defining_function`, as those of a traced DPP are; without one, none is named.
+        `ValueError` says so where it does not.  `output_names` labels the outputs, by
+        position; its variables have no names.
 
         The variables are made between `_declare` and `_complete`, since `Bool` refuses a
         definition that is complete.  None of the state tracing needs is set up: a DPP
@@ -612,8 +569,9 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             tuple(b.wire for b in x.bits())
             for x in self.input_variables() + self.output_variables()
             if len(x.bits()) > 1)})
-        self.__defining_function = defining_function
-        self.__output_names = None
+        self.__output_names = output_names
+        self.__labels = {}
+        self.__producers = {}
         self.__compiled = {}
         self.__simplified = None
         self.__is_discardable = None
@@ -653,6 +611,26 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         """The DPPs this definition calls directly, in the order of their first calls; `()`
         for a DPP made from a program, whose callees are part of that program."""
         return self.__callees
+
+    def _call_producing(self: DPP, x: Variable) -> tuple[int, DPP] | None:
+        """The position in the main definition of the call of another DPP computing every
+        bit of `x`, and that DPP; `None` where no one call computes them all, as for an
+        input or a variable a primitive computes.  A `Primitive` with a `source` is a call
+        of its source."""
+        root = self.__root
+        assert root is not None
+        if self.__producers is None:
+            self.__producers = {w: j for j, op in enumerate(root.ops) for w in op.outs}
+        steps = {self.__producers.get(b.wire) for b in x.bits()}
+        if len(steps) != 1:
+            return None
+        (j,) = steps
+        if j is None:
+            return None
+        callee = root.ops[j].callee
+        if isinstance(callee, _Prim):
+            return None
+        return j, self.__callees[callee]
 
     def _assembled(self: DPP) -> _Assembly:
         """This DPP's program and labels, made by `_assemble` on first use.
@@ -899,10 +877,11 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
     def __str__(self: DPP) -> str:
         """The main definition of this DPP as a listing, one line per assignment.
 
-        An input is written by its parameter name and any other variable as ``w`` followed
-        by a number.  A call of another DPP or of a table is written with the name it was
-        called by, and a constant by its value.  A variable of several bits is one name,
-        and a single bit of it is written with its position, as in ``w4[0]``.
+        An input is written by its parameter name, a variable with a name by the first of
+        its names (`pylea.syntax.traced.Traced.names`), and any other variable as ``w``
+        followed by a number.  A call of another DPP or of a table is written with the
+        name it was called by, and a constant by its value.  A variable of several bits is
+        one name, and a single bit of it is written with its position, as in ``w4[0]``.
 
             >>> from pylea import flip, observe
             >>> @DPP
@@ -922,10 +901,10 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             >>> print(screened)
             @DPP
             def screened() -> Bool:
-                w0 = flip(0.01)
-                w1 = test(w0)
+                ill = flip(0.01)
+                w1 = test(ill)
                 observe(w1)
-                return w0
+                return ill
 
         The listing is of the definition as it was traced; `simplified` gives the DPP
         that simplification makes of it, which prints the same way.
@@ -935,7 +914,8 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         body = program.main
         op_names = assembly.op_names.get(program.root, {})
         named = _VariableNames(assembly.wire_groups.get(program.root, ()),
-                               self.input_variables(), self._input_labels())
+                               self.input_variables(), self._input_labels(),
+                               self._labels())
 
         # Constants and uniform draws recorded one bit at a time are one line.
         joined: dict[int, tuple[int, ...]] = {}
@@ -1209,7 +1189,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
 
             self.__simplified = DPP._from_program(
                 simplify(self.program()), self.input_types(), self.output_types(),
-                self.name(), self.parameter_names(), self.__defining_function)
+                self.name(), self.parameter_names(), self._output_names())
         return self.__simplified
 
     def diagram(self: DPP, **kwargs):
@@ -1286,28 +1266,40 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
 
         supplied = dict(
             input_names=_variable_labels(self.parameter_names(), self.input_variables()),
-            output_names=_variable_labels(self._returned(), self.output_variables()),
+            output_names=_variable_labels(self._output_names(), self.output_variables()),
             input_widths=tuple(t.nbits() for t in self.input_types()),
             output_widths=tuple(t.nbits() for t in self.output_types()),
             title=self.name())
         return dependency_graph_of(self.program(), **_overridden(supplied, kwargs))
 
-    def _returned(self: DPP) -> tuple[str | None, ...]:
-        """What each returned value was written as, read from the source the first time."""
-        if self.__output_names is None:
-            self.__output_names = _returned_names(self.__defining_function,
-                                                  len(self.output_variables()))
-        return self.__output_names
+    def _labels(self: DPP) -> dict[tuple[int, ...], str]:
+        """The label of each variable with a name, keyed by its wires: the first of its
+        names, in the order `pylea.syntax.traced.Traced.names` lists them.  Empty for a
+        DPP made from a program."""
+        if self.__labels is None:
+            labels: dict[tuple[int, ...], str] = {}
+            for name, x in self._named_variables().items():
+                labels.setdefault(tuple(b.wire for b in x.bits()), name)
+            self.__labels = labels
+        return self.__labels
+
+    def _output_names(self: DPP) -> tuple[str | None, ...]:
+        """The label of each output, by position, or `None` for an output without one."""
+        if not self.__traced:
+            return self.__output_names
+        labels = self._labels()
+        return tuple(labels.get(tuple(b.wire for b in x.bits()))
+                     for x in self.output_variables())
 
     def _output_labels(self: DPP) -> dict[int, str]:
-        """A name for each output position, where the DPP returned a variable rather
-        than an expression.
+        """A label for each output position, where the variable returned there has a
+        name.
 
         Keyed by position among the output variables, a value of several bits being one
         position.  An output returning the same variable twice is two positions and so
         two labels.
         """
-        return _interface_labels(self._returned(), self.output_variables())
+        return _interface_labels(self._output_names(), self.output_variables())
 
     def _input_labels(self: DPP) -> dict[int, str]:
         """A name for each input position, taken from the parameter whose value it
