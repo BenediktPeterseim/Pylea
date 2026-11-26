@@ -495,6 +495,10 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         # The wires of each variable of more than one bit, which a diagram draws as one
         # dot.  Like the names, no part of the semantics.
         self.__own_groups: list[tuple[int, ...]] = []
+        # The steps that call another DPP, as opposed to an operation of the language
+        # computed by a circuit, which is recorded as a call of that circuit's body too.
+        # A name continues after `/` into the first kind only.
+        self.__program_calls: set[int] = set()
 
         inputs = tuple(
             t.make(*(
@@ -564,6 +568,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
 
         self.__root = body
         self.__callees = ()
+        self.__program_calls = set()
         self.__traced = False
         self.__assembly = _Assembly(program, {}, {}, {}, {program.root: tuple(
             tuple(b.wire for b in x.bits())
@@ -614,9 +619,10 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
 
     def _call_producing(self: DPP, x: Variable) -> tuple[int, DPP] | None:
         """The position in the main definition of the call of another DPP computing every
-        bit of `x`, and that DPP; `None` where no one call computes them all, as for an
-        input or a variable a primitive computes.  A `Primitive` with a `source` is a call
-        of its source."""
+        bit of `x`, and that DPP; `None` where no one call of a DPP computes them all, as
+        for an input or a variable an operation of the language computes.  A `Primitive`
+        is an operation even where a circuit of its own computes it, as for ``==``, ``+``
+        and `at_least`."""
         root = self.__root
         assert root is not None
         if self.__producers is None:
@@ -625,11 +631,10 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         if len(steps) != 1:
             return None
         (j,) = steps
-        if j is None:
+        if j not in self.__program_calls:
             return None
         callee = root.ops[j].callee
-        if isinstance(callee, _Prim):
-            return None
+        assert not isinstance(callee, _Prim)
         return j, self.__callees[callee]
 
     def _assembled(self: DPP) -> _Assembly:
@@ -989,6 +994,8 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         callee = active._resolve(f)
         first = len(active.__builder.ops)
         wires = active._emit(callee, tuple(b.wire for x in args for b in x.bits()))
+        if isinstance(f, DPP):
+            active.__program_calls.add(first)
         if not isinstance(callee, _Prim) or callee.tag in (_Tag.MATRIX, _Tag.CONST):
             # A matrix is opaque, and a constant holds the bit pattern rather than the value
             # of the type it belongs to.  A called body may be shared by callables of other
@@ -1341,10 +1348,12 @@ class Primitive(ProbabilisticCallable):
         0.25
 
     Exactly one of `prim` and `source` is given, and `ValueError` is raised otherwise.
-    `prim` is the matrix this callable stands for.  `source` is a DPP whose interface is
-    retyped while its circuit is kept, as for the comparators of
-    `pylea.syntax.comparison`.  `label` is what a diagram writes in the box, where the name
-    is not what a reader wants to see.
+    `prim` is the matrix this callable stands for.  `source` is a DPP whose circuit is kept
+    where its matrix would be large, with its interface retyped, as for the comparators of
+    `pylea.syntax.comparison`, the adder of `pylea.syntax.integer.UInt` and `at_least`.
+    Either way the callable is one operation of the language: a name does not continue
+    into it (`pylea.syntax.names`).  `label` is what a diagram writes in the box, where the
+    name is not what a reader wants to see.
     """
 
     def __init__(
@@ -1693,8 +1702,10 @@ def at_least(k: int, *xs: Bool | bool | Iterable[Bool | bool]) -> Bool:
     would take ``C(n, k)`` terms.  `k` must be an integer; `TypeError` otherwise.  Must be
     called inside an active `DPP` definition.
 
-    Each call builds a fresh inner DPP.  Structurally equal gates merge in the program of
-    the enclosing DPP, so repeated calls do not grow it.
+    Each call builds the gate as a DPP of its own, called as one operation, as ``==`` and
+    ``+`` are, so that a name stops at its result (`pylea.syntax.names`).  Structurally
+    equal gates merge in the program of the enclosing DPP, so repeated calls do not grow
+    it.
     """
     if not isinstance(k, numbers.Integral) or is_bool(k):
         raise TypeError(f"at_least: k must be an integer; got {k!r}")
@@ -1720,7 +1731,9 @@ def at_least(k: int, *xs: Bool | bool | Iterable[Bool | bool]) -> Bool:
             cs = new_cs
         return cs[k - 1]
 
-    return DPP(_gate, name=f"at_least({k})")(*xs)
+    gate = DPP(_gate, name=f"at_least({k})")
+    return Primitive(input_types=(Bool,) * n, output_types=(Bool,), name=gate.name(),
+                     source=gate)(*xs)  # type: ignore[return-value]
 
 
 _AND_ = Primitive(

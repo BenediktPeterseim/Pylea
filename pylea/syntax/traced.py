@@ -168,7 +168,8 @@ class Traced(ABC):
     @abstractmethod
     def _call_producing(self, x: Variable) -> tuple[int, Traced] | None:
         """The position of the step of this definition that calls another definition and
-        computes `x`, and the definition it calls; `None` where `x` is computed otherwise."""
+        computes `x`, and the definition it calls; `None` where `x` is an input or an
+        operation of the language computes it, whatever computes the operation."""
 
     def _trace(self, function: Callable[..., Any], name: str | None,
                scope: Mapping[str, Any]) -> None:
@@ -428,13 +429,15 @@ class Traced(ABC):
         """The type of each output, in order."""
         return tuple(type(x) for x in self.output_variables())
 
-    def names(self) -> dict[str, DataType]:
-        """Every name of a variable of this definition, with the type of the variable.
+    def names(self, inside: str | None = None) -> dict[str, DataType]:
+        """Every name of a variable of this definition, with the type of the variable; or,
+        given the name `inside` of a variable a call computes, every name inside that call.
 
         The names are those `pylea.syntax.names` describes, in the order of the
-        identifiers of the function and of the elements within each.  The name of a
-        variable computed by a call of another definition is followed by the names it
-        leads to inside the call:
+        identifiers of the function and of the elements within each.  The names inside a
+        call are listed only when asked for, one call at a time, since a definition calling
+        others that call others again has a number of such names growing exponentially
+        with the depth of the calls:
 
             >>> from pylea import DPP, Bool, flip
             >>> @DPP
@@ -447,19 +450,25 @@ class Traced(ABC):
             ...     pumps = [pump(), pump()]
             ...     return pumps[0] & pumps[1]
             >>> list(cooling.names())
-            ['pumps[0]', 'pumps[0]/motor', 'pumps[0]/seal',
-             'pumps[1]', 'pumps[1]/motor', 'pumps[1]/seal']
+            ['pumps[0]', 'pumps[1]']
+            >>> list(cooling.names("pumps[1]"))
+            ['pumps[1]/motor', 'pumps[1]/seal']
 
-        Raises `ValueError` for a definition not traced from a function, such as the
-        result of `pylea.syntax.dpp.DPP.simplified`, whose variables have no names.
+        Raises `ValueError` where `inside` names no variable, or one that no call of
+        another definition computes, such as one an operation of the language computes:
+        a call of `pylea.syntax.dpp.at_least`, or ``x == y``, has no names inside.  Raises
+        `ValueError` for a definition not traced from a function, such as the result of
+        `pylea.syntax.dpp.DPP.simplified`, whose variables have no names.
         """
-        listed: dict[str, DataType] = {}
-        for name, x in self._named_variables().items():
-            listed[name] = type(x)
-            call = self._call_producing(x)
-            if call is not None and call[1].__names is not None:
-                listed.update((f"{name}/{inner}", t) for inner, t in call[1].names().items())
-        return listed
+        if inside is None:
+            return {name: type(x) for name, x in self._named_variables().items()}
+        found = self._variable_named(inside)
+        call = found.definition._call_producing(found.variable)
+        prefix = "/".join(_names.parsed(inside))
+        if call is None:
+            raise ValueError(_not_a_call(prefix, self.__name, f"{prefix}/..."))
+        return {f"{prefix}/{name}": type(x)
+                for name, x in call[1]._named_variables().items()}
 
     def _named_variables(self) -> dict[str, Variable]:
         """Every name of a variable of this definition, not through calls, with the
@@ -491,12 +500,19 @@ class Traced(ABC):
                 return Named(tuple(calls), definition, x)
             call = definition._call_producing(x)
             if call is None:
-                raise ValueError(
-                    f"{'/'.join(segments[:i + 1])!r} in {self.__name} is not computed by a "
-                    f"call of another definition, so {name!r} names nothing inside one")
+                raise ValueError(_not_a_call("/".join(segments[:i + 1]), self.__name,
+                                             name))
             calls.append((definition, call[0]))
             definition = call[1]
         raise AssertionError("a name has at least one segment")
+
+
+def _not_a_call(prefix: str, where: str, name: str) -> str:
+    """The message for a name `name` entering `prefix` in `where`, which no call of another
+    definition computes."""
+    return (f"{prefix!r} in {where} is not computed by a call of another definition, so "
+            f"{name!r} names nothing inside one; an input, or a variable an operation of "
+            "the language computes, such as &, == or at_least, has no names inside")
 
 
 class Named(NamedTuple):

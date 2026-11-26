@@ -9,16 +9,22 @@ one.  A name reaches into elements, fields and calls:
 `v` is an identifier of the function, bound to its last value.  ``a[k]`` is an element of
 a list, tuple or dict, `k` being a position, or a key written as a Python literal.
 ``a.field`` is a field of a named tuple, which has its position as a name too.  ``a/v`` is
-the variable `v` of the definition called to compute `a`.  A value that exists only inside
-an expression has no name, and a variable bound to two identifiers has two names.  An
-input has the name of its parameter, unless the function binds the parameter to another
-value.  Examples:
+the variable `v` of the definition called to compute `a`: a function written with
+`@DPP`.  An operation of the language, such as ``&``, ``==``, ``+`` or
+`pylea.syntax.dpp.at_least`, is not such a call and has no names inside, whether a matrix
+or a circuit of its own computes it.  A value that exists only inside an expression has no
+name, and a variable bound to two identifiers has two names.  An input has the name of its
+parameter, unless the function binds the parameter to another value.  Examples:
 
     power    sensors[1]    be['AFW-MDP-FR-B']    pumps.a    hpi_a/fts    plant/ac_a/dg
 
 Names are no part of the semantics: two DPPs with the same semantics may be built from
 different variables.  They say which variable of a DPP a transformation of the DPP acts
-on, and they label variables in listings and diagrams.
+on, and they label variables in listings and diagrams.  A definition called many times
+holds the variables of its function once per call, and a name through calls says which
+call is meant, as ``pumps[0]/motor`` and ``pumps[1]/motor`` do.  Each definition keeps
+the names of its own variables only, once, and a name through calls is looked up one
+definition per segment, so neither grows with the number of calls.
 
 The values of the identifiers are read when the function returns, through
 `sys.monitoring`, the interface for tools that observe execution, with an event set on the

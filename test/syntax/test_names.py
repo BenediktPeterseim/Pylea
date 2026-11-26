@@ -5,7 +5,7 @@ from collections import namedtuple
 
 import pytest
 
-from pylea import DPP, Bool, Enum, flip, observe
+from pylea import DPP, Bool, Enum, at_least, flip, observe
 from pylea.syntax import names
 
 
@@ -110,7 +110,8 @@ def test_a_path_through_a_call_reaches_the_callees_variables():
     found = plant._variable_named("b/motor")
     assert found.definition is pump
     assert [(d.name(), position) for d, position in found.calls] == [("plant", 1)]
-    assert "a/motor" in plant.names() and "b/motor" in plant.names()
+    assert list(plant.names()) == ["a", "b"]
+    assert list(plant.names("b")) == ["b/motor"]
 
 
 def test_both_results_of_an_unpacked_call_enter_the_same_call():
@@ -138,17 +139,53 @@ def test_a_path_through_a_primitive_result_raises():
         gate._variable_named("both/x")
 
 
-def test_a_path_through_a_retyped_call_enters_its_source():
+def test_a_name_does_not_enter_an_operation_computed_by_a_circuit():
     class Weather(Enum):
         elements = ("dry", "rain", "snow")
 
     @DPP
-    def snowing() -> Bool:
+    def plant() -> Bool:
+        a, b, c = flip(0.1), flip(0.1), flip(0.1)
+        vote = at_least(2, [a, b, c])
         today = Weather.uniform()
         snow = today == "snow"
-        return snow
+        return vote | snow
 
-    assert snowing._call_producing(_named(snowing, "snow")) is not None
+    assert list(plant.names()) == ["a", "b", "c", "vote", "today", "snow"]
+    for name in ("vote", "snow"):
+        with pytest.raises(ValueError, match=f"'{name}' in plant is not computed by a call"):
+            plant.names(name)
+    with pytest.raises(ValueError, match="an operation of the language"):
+        plant._variable_named("vote/cs[0]")
+
+
+def test_listing_names_reads_only_the_definition_asked_about(monkeypatch):
+    def chain(depth: int):
+        @DPP
+        def level0() -> Bool:
+            event = flip(0.1)
+            return event
+        below = level0
+        for d in range(1, depth + 1):
+            def make(below):
+                def level() -> Bool:
+                    left = below()
+                    right = below()
+                    return left | right
+                return DPP(level, name=f"level{d}")
+            below = make(below)
+        return below
+
+    top = chain(20)                     # 2**20 variables `event` once unfolded
+    read: list = []
+    original = DPP._named_variables
+    monkeypatch.setattr(DPP, "_named_variables",
+                        lambda self: read.append(self) or original(self))
+    assert list(top.names()) == ["left", "right"]
+    assert read == [top]
+    deep = "/".join(["right"] * 20)
+    assert list(top.names(deep)) == [f"{deep}/event"]
+    assert len(read) == 1 + 21          # the listed definition, then one per segment
 
 
 def test_the_variables_of_a_simplified_dpp_have_no_names():
@@ -169,6 +206,8 @@ def test_the_variables_of_a_simplified_dpp_have_no_names():
     assert list(caller.names()) == ["result"]
     with pytest.raises(ValueError, match="made from a program rather than traced"):
         caller._variable_named("result/heads")
+    with pytest.raises(ValueError, match="made from a program rather than traced"):
+        caller.names("result")
 
 
 def test_an_unknown_name_raises_with_the_closest_ones():
@@ -195,8 +234,7 @@ def test_names_are_read_in_nested_definitions():
         return level
 
     top = chain(2)
-    assert "below/below/here" in top.names()
-    assert "below/below/below" in top.names()
+    assert list(top.names("below/below")) == ["below/below/here", "below/below/below"]
 
 
 def test_names_are_read_for_a_function_without_source():
@@ -265,7 +303,8 @@ def test_names_are_read_through_a_profiling_hook_where_other_tools_hold_both_ids
     finally:
         sys.setprofile(previous)
 
-    assert list(profiled.names()) == ["first", "result", "result/second"]
+    assert list(profiled.names()) == ["first", "result"]
+    assert list(profiled.names("result")) == ["result/second"]
     assert "return" in events, "the profiling hook set before saw no event"
     assert after is hook
 
