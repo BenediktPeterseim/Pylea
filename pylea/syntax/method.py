@@ -26,9 +26,10 @@ with its accuracy options:
     under an explicit ``"auto"`` the options are allowed and reach the exact engine
     only, which the portfolio algorithm may or may not run.
 
-`query_target` checks that what a query is given is a DPP it can answer, and
-`refuse_wide_output` that its output has at most `MAX_OUTPUT_BITS` bits where the query
-builds one value per bit pattern of the output.
+`query_target` checks that what a query is given is a DPP it can answer, `at_values`
+fixes the inputs of a DPP to the values the query is given, one per input, and
+`refuse_wide_output` checks that the output has at most `MAX_OUTPUT_BITS` bits where the
+query builds one value per bit pattern of the output.
 
 `scalar_query` is the one dispatch every scalar entry point runs: the exact value in
 this process or, under `max_time`, in the killable subprocess; the portfolio algorithm
@@ -72,13 +73,12 @@ _EXACT_ONLY = ("order_finder", "kappa", "simplify", "recompile")
 MAX_OUTPUT_BITS = 20
 
 
-def query_target(f, what: str, *, inputs: bool = False, outputs: tuple | None = None,
-                 output_kind: str = ""):
+def query_target(f, what: str, *, outputs: tuple | None = None, output_kind: str = ""):
     """`f`, checked to be a DPP that query `what` can answer.
 
     Raises `TypeError` for anything that is not a DPP, naming what to do instead, and
-    `ValueError` for a DPP with inputs, unless `inputs`, or whose output types are not
-    `outputs`, where that is given; `output_kind` describes them in the message.
+    `ValueError` for a DPP whose output types are not `outputs`, where that is given;
+    `output_kind` describes them in the message.
 
         >>> from pylea import DPP, Bool, flip
         >>> def coin() -> Bool:
@@ -100,11 +100,55 @@ def query_target(f, what: str, *, inputs: bool = False, outputs: tuple | None = 
                             "decorated with @DPP.  Decorate it with @DPP.")
         raise TypeError(f"{what} needs a DPP; got {f!r} ({type(f).__name__})")
     takes, gives = f.input_types(), f.output_types()
-    if (takes and not inputs) or (outputs is not None and gives != outputs):
+    if outputs is not None and gives != outputs:
         raise ValueError(
-            f"{what} needs a DPP with no inputs{output_kind}; {f.name()!r} takes "
+            f"{what} needs a DPP with {output_kind}; {f.name()!r} takes "
             f"{_types_in_words(takes)} and returns {_types_in_words(gives)}.")
     return f
+
+
+def at_values(f, values: tuple, what: str):
+    """The DPP without inputs whose queries are those of `f` at `values`, one value per
+    input of `f`; `f` itself where it has no inputs.
+
+    The result calls `f` with the values, each becoming a constant of its input's type,
+    as an argument of a call does.  It is made once per DPP and tuple of values, so that
+    a repeated query compiles once, as a query of a DPP without inputs does.
+
+        >>> from pylea import DPP, Bool, flip
+        >>> @DPP
+        ... def noisy(x: Bool) -> Bool:
+        ...     return x & flip(0.9) | ~x & flip(0.1)
+        >>> at_values(noisy, (True,), "prob")
+        <DPP noisy(True)() -> Bool>
+        >>> at_values(noisy, (), "prob")
+        Traceback (most recent call last):
+          ...
+        TypeError: prob: 'noisy' takes 1 input (x: Bool), so the query needs 1 value after the DPP; got 0
+
+    Raises `TypeError` for a wrong number of values, as a call does, and for a variable
+    among them, since a query is made of a DPP rather than inside one; a value its input's
+    type cannot hold raises `ValueError`, as an argument of a call does.
+    """
+    from pylea.syntax.variable import Variable
+
+    declared = f.input_types()
+    if len(values) != len(declared):
+        names = f.parameter_names()
+        inputs = ", ".join(f"{names[i]}: {t.__name__}" if i < len(names) else t.__name__
+                           for i, t in enumerate(declared))
+        raise TypeError(
+            f"{what}: {f.name()!r} takes {len(declared)} "
+            f"input{'' if len(declared) == 1 else 's'}"
+            f"{f' ({inputs})' if inputs else ''}, so the query needs {len(declared)} "
+            f"value{'' if len(declared) == 1 else 's'} after the DPP; got {len(values)}")
+    for i, value in enumerate(values):
+        if isinstance(value, Variable):
+            raise TypeError(
+                f"{what}: value {i + 1} for {f.name()!r} is a variable of the DPP "
+                f"{value.to_be_used_within().name()!r}; a query takes a value for each "
+                f"input, such as True or an element of an Enum")
+    return f._at(values) if values else f
 
 
 def _types_in_words(types: tuple) -> str:

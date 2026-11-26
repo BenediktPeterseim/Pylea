@@ -466,6 +466,8 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         self.__compiled: dict = {}
         self.__simplified: DPP | None = None
         self.__is_discardable: bool | None = None
+        # This DPP with its inputs fixed, per tuple of values, made by `_at`.
+        self.__at: dict = {}
 
     _accepted_types = "a subclass of Variable"
 
@@ -580,6 +582,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         self.__compiled = {}
         self.__simplified = None
         self.__is_discardable = None
+        self.__at = {}
         return self
 
     def program(self: DPP) -> Program:
@@ -1113,7 +1116,8 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 raise ValueError(
                     f"a sampled table needs a zero-input DPP: this one has {columns} "
                     "input columns, and each would cost a full certified run; evaluate "
-                    "exactly, or wrap the input you care about into a zero-input DPP")
+                    "exactly, or give the inputs you care about to a query, as in "
+                    f"probability_mass_function({self.name()}, *values)")
             from pylea.sample.estimate import EstimatedLikelihoodTable
             from pylea.sample.query import certified_table
             from pylea.syntax.method import report_missed_target
@@ -1198,6 +1202,28 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 simplify(self.program()), self.input_types(), self.output_types(),
                 self.name(), self.parameter_names(), self._output_names())
         return self.__simplified
+
+    def _at(self: DPP, values: tuple) -> DPP:
+        """This DPP with its inputs fixed to `values`, as a DPP without inputs calling it
+        with them, made once per tuple of values of the same types.
+
+        Equal values of different types, such as `True` and ``1``, are kept apart, since
+        the type decides whether an input accepts the value.  `ValueError` or `TypeError`
+        where an input does not accept its value, as for an argument of a call.
+        """
+        key: tuple | None = tuple((type(v), v) for v in values)
+        try:
+            hit = self.__at.get(key)
+        except TypeError:                       # a value that cannot be hashed
+            key, hit = None, None
+        if hit is None:
+            def fixed():
+                return self(*values)
+
+            hit = DPP(fixed, name=f"{self.name()}({', '.join(map(repr, values))})")
+            if key is not None:
+                self.__at[key] = hit
+        return hit
 
     def diagram(self: DPP, **kwargs):
         """The diagram of this DPP's main definition, as a `pylea.draw.Diagram`.

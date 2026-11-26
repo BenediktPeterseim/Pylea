@@ -1,7 +1,8 @@
 """The expected value of a DPP's output.
 
-`expectation` takes a DPP with no input and one output whose values are numbers, and
-returns the mean of that output under the distribution the DPP defines.
+`expectation` takes a DPP with one output whose values are numbers, and a value for each
+of its inputs, and returns the mean of that output under the distribution the DPP defines
+on those inputs.
 
 A function to apply to the output before averaging is not an argument here, because such a
 function is a DPP of its own: the expected value of ``g(X)`` is the expectation of the
@@ -50,20 +51,20 @@ import numpy as np
 from pylea.semantics.likelihood_table import normalised_distribution
 from pylea.syntax.dpp import DPP
 from pylea.syntax.estimate import Estimate
-from pylea.syntax.method import (query_target, refuse_stray_mass, refuse_wide_output,
-                                 resolve, scalar_query)
+from pylea.syntax.method import (at_values, query_target, refuse_stray_mass,
+                                 refuse_wide_output, resolve, scalar_query)
 
 
-def expectation(f: DPP, *, rel_err: float | None = None, floor: float | None = None,
-                confidence: float | None = None, max_time: float | None = None,
-                method: str | None = None, seed: int | None = None,
-                strict: bool = False, **kwargs) -> Estimate:
-    """The mean of `f`'s single output.
+def expectation(f: DPP, *values, rel_err: float | None = None,
+                floor: float | None = None, confidence: float | None = None,
+                max_time: float | None = None, method: str | None = None,
+                seed: int | None = None, strict: bool = False, **kwargs) -> Estimate:
+    """The mean of `f`'s single output, at the input values `values` where `f` has inputs.
 
-    `f` must be a DPP, or `TypeError` is raised, with no input and one output whose
-    values are finite numbers, of at most `pylea.syntax.method.MAX_OUTPUT_BITS` bits,
-    since the mean is taken over one value per bit pattern; another DPP raises
-    `ValueError`.  Keyword arguments go to `pylea.syntax.dpp.DPP.compiled`, so the
+    `f` must be a DPP, or `TypeError` is raised, with one output whose values are finite
+    numbers, of at most `pylea.syntax.method.MAX_OUTPUT_BITS` bits, since the mean is
+    taken over one value per bit pattern; another DPP raises `ValueError`.  `values`
+    holds one value per input, as for `pylea.syntax.prob.prob`.  Keyword arguments go to `pylea.syntax.dpp.DPP.compiled`, so the
     contraction tree finder and the size limit can be chosen.
 
         >>> from pylea import DPP, Enum, observe
@@ -104,9 +105,10 @@ def expectation(f: DPP, *, rel_err: float | None = None, floor: float | None = N
     """
     query_target(f, "expectation")
     if len(f.output_types()) != 1:
-        raise ValueError("expectation needs a DPP with no inputs and a single output; "
+        raise ValueError("expectation needs a DPP with a single output; "
                          f"{f.name()!r} returns {len(f.output_types())} outputs.")
     refuse_wide_output(f, "expectation")
+    f = at_values(f, values, "expectation")
     output = f.output_types()[0]
 
     decoded = output.encoding().decoded()

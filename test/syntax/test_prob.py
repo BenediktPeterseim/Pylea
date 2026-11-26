@@ -52,13 +52,14 @@ def test_a_probability_stays_within_the_unit_interval():
     assert 0.0 <= pi <= 1.0
 
 
-def test_prob_rejects_a_dpp_with_inputs():
-    with pytest.raises(ValueError, match="no input"):
+def test_prob_of_a_dpp_with_inputs_needs_a_value_for_each_input():
+    with pytest.raises(TypeError, match=r"takes 2 inputs \(x: Bool, y: Bool\), so the "
+                                        r"query needs 2 values after the DPP; got 0"):
         prob(two_inputs_dpp)  # type: ignore[arg-type]
 
 
 def test_prob_rejects_a_dpp_with_several_outputs():
-    with pytest.raises(ValueError, match="no input"):
+    with pytest.raises(ValueError, match="one Bool output"):
         prob(two_outputs_dpp)  # type: ignore[arg-type]
 
 
@@ -87,6 +88,6 @@ def test_a_query_of_a_table_says_to_call_it_inside_a_dpp(query):
 
 
 def test_the_refusal_of_a_dpp_that_is_not_an_event_names_what_it_takes_and_returns():
-    with pytest.raises(ValueError, match="'two_inputs_dpp' takes Bool, Bool and returns "
-                                         "Bool"):
-        prob(two_inputs_dpp)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="'two_outputs_dpp' takes nothing and returns "
+                                         "Bool, Bool"):
+        prob(two_outputs_dpp)  # type: ignore[arg-type]

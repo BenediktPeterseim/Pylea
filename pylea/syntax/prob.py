@@ -7,17 +7,18 @@ import numpy as np
 from pylea.semantics.likelihood_table import normalised_distribution
 from pylea.syntax.dpp import Bool, DPP
 from pylea.syntax.estimate import Estimate
-from pylea.syntax.method import query_target, resolve, scalar_query
+from pylea.syntax.method import at_values, query_target, resolve, scalar_query
 
 
-def prob(e: DPP, *, rel_err: float | None = None, floor: float | None = None,
+def prob(e: DPP, *values, rel_err: float | None = None, floor: float | None = None,
          confidence: float | None = None, max_time: float | None = None,
          method: str | None = None, seed: int | None = None, strict: bool = False,
          **kwargs) -> Estimate:
-    """The probability that the event `e` is true.
+    """The probability that the event `e` is true, at the input values `values` where `e`
+    has inputs.
 
-    An event is a DPP with no inputs and a single `Bool` output; another DPP raises
-    `ValueError`, and anything that is not a DPP `TypeError`.  Keyword arguments go to
+    An event is a DPP with a single `Bool` output; another DPP raises `ValueError`, and
+    anything that is not a DPP `TypeError`.  Keyword arguments go to
     `pylea.syntax.dpp.DPP.compiled`, so the contraction tree finder and the size limit can
     be chosen.
 
@@ -27,6 +28,17 @@ def prob(e: DPP, *, rel_err: float | None = None, floor: float | None = None,
         ...     return flip(0.5) & flip(0.5)
         >>> prob(both)
         0.25
+
+    For a DPP with inputs, `values` holds one value per input, and the probability is that
+    of the event the DPP returns on those inputs, as if a DPP without inputs called it
+    with them.  A wrong number of values raises `TypeError`, as a call does, and a value
+    the input's type cannot hold `ValueError`:
+
+        >>> @DPP
+        ... def noisy(x: Bool) -> Bool:
+        ...     return x & flip(0.9) | ~x & flip(0.1)
+        >>> prob(noisy, True), prob(noisy, False)
+        (0.9, 0.1)
 
     Exact answers keep their relative precision however small the probabilities involved:
     numbers too small for float64 add a relative error of at most ``2**-40``, about 1e-12,
@@ -90,7 +102,8 @@ def prob(e: DPP, *, rel_err: float | None = None, floor: float | None = None,
     certificate may come from either engine, whichever answered first, which depends on
     timing.
     """
-    query_target(e, "prob", outputs=(Bool,), output_kind=" and one Bool output")
+    query_target(e, "prob", outputs=(Bool,), output_kind="one Bool output")
+    e = at_values(e, values, "prob")
     contract = resolve(method, rel_err, kwargs, floor=floor, confidence=confidence,
                        max_time=max_time, seed=seed, strict=strict, what="prob")
     return scalar_query(

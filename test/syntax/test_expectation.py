@@ -84,8 +84,8 @@ def test_the_expectation_survives_evidence_too_small_for_a_likelihood_table():
     assert expectation(against_the_odds) == pytest.approx(3.5, rel=1e-12)
 
 
-def test_expectation_rejects_a_dpp_with_inputs():
-    with pytest.raises(ValueError, match="no inputs"):
+def test_expectation_of_a_dpp_with_inputs_needs_a_value_for_each_input():
+    with pytest.raises(TypeError, match="so the query needs 2 values after the DPP"):
         expectation(two_inputs_dpp)  # type: ignore[arg-type]
 
 

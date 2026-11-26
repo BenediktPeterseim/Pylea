@@ -8,21 +8,23 @@ from pylea.semantics.likelihood_table import normalised_distribution
 from pylea.syntax.dpp import DPP
 from pylea.syntax.enum import Enum
 from pylea.syntax.estimate import Estimate
-from pylea.syntax.method import (ExactTable, MAX_OUTPUT_BITS, query_target,
+from pylea.syntax.method import (ExactTable, MAX_OUTPUT_BITS, at_values, query_target,
                                  refuse_stray_mass, refuse_wide_output,
                                  report_missed_target, resolve,
                                  table_query)
 
 
-def probability_mass_function(f: DPP, *, rel_err: float | None = None,
+def probability_mass_function(f: DPP, *values, rel_err: float | None = None,
                               floor: float | None = None, confidence: float | None = None,
                               max_time: float | None = None, method: str | None = None,
                               seed: int | None = None, strict: bool = False,
                               **kwargs) -> dict[Any, Estimate]:
-    """Each element of `f`'s output type mapped to its posterior probability.
+    """Each element of `f`'s output type mapped to its posterior probability, at the input
+    values `values` where `f` has inputs.
 
-    Raises `TypeError` if `f` is not a DPP.  Raises `ValueError` if `f` has inputs, if
-    its output is not a single `Enum` type or is wider than
+    `values` holds one value per input, as for `pylea.syntax.prob.prob`.  Raises
+    `TypeError` if `f` is not a DPP, or for a wrong number of values.  Raises
+    `ValueError` if its output is not a single `Enum` type or is wider than
     `pylea.syntax.method.MAX_OUTPUT_BITS` bits, or where positive probability lies on a
     bit pattern that encodes no element, which
     `pylea.syntax.variable.Variable.uniform_bits` puts there for a type whose element
@@ -58,13 +60,14 @@ def probability_mass_function(f: DPP, *, rel_err: float | None = None,
     out = f.output_types()
     if len(out) != 1 or not (isinstance(out[0], type) and issubclass(out[0], Enum)):
         raise ValueError(
-            "probability_mass_function needs a DPP with no inputs and a single Enum "
-            f"output; {f.name()!r} returns "
+            "probability_mass_function needs a DPP with a single Enum output; "
+            f"{f.name()!r} returns "
             f"{', '.join(t.__name__ for t in out) or 'nothing'}.")
     refuse_wide_output(f, "probability_mass_function")
     element_type = out[0]
     patterns = range(len(element_type.elements))
 
+    f = at_values(f, values, "probability_mass_function")
     contract = resolve(method, rel_err, kwargs, floor=floor, confidence=confidence,
                        max_time=max_time, seed=seed, strict=strict,
                        what="probability_mass_function")
