@@ -32,6 +32,10 @@ the DPP compiled for the exact engine.  `DPP.diagram` draws the traced definitio
 `DPP.simplified` returns the result of simplification as a DPP in its own right.  Printing a
 DPP lists its main definition, one line per assignment, and its `repr` gives its signature.
 
+The part of tracing that does not depend on the IR, reading the signature of the function,
+holding the definition being traced and checking what the function returns, is
+`pylea.syntax.traced.Traced`, which `DPP` extends.
+
 Tracing also records the name each call was made through: that of every DPP, table and
 other matrix called, and the value of every constant.  A diagram labels its boxes with these, and the
 listing writes them.  They are held here rather than on `pylea.ir.program.Program`
@@ -48,18 +52,16 @@ A primitive that would need a matrix of more than ``2**20`` entries and has no f
 narrower primitives is refused when it is recorded.
 """
 from __future__ import annotations
-from typing import (Any, Callable, Iterable, Literal, NamedTuple, TypeVar, cast, get_args,
-                    get_origin, overload)
+from typing import Any, Callable, Iterable, Literal, NamedTuple, TypeVar, overload
 from abc import ABC, abstractmethod
 from collections.abc import Iterable as _IterableABC
 import ast
-import contextvars
-import inspect
 import numbers
 import sys
 import textwrap
-from inspect import Parameter, getsource
-from pylea.syntax.variable import DataType, Variable, as_variable, is_bool, reads_as
+from inspect import getsource
+from pylea.syntax.variable import DataType, Variable, as_variable, is_bool
+from pylea.syntax.traced import Traced, active_definition
 from pylea.syntax.compiled import Compiled, DEFAULT_KAPPA, check_compile_options
 from pylea.syntax.encoding import BitEncoded, Encoding
 from pylea.ir.body import Body, BodyBuilder, Op
@@ -84,120 +86,9 @@ _MAX_FACTOR_ENTRIES = 1 << 20
 _MAX_CONSTANT_BITS = 8
 
 
-if sys.version_info >= (3, 14):
-    import annotationlib as _annotationlib
-
-    def _signature_and_annotations(function) -> tuple[inspect.Signature, dict]:
-        """The signature of `function` and its annotations, without evaluating a name that
-        is not defined: such an annotation comes back as a `ForwardRef`."""
-        form = _annotationlib.Format.FORWARDREF
-        return (inspect.signature(function, annotation_format=form),
-                _annotationlib.get_annotations(function, format=form))
-
-    def _annotation_text(annotation) -> str | None:
-        """The source text of an annotation left unevaluated, or `None` for a value."""
-        if isinstance(annotation, str):
-            return annotation
-        if isinstance(annotation, _annotationlib.ForwardRef):
-            return annotation.__forward_arg__
-        return None
-else:
-    def _signature_and_annotations(function) -> tuple[inspect.Signature, dict]:
-        """The signature of `function` and its annotations, those written under
-        ``from __future__ import annotations`` left as strings."""
-        return inspect.signature(function), inspect.get_annotations(function)
-
-    def _annotation_text(annotation) -> str | None:
-        """The source text of an annotation left unevaluated, or `None` for a value."""
-        return annotation if isinstance(annotation, str) else None
-
-
-class _Unresolved:
-    """An annotation that names something not visible where it is evaluated."""
-
-    def __init__(self, text: str, error: Exception) -> None:
-        self.text = text
-        self.error = error
-
-
-def _resolved(annotation, function, scope) -> object:
-    """`annotation` evaluated, or an `_Unresolved` where it names something not visible.
-
-    An annotation left as text is evaluated in the globals of `function` and the local
-    variables `scope` of the place the decorator was applied, which is where a type
-    defined inside a function, under ``from __future__ import annotations``, is visible.
-    """
-    text = _annotation_text(annotation)
-    if text is None:
-        return annotation
-    try:
-        return eval(text, function.__globals__, scope)
-    except Exception as exc:                    # noqa: BLE001, reported to the caller
-        return _Unresolved(text, exc)
-
-
 def _is_variable_type(value) -> bool:
     """Whether `value` is a `Variable` subclass."""
     return isinstance(value, type) and issubclass(value, Variable)
-
-
-def _declared_outputs(annotation) -> tuple | None:
-    """The output types a return annotation declares, or `None` for a form that names no
-    variable types, which is not checked.
-
-    ``tuple[T, ...]`` gives ``(T, Ellipsis)``, any number of outputs of type `T`.
-
-        >>> _declared_outputs(Bool), _declared_outputs(None), _declared_outputs(tuple[()])
-        ((<class 'pylea.syntax.dpp.Bool'>,), (), ())
-        >>> _declared_outputs(tuple[Bool, ...])
-        (<class 'pylea.syntax.dpp.Bool'>, Ellipsis)
-        >>> _declared_outputs(int) is None, _declared_outputs(tuple) is None
-        (True, True)
-    """
-    if annotation is None or annotation is type(None):
-        return ()
-    if _is_variable_type(annotation):
-        return (annotation,)
-    if get_origin(annotation) is tuple:
-        args = get_args(annotation)
-        if len(args) == 2 and args[1] is Ellipsis:
-            return (args[0], Ellipsis) if _is_variable_type(args[0]) else None
-        if all(_is_variable_type(t) for t in args):
-            return args
-    return None
-
-
-def _written(annotation) -> str:
-    """`annotation` as it would be written in the source, for a message.
-
-        >>> _written(int), _written(tuple[Bool, Bool]), _written(list[Bool])
-        ('int', 'tuple[Bool, Bool]', 'list[Bool]')
-    """
-    origin = get_origin(annotation)
-    if origin is not None and get_args(annotation):
-        return (f"{_written(origin)}["
-                f"{', '.join(_written(a) for a in get_args(annotation))}]")
-    if annotation is Ellipsis:
-        return "..."
-    return getattr(annotation, "__name__", None) or repr(annotation)
-
-
-def _described(types) -> str:
-    """`types` in words, for a message: one type by name, several as a tuple."""
-    if len(types) == 2 and types[1] is Ellipsis:
-        return f"any number of {types[0].__name__}"
-    if not types:
-        return "nothing"
-    if len(types) == 1:
-        return types[0].__name__
-    return "(" + ", ".join(t.__name__ for t in types) + ")"
-
-
-# How a message describes a parameter that cannot be an input.
-_KINDS = {Parameter.VAR_POSITIONAL: "variable-length",
-          Parameter.KEYWORD_ONLY: "keyword-only",
-          Parameter.VAR_KEYWORD: "a collection of keyword arguments"}
-_STARS = {Parameter.VAR_POSITIONAL: "*", Parameter.VAR_KEYWORD: "**"}
 
 
 def _shown(f: ProbabilisticCallable) -> str:
@@ -423,29 +314,6 @@ class UnconvertibleCallee(TypeError):
     """Raised for a callee that is neither a `DPP` nor carries `prim` or `source`."""
 
 
-# The DPP whose definition is being traced in the current thread or task.  A
-# `ContextVar` keeps definitions in separate threads, and in separate asyncio tasks, apart,
-# and `reset` restores the outer definition exactly for nested ones.  The class-level
-# caches of types and primitives may build an equal object twice when filled from several
-# threads at once, which is harmless.
-_ACTIVE: contextvars.ContextVar = contextvars.ContextVar("pylea_active_definition",
-                                                         default=None)
-
-
-def active_definition() -> DPP | None:
-    """The DPP whose definition is being traced in the current thread or task, or `None`.
-
-        >>> from pylea import DPP, Bool, flip
-        >>> active_definition() is None
-        True
-        >>> @DPP
-        ... def inside() -> Bool:
-        ...     assert active_definition() is not None
-        ...     return flip(0.5)
-    """
-    return _ACTIVE.get()
-
-
 class ProbabilisticCallable[**P, Q: tuple[Variable, ...] | Variable | None](ABC):
     """Something callable inside a `DPP` definition.
 
@@ -546,7 +414,8 @@ class ProbabilisticCallable[**P, Q: tuple[Variable, ...] | Variable | None](ABC)
         return tuple(args) + tuple(kwargs[name] for name in names[len(args):])
 
 
-class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[P, Q]):
+class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
+                                                          ProbabilisticCallable[P, Q]):
     """A discrete probabilistic program.
 
     Normally built by applying the `@DPP` decorator to a Python function whose parameters
@@ -624,194 +493,77 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         and restored afterwards.  The inner DPP may not use variables belonging to the outer
         one, which is checked here for the outputs and in `DPP._call` for every argument.
         """
-        self.__name = defining_function.__name__ if name is None else name
-
         # The local variables of the place the decorator is applied, for annotations left
         # as text.
         caller = sys._getframe(1)
-        token = _ACTIVE.set(self)
         try:
-            sig, annotations = _signature_and_annotations(defining_function)
-            params = sig.parameters
-            if "types" in params:
-                input_types, unpacked = self._types_form(params)
-            else:
-                input_types = self._annotated_form(params, annotations, defining_function,
-                                                   caller.f_locals)
-                unpacked = True
-            returned = _resolved(annotations.get("return", Parameter.empty),
-                                 defining_function, caller.f_locals)
-            # Tracing builds the IR body directly: every `Bool` names a wire and every
-            # recorded call is an `Op`.  A call of a DPP names a slot of `callee_index`, one
-            # per distinct callee, whose root body is all the builder reads; `_assemble`
-            # puts the program together from the callees when it is first asked for.
-            self.__root: Body | None = None
-            self.__slot_bodies: list[Body] = []
-            self.__builder = BodyBuilder(self.__slot_bodies)
-            self.__callee_index: dict[DPP, int] = {}
-            # What a diagram labels a box with.  Names are not part of the semantics and no
-            # pass carries them, so they are held here rather than on `Program`.
-            self.__slot_names: dict[int, str] = {}
-            self.__own_op_names: dict[int, str] = {}
-            # The ops each call recorded, where it recorded several, which a diagram may
-            # draw as one box.
-            self.__own_op_groups: list[tuple[int, ...]] = []
-            # The wires of each variable of more than one bit, which a diagram draws as
-            # one dot.  Like the names, no part of the semantics.
-            self.__own_groups: list[tuple[int, ...]] = []
-            self.__parameter_names: tuple[str, ...] = (
-                () if "types" in params else tuple(params))
-
-            self.__input_variables = tuple(
-                t.make(*(
-                    Bool(self, wire=self.__builder.fresh(1))  # type: ignore[arg-type]
-                    for _ in range(t.nbits())
-                ))
-                for t in input_types
-            )
-            self.__input_wires = tuple(b.wire for v in self.__input_variables
-                                       for b in v.bits())
-            for v in self.__input_variables:
-                self._group(v)
-
-            # The tracer passes `Variable`s whatever the declared parameter types are, so
-            # the call deliberately escapes the signature.
-            trace = cast(Callable[..., Any], defining_function)
-            if unpacked:
-                output_variables = trace(*self.__input_variables)
-            else:
-                output_variables = trace(self.__input_variables)
-
-            if isinstance(output_variables, tuple):
-                for i, x in enumerate(output_variables):
-                    if not isinstance(x, Variable):
-                        raise TypeError(
-                            f"{self.__name} returned a {type(x).__name__} at position "
-                            f"{i + 1}; a DPP returns variables, one variable or None.")
-                self.__output_variables = output_variables
-            elif isinstance(output_variables, Variable):
-                self.__output_variables = (output_variables,)
-            elif output_variables is None:
-                self.__output_variables = tuple()
-            else:
-                raise TypeError(
-                    f"{self.__name} returned a {type(output_variables).__name__}; a DPP "
-                    "returns a tuple of variables, one variable or None.")
-
-            for i, x in enumerate(self.__output_variables):
-                if x.to_be_used_within() is not self:
-                    raise ValueError(
-                        f"Output variable at position {i} belongs to DPP "
-                        f"'{x.to_be_used_within().name()}', not '{self.__name}'. "
-                        "Returning variables from an enclosing DPP is not allowed."
-                    )
-            self._check_returned(returned)
-
-            for v in self.__output_variables:
-                self._group(v)
-            output_wires = tuple(b.wire for v in self.__output_variables
-                                 for b in v.bits())
-            self.__root = self.__builder.finish(self.__input_wires, output_wires)
-            # The callee of each slot, in the order of their first calls.
-            self.__callees: tuple[DPP, ...] = tuple(self.__callee_index)
-            self.__op_groups = tuple(self.__own_op_groups)
-            self.__wire_groups = tuple(dict.fromkeys(self.__own_groups))
-            del (self.__builder, self.__slot_bodies, self.__callee_index,
-                 self.__own_op_groups, self.__own_groups)
-            self.__traced = True
-            self.__assembly: _Assembly | None = None
-
-            # Read from the source only if a diagram asks for it, since most DPPs are
-            # never drawn.
-            self.__defining_function = defining_function
-            self.__output_names: tuple[str | None, ...] | None = None
-            self.__compiled: dict = {}
-            self.__simplified: DPP | None = None
-            self.__is_discardable: bool | None = None
-
+            self._trace(defining_function, name, caller.f_locals)
         finally:
-            _ACTIVE.reset(token)                    # even if tracing raised
             del caller
+        self.__traced = True
+        self.__assembly: _Assembly | None = None
+        # Read from the source only if a diagram asks for it, since most DPPs are never
+        # drawn.
+        self.__defining_function = defining_function
+        self.__output_names: tuple[str | None, ...] | None = None
+        self.__compiled: dict = {}
+        self.__simplified: DPP | None = None
+        self.__is_discardable: bool | None = None
 
-    def _types_form(self, params) -> tuple[tuple[DataType, ...], bool]:
-        """The input types a `types` keyword argument declares, and whether the other
-        parameter receives the inputs one by one rather than as a tuple."""
-        types_param = params["types"]
-        if types_param.kind not in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
-            raise ValueError(f"{self.__name}: 'types' must be a keyword argument whose "
-                             "default is the tuple of input types")
-        types = types_param.default
-        if types is Parameter.empty:
-            raise ValueError(f"{self.__name}: no default value provided for argument "
-                             "'types', which must be the tuple of input types")
-        if not isinstance(types, tuple):
-            raise ValueError(f"{self.__name}: the default value of 'types' must be a "
-                             f"tuple of input types; got {types!r}")
-        others = [p for p in params.values() if p.name != "types"]
-        if len(others) != 1 or others[0].kind not in (Parameter.POSITIONAL_OR_KEYWORD,
-                                                      Parameter.VAR_POSITIONAL):
-            raise ValueError(
-                f"{self.__name}: with 'types', the function takes one other parameter, "
-                "either plain, receiving the inputs as a tuple, or variable-length, "
-                "receiving them one by one; got "
-                f"{', '.join(repr(str(p)) for p in others) or 'none'}")
-        for i, t in enumerate(types):
-            if not _is_variable_type(t):
-                raise TypeError(f"{self.__name}: input type {i + 1} in 'types' is "
-                                f"{_written(t)}, which is not a subclass of Variable")
-        return types, others[0].kind is Parameter.VAR_POSITIONAL
+    _accepted_types = "a subclass of Variable"
 
-    def _annotated_form(self, params, annotations: dict, function,
-                        scope) -> tuple[DataType, ...]:
-        """The input types the annotations of `params` declare, one per parameter."""
-        types = []
-        for name, param in params.items():
-            if param.kind in (Parameter.VAR_POSITIONAL, Parameter.KEYWORD_ONLY,
-                              Parameter.VAR_KEYWORD):
-                raise TypeError(
-                    f"{self.__name}: parameter "
-                    f"{_STARS.get(param.kind, '') + name!r} is "
-                    f"{_KINDS[param.kind]}, but each input of a DPP is one plain "
-                    "parameter; a number of inputs fixed at definition time is declared "
-                    "with a 'types' keyword argument")
-            if name not in annotations:
-                raise ValueError(
-                    f"{self.__name}: parameter {name!r} has no type annotation.  "
-                    "Annotate every parameter with a variable type, such as 'x: Bool', or "
-                    "declare the input types with a 'types' keyword argument.")
-            t = _resolved(annotations[name], function, scope)
-            if isinstance(t, _Unresolved):
-                raise TypeError(
-                    f"{self.__name}: the annotation {t.text!r} of parameter {name!r} "
-                    f"cannot be looked up ({t.error}).  An annotation written as text is "
-                    "looked up in the module and where the decorator is applied; define "
-                    "the type there, or declare the input types with a 'types' keyword "
-                    "argument.")
-            if not _is_variable_type(t):
-                hint = ("; a parameter stands for one variable, and a number of inputs "
-                        "fixed at definition time is declared with a 'types' keyword "
-                        "argument" if get_origin(t) is not None else "")
-                raise TypeError(f"{self.__name}: parameter {name!r} is annotated "
-                                f"{_written(t)}, which is not a subclass of "
-                                f"Variable{hint}")
-            types.append(t)
-        return tuple(types)
+    @classmethod
+    def _accepts(cls, t: object) -> bool:
+        """Whether `t` is a `Variable` subclass, the type of every variable of a DPP."""
+        return _is_variable_type(t)
 
-    def _check_returned(self, annotation) -> None:
-        """Nothing, where the outputs agree with the return annotation `annotation` or it
-        names no variable types; `TypeError` otherwise."""
-        declared = _declared_outputs(annotation)
-        if declared is None:
-            return
-        found = tuple(type(x) for x in self.__output_variables)
-        if len(declared) == 2 and declared[1] is Ellipsis:
-            agrees = all(reads_as(t, declared[0]) for t in found)
-        else:
-            agrees = (len(found) == len(declared)
-                      and all(reads_as(t, d) for t, d in zip(found, declared)))
-        if not agrees:
-            raise TypeError(f"{self.__name} returns {_described(found)}, but its return "
-                            f"annotation says {_described(declared)}")
+    def _begin_tracing(self, input_types: tuple[DataType, ...]) -> tuple[Variable, ...]:
+        """The input variables, one wire per bit, made with the state that recording the
+        steps of the definition needs."""
+        # Tracing builds the IR body directly: every `Bool` names a wire and every recorded
+        # call is an `Op`.  A call of a DPP names a slot of `callee_index`, one per distinct
+        # callee, whose root body is all the builder reads; `_assemble` puts the program
+        # together from the callees when it is first asked for.
+        self.__root: Body | None = None
+        self.__slot_bodies: list[Body] = []
+        self.__builder = BodyBuilder(self.__slot_bodies)
+        self.__callee_index: dict[DPP, int] = {}
+        # What a diagram labels a box with.  Names are not part of the semantics and no
+        # pass carries them, so they are held here rather than on `Program`.
+        self.__slot_names: dict[int, str] = {}
+        self.__own_op_names: dict[int, str] = {}
+        # The ops each call recorded, where it recorded several, which a diagram may draw
+        # as one box.
+        self.__own_op_groups: list[tuple[int, ...]] = []
+        # The wires of each variable of more than one bit, which a diagram draws as one
+        # dot.  Like the names, no part of the semantics.
+        self.__own_groups: list[tuple[int, ...]] = []
+
+        inputs = tuple(
+            t.make(*(
+                Bool(self, wire=self.__builder.fresh(1))  # type: ignore[arg-type]
+                for _ in range(t.nbits())
+            ))
+            for t in input_types
+        )
+        self.__input_wires = tuple(b.wire for v in inputs for b in v.bits())
+        for v in inputs:
+            self._group(v)
+        return inputs
+
+    def _end_tracing(self) -> None:
+        """Nothing, having finished the body with the output variables and dropped the
+        state that only tracing needs."""
+        for v in self.output_variables():
+            self._group(v)
+        output_wires = tuple(b.wire for v in self.output_variables() for b in v.bits())
+        self.__root = self.__builder.finish(self.__input_wires, output_wires)
+        # The callee of each slot, in the order of their first calls.
+        self.__callees: tuple[DPP, ...] = tuple(self.__callee_index)
+        self.__op_groups = tuple(self.__own_op_groups)
+        self.__wire_groups = tuple(dict.fromkeys(self.__own_groups))
+        del (self.__builder, self.__slot_bodies, self.__callee_index,
+             self.__own_op_groups, self.__own_groups, self.__input_wires)
 
     @classmethod
     def _from_program(cls, program: Program, input_types: tuple[DataType, ...],
@@ -825,9 +577,9 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         `ValueError` says so where it does not.  The outputs are named from the source of
         `defining_function`, as those of a traced DPP are; without one, none is named.
 
-        The variables are built before `__output_variables` is set, since `Bool` refuses a
-        definition that is already complete.  None of the state tracing needs is set up: a
-        DPP built this way is already finished, so it can be called and compiled but not
+        The variables are made between `_declare` and `_complete`, since `Bool` refuses a
+        definition that is complete.  None of the state tracing needs is set up: a DPP
+        built this way is already finished, so it can be called and compiled but not
         traced into.  Its program is `program` as given, and a DPP calling it takes in all
         of `program`.
         """
@@ -840,8 +592,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
                                  f"the main definition of the program has {len(wires)}")
 
         self = cls.__new__(cls)
-        self.__name = name
-        self.__parameter_names = parameter_names
+        self._declare(name, parameter_names)
 
         def variables(types, wires):
             at, made = 0, []
@@ -851,16 +602,15 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
                 at += t.nbits()
             return tuple(made)
 
-        self.__input_variables = variables(input_types, body.inputs)
-        self.__input_wires = tuple(body.inputs)
-        self.__output_variables = variables(output_types, body.outputs)
+        self._complete(variables(input_types, body.inputs),
+                       variables(output_types, body.outputs))
 
         self.__root = body
         self.__callees = ()
         self.__traced = False
         self.__assembly = _Assembly(program, {}, {}, {}, {program.root: tuple(
             tuple(b.wire for b in x.bits())
-            for x in self.__input_variables + self.__output_variables
+            for x in self.input_variables() + self.output_variables()
             if len(x.bits()) > 1)})
         self.__defining_function = defining_function
         self.__output_names = None
@@ -868,43 +618,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         self.__simplified = None
         self.__is_discardable = None
         return self
-
-    def name(self: DPP) -> str:
-        """The name of this DPP: that of the decorated function, unless another was given.
-
-        Diagrams, listings and messages call the DPP by it.
-
-            >>> from pylea import flip
-            >>> @DPP
-            ... def test(has_it: Bool) -> tuple[Bool, Bool]:
-            ...     return has_it & flip(0.99), ~has_it & flip(0.05)
-            >>> test.name(), test.parameter_names()
-            ('test', ('has_it',))
-            >>> [t.__name__ for t in test.input_types()], [t.__name__ for t in test.output_types()]
-            (['Bool'], ['Bool', 'Bool'])
-            >>> len(test.input_variables()), len(test.output_variables())
-            (1, 2)
-        """
-        return self.__name
-
-    def parameter_names(self: DPP) -> tuple[str, ...]:
-        """The name of each input, in order; `()` for a DPP declaring its inputs through
-        the `types` argument."""
-        return self.__parameter_names
-
-    def input_variables(self: DPP) -> tuple[Variable, ...]:
-        """The variables the definition was traced with, one per input.
-
-        They belong to this DPP's definition, so they can be used in no other one.
-        """
-        return self.__input_variables
-
-    def output_variables(self: DPP) -> tuple[Variable, ...]:
-        """The variables the definition returned, one per output, in order.
-
-        They belong to this DPP's definition, so they can be used in no other one.
-        """
-        return self.__output_variables
 
     def program(self: DPP) -> Program:
         """The `pylea.ir.program.Program` traced from this DPP, whose main function is
@@ -935,6 +648,11 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         of the call reached first in that order.
         """
         return self._assembled().program
+
+    def _callees(self: DPP) -> tuple[DPP, ...]:
+        """The DPPs this definition calls directly, in the order of their first calls; `()`
+        for a DPP made from a program, whose callees are part of that program."""
+        return self.__callees
 
     def _assembled(self: DPP) -> _Assembly:
         """This DPP's program and labels, made by `_assemble` on first use.
@@ -1105,14 +823,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
                     "primitives")
         return self.__builder.emit(callee, args)
 
-    def input_types(self) -> tuple[DataType, ...]:
-        """The type of each input, in order."""
-        return tuple(type(x) for x in self.input_variables())
-
-    def output_types(self) -> tuple[DataType, ...]:
-        """The type of each output, in order."""
-        return tuple(type(x) for x in self.output_variables())
-
     @property
     def is_deterministic(self) -> bool:
         """Whether this DPP draws no randomness: it calls no `flip`, draws nothing
@@ -1174,7 +884,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         An input declared through the `types` argument has no parameter name, and is shown
         by its type alone.
         """
-        return f"<DPP {self.__name}{self._signature()}>"
+        return f"<DPP {self.name()}{self._signature()}>"
 
     def _signature(self: DPP) -> str:
         """``(parameters) -> outputs``, each parameter with its type."""
@@ -1225,7 +935,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         body = program.main
         op_names = assembly.op_names.get(program.root, {})
         named = _VariableNames(assembly.wire_groups.get(program.root, ()),
-                               self.__input_variables, self._input_labels())
+                               self.input_variables(), self._input_labels())
 
         # Constants and uniform draws recorded one bit at a time are one line.
         joined: dict[int, tuple[int, ...]] = {}
@@ -1237,7 +947,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
                 for j in ops:
                     joined[j] = ops
 
-        lines = ["@DPP", f"def {self.__name}{self._signature()}:"]
+        lines = ["@DPP", f"def {self.name()}{self._signature()}:"]
         for j, op in enumerate(body.ops):
             ops = joined.get(j, (j,))
             if j != ops[0]:
@@ -1272,12 +982,13 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         DPP calling itself would be.
         """
         shown = _shown(f)
-        active = _ACTIVE.get()
+        active = active_definition()
         if active is None:
             raise RuntimeError(
                 f"{shown} was called outside a DPP definition: flip, observe, operations "
                 "on variables and calls of DPPs work only inside a function decorated "
                 "with @DPP.")
+        assert isinstance(active, DPP)          # every definition traced is a DPP
         declared = f.input_types()
         if len(args) != len(declared):
             raise TypeError(f"{shown} takes {len(declared)} "
@@ -1498,7 +1209,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
 
             self.__simplified = DPP._from_program(
                 simplify(self.program()), self.input_types(), self.output_types(),
-                self.__name, self.__parameter_names, self.__defining_function)
+                self.name(), self.parameter_names(), self.__defining_function)
         return self.__simplified
 
     def diagram(self: DPP, **kwargs):
@@ -1543,7 +1254,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
                         output_widths=tuple(t.nbits() for t in self.output_types()),
                         wire_groups=assembly.wire_groups.get(root, ()),
                         op_groups=assembly.op_groups.get(root, ()),
-                        title=self.__name)
+                        title=self.name())
         return diagram_of(assembly.program, **_overridden(supplied, kwargs))
 
     def dependency_graph(self: DPP, **kwargs):
@@ -1574,18 +1285,18 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         from pylea.draw import dependency_graph_of
 
         supplied = dict(
-            input_names=_variable_labels(self.__parameter_names, self.__input_variables),
-            output_names=_variable_labels(self._returned(), self.__output_variables),
+            input_names=_variable_labels(self.parameter_names(), self.input_variables()),
+            output_names=_variable_labels(self._returned(), self.output_variables()),
             input_widths=tuple(t.nbits() for t in self.input_types()),
             output_widths=tuple(t.nbits() for t in self.output_types()),
-            title=self.__name)
+            title=self.name())
         return dependency_graph_of(self.program(), **_overridden(supplied, kwargs))
 
     def _returned(self: DPP) -> tuple[str | None, ...]:
         """What each returned value was written as, read from the source the first time."""
         if self.__output_names is None:
             self.__output_names = _returned_names(self.__defining_function,
-                                                  len(self.__output_variables))
+                                                  len(self.output_variables()))
         return self.__output_names
 
     def _output_labels(self: DPP) -> dict[int, str]:
@@ -1596,7 +1307,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         position.  An output returning the same variable twice is two positions and so
         two labels.
         """
-        return _interface_labels(self._returned(), self.__output_variables)
+        return _interface_labels(self._returned(), self.output_variables())
 
     def _input_labels(self: DPP) -> dict[int, str]:
         """A name for each input position, taken from the parameter whose value it
@@ -1606,7 +1317,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](ProbabilisticCallable[
         position.  A DPP declaring its input types through the `types` argument has no
         parameter names to take, so it labels nothing.
         """
-        return _interface_labels(self.__parameter_names, self.__input_variables)
+        return _interface_labels(self.parameter_names(), self.input_variables())
 
     def distribution(self: DPP, **kwargs):
         """The normalised distribution over this DPP's outputs, as a flat array.
@@ -1788,7 +1499,7 @@ class Bool(Variable):
 
         if not isinstance(to_be_used_within, DPP):
             raise ValueError(f"Expected DPP; got {type(to_be_used_within)}")
-        if hasattr(to_be_used_within, "_DPP__output_variables"):
+        if to_be_used_within._is_complete():
             raise ValueError(
                 "Cannot create Boolean variable to be used within "
                 f"DPP \"{to_be_used_within.name()}\": definition is already complete."

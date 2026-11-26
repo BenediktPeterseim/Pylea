@@ -366,7 +366,7 @@ class TestNames:
         def plain() -> Bool:
             return flip(0.5) & flip(0.25)
 
-        assert getattr(plain, "_DPP__own_op_names") == {}
+        assert plain._assembled().op_names[plain.program().root] == {}
 
 
 class TestSimplified:
@@ -529,11 +529,11 @@ class TestReturnedNames:
 
 
 def test_a_dpp_calling_itself_is_refused_with_its_name():
-    from pylea.syntax.dpp import active_definition
+    from pylea.syntax.traced import active_definition
 
     def itself() -> Bool:
         definition = active_definition()
-        assert definition is not None
+        assert isinstance(definition, DPP)
         return definition()
 
     with pytest.raises(ValueError, match="'itself' is called inside its own definition"):

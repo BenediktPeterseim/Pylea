@@ -91,7 +91,7 @@ def test_the_callee_cache_is_keyed_on_the_callee_object_not_its_address():
     def outer() -> Bool:
         return inner()
 
-    cache = getattr(outer, "_DPP__callees")
+    cache = outer._callees()
     assert cache, "nothing was absorbed, so this test is not checking anything"
     assert all(isinstance(k, DPP) for k in cache), f"keys are {[type(k) for k in cache]}"
 
@@ -168,7 +168,7 @@ def _examples_and_their_callees() -> list[DPP]:
                      if isinstance(value, DPP))
     pending = list(found)
     while pending:
-        for callee in getattr(pending.pop(), "_DPP__callees"):
+        for callee in pending.pop()._callees():
             if callee not in found:
                 found[callee] = None
                 pending.append(callee)
@@ -183,7 +183,7 @@ def test_a_callers_program_holds_each_callees_program_as_it_is():
         assert reachable(program) == list(range(len(program.bodies))), caller.name()
         called = set(program.main.callees())
         held = {intern(Program(program.bodies, i)) for i in called}
-        for callee in getattr(caller, "_DPP__callees"):
+        for callee in caller._callees():
             assert callee.program() in held, (caller.name(), callee.name())
 
 

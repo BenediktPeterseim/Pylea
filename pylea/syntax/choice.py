@@ -38,8 +38,9 @@ import operator
 from collections.abc import Iterable, Sequence
 from typing import Iterator, TypeVar, overload
 
-from pylea.syntax.dpp import DPP, Bool, active_definition
+from pylea.syntax.dpp import Bool
 from pylea.syntax.enum import Enum
+from pylea.syntax.traced import Traced, active_definition
 from pylea.syntax.variable import Variable, require_definition
 
 _V = TypeVar('_V', bound=Variable)
@@ -75,7 +76,7 @@ class Remainder(Sequence[_V]):
     def __init__(self, choices: tuple[_V, ...], index_type: type[Enum],
                  ascending: list[_Position],
                  last: tuple[_Position, list[_Condition]] | None,
-                 definition: DPP) -> None:
+                 definition: Traced) -> None:
         self._choices = choices
         self._index_type = index_type
         # The drawn positions in ascending order, apart from `last`.

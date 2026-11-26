@@ -140,7 +140,7 @@ def require_definition(what: str) -> None:
     Called first by what builds a constant or a draw, so that the message names what the
     user wrote rather than the primitive it records.
     """
-    from pylea.syntax.dpp import active_definition
+    from pylea.syntax.traced import active_definition
     if active_definition() is None:
         raise RuntimeError(
             f"{what} was called outside a DPP definition: flip, observe, operations on "
@@ -392,7 +392,8 @@ class Variable(ABC):
             >>> prob(odd)
             0.5
         """
-        from pylea.syntax.dpp import active_definition, Bool as BoolType
+        from pylea.syntax.dpp import Bool as BoolType
+        from pylea.syntax.traced import active_definition
         if active_definition() is None:
             return self is other  # type: ignore
         if self._fixed_order(other) is not None:
@@ -423,7 +424,8 @@ class Variable(ABC):
 
         Outside a definition this is ordinary identity, as `__eq__` is.
         """
-        from pylea.syntax.dpp import active_definition, Bool as BoolType
+        from pylea.syntax.dpp import Bool as BoolType
+        from pylea.syntax.traced import active_definition
         if active_definition() is None:
             return self is not other  # type: ignore
         if self._fixed_order(other) is not None:
