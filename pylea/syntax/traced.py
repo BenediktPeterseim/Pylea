@@ -12,6 +12,12 @@ before the function runs, `Traced._end_tracing` completes the record once it has
 and `Traced._call_producing` says which call of another definition computes a variable,
 which is where a name continues after ``/``.
 
+`Traced.make_output`, `Traced.make_input` and `Traced.do` make a new definition from this
+one at variables given by name, through `Traced._transformed`, which rewrites the
+subclass's form (`pylea.ir.transform` for a DPP).  The new definition has the names of
+the definition traced from a function behind it, so that transformations compose, and
+`Traced._moved` locates a variable of that definition in the new one's form.
+
 The definition being traced is kept per thread and per asyncio task, and
 `active_definition` returns it.  A definition traced while another one is, such as a helper
 made inside a definition, suspends the outer one until it is complete.
@@ -20,7 +26,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from inspect import Parameter
-from typing import Any, Callable, ClassVar, NamedTuple, get_args, get_origin
+from typing import (Any, Callable, ClassVar, Literal, NamedTuple, Self, get_args,
+                    get_origin)
 import contextvars
 import inspect
 import sys
@@ -166,6 +173,23 @@ class Traced(ABC):
         and the output variables are set."""
 
     @abstractmethod
+    def _input_wires(self) -> set[int]:
+        """The wires of the inputs of this definition's main body, in its program."""
+
+    @abstractmethod
+    def _moved(self, found: Located) -> Located:
+        """`found`, located in the program of the definition this one was transformed from,
+        located in this definition's program."""
+
+    @abstractmethod
+    def _transformed(self, kind: Literal["expose", "open", "fix"], found: list[Located],
+                     names: tuple[str, ...],
+                     values: list[tuple[int, ...]] | None = None) -> Self:
+        """This definition rewritten by `kind`, one of ``"expose"``, ``"open"`` and
+        ``"fix"`` (`pylea.ir.transform`), at the variables `found` that `names` name, with
+        `values` the bits of the value of each for ``"fix"``."""
+
+    @abstractmethod
     def _call_producing(self, x: Variable) -> tuple[int, Traced] | None:
         """The position of the step of this definition that calls another definition and
         computes `x`, and the definition it calls; `None` where `x` is an input or an
@@ -223,6 +247,9 @@ class Traced(ABC):
         # Every name of a variable of this definition, read when its function returned;
         # `None` for a definition not traced from a function.
         self.__names: dict[str, Variable] | None = None
+        # For a definition made by a transformation, the one traced from a function whose
+        # names it has.
+        self.__origin: Traced | None = None
 
     def _complete(self, inputs: tuple[Variable, ...], outputs: tuple[Variable, ...]) -> None:
         """Nothing, having set the input and output variables; no variable of the definition
@@ -454,15 +481,17 @@ class Traced(ABC):
             >>> list(cooling.names("pumps[1]"))
             ['pumps[1]/motor', 'pumps[1]/seal']
 
-        Raises `ValueError` where `inside` names no variable, or one that no call of
-        another definition computes, such as one an operation of the language computes:
-        a call of `pylea.syntax.dpp.at_least`, or ``x == y``, has no names inside.  Raises
-        `ValueError` for a definition not traced from a function, such as the result of
-        `pylea.syntax.dpp.DPP.simplified`, whose variables have no names.
+        A definition made by `make_output`, `make_input` or `do` has the names of the one it
+        was made from.  Raises `ValueError` where `inside` names no variable, or one that no
+        call of another definition computes, such as one an operation of the language
+        computes: a call of `pylea.syntax.dpp.at_least`, or ``x == y``, has no names
+        inside.  Raises `ValueError` for a definition made from a program rather than
+        traced from a function, such as the result of `pylea.syntax.dpp.DPP.simplified`,
+        whose variables have no names.
         """
         if inside is None:
             return {name: type(x) for name, x in self._named_variables().items()}
-        found = self._variable_named(inside)
+        found = self._locate(inside)
         call = found.definition._call_producing(found.variable)
         prefix = "/".join(_names.parsed(inside))
         if call is None:
@@ -470,41 +499,210 @@ class Traced(ABC):
         return {f"{prefix}/{name}": type(x)
                 for name, x in call[1]._named_variables().items()}
 
+    def make_output(self, *names: str) -> Self:
+        """This definition, also returning each variable one of `names` names, after its own
+        outputs and in the order given.
+
+        Every call on the way to the variable passes it up, and other calls of the same
+        definitions are unchanged.  Discarding the new outputs gives this definition
+        again.  The diagnosis of a cooling system that has failed:
+
+            >>> from pylea import DPP, Bool, at_least, flip, observe, prob
+            >>> @DPP
+            ... def cooling_fails() -> Bool:
+            ...     power = flip(0.001)
+            ...     pump_a = power | flip(0.01)
+            ...     pump_b = power | flip(0.01)
+            ...     sensors = [flip(0.02) for _ in range(3)]
+            ...     return (pump_a & pump_b) | at_least(2, *sensors)
+            >>> cooling_fails.make_output("power")
+            <DPP cooling_fails() -> tuple[Bool, Bool]>
+            >>> @DPP
+            ... def power_given_failure() -> Bool:
+            ...     fails, power = cooling_fails.make_output("power")()
+            ...     observe(fails)
+            ...     return power
+            >>> round(prob(power_given_failure), 3)
+            0.438
+
+        Raises `ValueError` for a name that names no variable, as `names` does, and
+        `TypeError` where no name is given.
+        """
+        return self._transformed("expose", self._targets(names, "make_output"), names)
+
+    def make_input(self, *names: str) -> Self:
+        """This definition with each variable one of `names` names replaced by a new input,
+        after its own inputs and in the order given.
+
+        Every read of the variable reads the new input instead, which every call on the way
+        to the variable passes down, and other calls of the same definitions are
+        unchanged.  Where the variable is defined by a coin flip, or by anything else that
+        reads no other variable, this definition is the new one with the input drawn as
+        the variable was, so its probabilities are those of the new one averaged over the
+        variable's values:
+
+            >>> from pylea import DPP, Bool, at_least, flip, prob
+            >>> @DPP
+            ... def cooling_fails() -> Bool:
+            ...     power = flip(0.001)
+            ...     pump_a = power | flip(0.01)
+            ...     pump_b = power | flip(0.01)
+            ...     sensors = [flip(0.02) for _ in range(3)]
+            ...     return (pump_a & pump_b) | at_least(2, *sensors)
+            >>> opened = cooling_fails.make_input("power")
+            >>> opened
+            <DPP cooling_fails(power: Bool) -> Bool>
+            >>> averaged = 0.001 * prob(opened, True) + 0.999 * prob(opened, False)
+            >>> round(averaged, 9) == round(prob(cooling_fails), 9)
+            True
+
+        Where the variable reads other variables, the new definition no longer depends on
+        them through it, which is the intervention of `do`.  An observation of the variable
+        reads the new input, and so constrains it.  Raises `ValueError` for a name that
+        names no variable, for an input of this definition, and where two names name the
+        same variable; `TypeError` where no name is given.
+        """
+        return self._transformed("open", self._targets(names, "make_input", settable=True),
+                                 names)
+
+    def do(self, settings: dict[str, object] | None = None, /, **more: object) -> Self:
+        """This definition with each variable named in `settings` or `more` set to the value
+        given for it: the intervention ``do(x = v)`` of causal inference [1].
+
+        It is `make_input` with the new inputs fixed to the values.  Setting a variable
+        differs from conditioning on it where it shares a cause with the outputs: pump A of
+        a cooling system out for maintenance says nothing about the power supply both
+        pumps depend on, where a failure of pump A observed makes a failure of the power
+        supply more probable.
+
+            >>> from pylea import DPP, Bool, at_least, flip, observe, prob
+            >>> @DPP
+            ... def cooling_fails() -> Bool:
+            ...     power = flip(0.001)
+            ...     pump_a = power | flip(0.01)
+            ...     pump_b = power | flip(0.01)
+            ...     sensors = [flip(0.02) for _ in range(3)]
+            ...     return (pump_a & pump_b) | at_least(2, *sensors)
+            >>> round(prob(cooling_fails.do(pump_a=True)), 6)
+            0.012161
+            >>> @DPP
+            ... def given_pump_a_failed() -> Bool:
+            ...     fails, pump_a = cooling_fails.make_output("pump_a")()
+            ...     observe(pump_a)
+            ...     return fails
+            >>> round(prob(given_pump_a_failed), 6)
+            0.101147
+
+        A name that is not an identifier, such as one through a call, is given as a key of
+        `settings`: ``f.do({"plant/pump_a": True})``.  Each value is checked as a constant
+        of the variable's type is, raising `ValueError` for a value the type does not hold
+        and `TypeError` for a variable or a value of the wrong kind.  Raises `ValueError`
+        for a name that names no variable, for an input of this definition, and where two
+        names name the same variable; `TypeError` where no setting is given.
+
+        [1] J. Pearl.  *Causality: Models, Reasoning, and Inference*, 2nd edition.
+        Cambridge University Press, 2009.
+        """
+        given = dict(settings or {})
+        both = sorted(set(given) & set(more))
+        if both:
+            raise TypeError(f"do: {', '.join(map(repr, both))} given both in the dict and "
+                            "as a keyword")
+        given.update(more)
+        names = tuple(given)
+        found = self._targets(names, "do", settable=True)
+        values = []
+        for name, f in zip(names, found):
+            value, t = given[name], type(f.variable)
+            if isinstance(value, Variable):
+                raise TypeError(f"do: {name!r} is set to a variable; give a value of type "
+                                f"{t.__name__}")
+            try:
+                bits = t.encoding()(value).to_bits()
+            except (TypeError, ValueError) as exc:
+                raise type(exc)(f"do: {name!r}: {exc}") from None
+            values.append(tuple(int(b) for b in bits))
+        return self._transformed("fix", found, names, values)
+
+    def _targets(self, names: tuple, what: str, *, settable: bool = False) -> list[Located]:
+        """The variable each of `names` names, for the transformation `what`.
+
+        With `settable`, an input of this definition and two names of one variable are
+        refused, since neither can be replaced by a new input or a value.
+        """
+        if not names:
+            raise TypeError(f"{what} needs at least one name of a variable")
+        for name in names:
+            if not isinstance(name, str):
+                raise TypeError(f"{what}: a name is a str; got {name!r}")
+        found = [self._locate(name) for name in names]
+        if settable:
+            inputs = self._input_wires()
+            seen: dict[tuple, str] = {}
+            for name, f in zip(names, found):
+                if not f.path and set(f.wires) <= inputs:
+                    raise ValueError(f"{what}: {name!r} is an input of {self.__name}; give "
+                                     f"its value as an argument, as in prob({self.__name}, "
+                                     "...)")
+                key = (f.path, frozenset(f.wires))
+                if key in seen:
+                    raise ValueError(f"{what}: {seen[key]!r} and {name!r} name the same "
+                                     "variable")
+                seen[key] = name
+        return found
+
+    def _origin(self) -> Traced | None:
+        """The definition traced from a function whose names this one has, for one made by
+        a transformation; `None` otherwise."""
+        return self.__origin
+
+    def _carry_names_of(self, definition: Traced) -> None:
+        """Nothing, having given this definition, made from `definition` by a
+        transformation, the names of the definition traced from a function behind it."""
+        self.__origin = (definition if definition.__origin is None
+                         else definition.__origin)
+
     def _named_variables(self) -> dict[str, Variable]:
         """Every name of a variable of this definition, not through calls, with the
-        variable; `ValueError` for a definition not traced from a function."""
+        variable; `ValueError` for a definition made from a program rather than traced
+        from a function or transformed from one."""
+        if self.__origin is not None:
+            return self.__origin._named_variables()
         if self.__names is None:
             raise ValueError(f"{self.__name} was made from a program rather than traced "
                              "from a function, so its variables have no names")
         return self.__names
 
-    def _variable_named(self, name: str) -> Named:
-        """The variable `name` names, with the calls leading to it.
+    def _locate(self, name: str) -> Located:
+        """The variable `name` names, and where it is in this definition's program.
 
         Raises `ValueError` where `name` is not a name, names no variable, or enters a call
-        through a variable that no call computes, and for a definition on the way that was
-        not traced from a function.
+        through a variable that no call of another definition computes, and for a
+        definition on the way made from a program rather than traced from a function.
         """
-        segments = _names.parsed(name)
-        definition: Traced = self
-        calls: list[tuple[Traced, int]] = []
-        for i, segment in enumerate(segments):
-            where = (definition.__name if i == 0 else
-                     f"{definition.__name}, called as {'/'.join(segments[:i])!r} in "
-                     f"{self.__name}")
-            known = definition._named_variables()
-            x = known.get(segment)
-            if x is None:
-                raise _names.unknown(segment, where, known)
-            if i == len(segments) - 1:
-                return Named(tuple(calls), definition, x)
-            call = definition._call_producing(x)
-            if call is None:
-                raise ValueError(_not_a_call("/".join(segments[:i + 1]), self.__name,
-                                             name))
-            calls.append((definition, call[0]))
-            definition = call[1]
-        raise AssertionError("a name has at least one segment")
+        return self._located(_names.parsed(name), 0, self.__name)
+
+    def _located(self, segments: tuple[str, ...], i: int, top: str) -> Located:
+        """The variable ``segments[i:]`` names in this definition, reached from `top` by
+        ``segments[:i]``, and where it is in this definition's program."""
+        if self.__origin is not None:
+            return self._moved(self.__origin._located(segments, i, top))
+        known = self._named_variables()
+        segment = segments[i]
+        x = known.get(segment)
+        if x is None:
+            where = (self.__name if i == 0 else f"{self.__name}, called as "
+                     f"{'/'.join(segments[:i])!r} in {top}")
+            raise _names.unknown(segment, where, known)
+        if i == len(segments) - 1:
+            return Located(self, x, (), tuple(b.wire for b in x.bits()))
+        call = self._call_producing(x)
+        if call is None:
+            raise ValueError(_not_a_call("/".join(segments[:i + 1]), top,
+                                         "/".join(segments)))
+        position, callee = call
+        inner = callee._located(segments, i + 1, top)
+        return inner._replace(path=(position,) + inner.path)
 
 
 def _not_a_call(prefix: str, where: str, name: str) -> str:
@@ -515,10 +713,13 @@ def _not_a_call(prefix: str, where: str, name: str) -> str:
             "the language computes, such as &, == or at_least, has no names inside")
 
 
-class Named(NamedTuple):
-    """The variable a name names, in the definition that has it, and the calls leading
-    there: for each definition on the way, the position of the step that calls the next."""
+class Located(NamedTuple):
+    """The variable a name names, in the definition traced from a function that has it, and
+    where it is in the program of the definition the name was looked up in: the position
+    of the call in each body on the way from the main one, and the variable's wires in
+    the body that reaches."""
 
-    calls: tuple[tuple[Traced, int], ...]
     definition: Traced
     variable: Variable
+    path: tuple[int, ...]
+    wires: tuple[int, ...]

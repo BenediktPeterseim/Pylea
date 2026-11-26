@@ -15,7 +15,7 @@ def _wires(x) -> tuple[int, ...]:
 
 def _named(f, name: str):
     """The variable `name` names in `f`."""
-    return f._variable_named(name).variable
+    return f._locate(name).variable
 
 
 def test_names_are_the_identifiers_bound_when_the_body_returns():
@@ -107,9 +107,9 @@ def test_a_path_through_a_call_reaches_the_callees_variables():
         b = pump()
         return a & b
 
-    found = plant._variable_named("b/motor")
+    found = plant._locate("b/motor")
     assert found.definition is pump
-    assert [(d.name(), position) for d, position in found.calls] == [("plant", 1)]
+    assert found.path == (1,)                   # the second step of plant calls pump
     assert list(plant.names()) == ["a", "b"]
     assert list(plant.names("b")) == ["b/motor"]
 
@@ -125,8 +125,7 @@ def test_both_results_of_an_unpacked_call_enter_the_same_call():
         high, low = pair()
         return high | low
 
-    assert user._variable_named("high/cause").calls == user._variable_named(
-        "low/cause").calls
+    assert user._locate("high/cause").path == user._locate("low/cause").path
 
 
 def test_a_path_through_a_primitive_result_raises():
@@ -136,7 +135,7 @@ def test_a_path_through_a_primitive_result_raises():
         return both
 
     with pytest.raises(ValueError, match="'both' in gate is not computed by a call"):
-        gate._variable_named("both/x")
+        gate._locate("both/x")
 
 
 def test_a_name_does_not_enter_an_operation_computed_by_a_circuit():
@@ -156,7 +155,7 @@ def test_a_name_does_not_enter_an_operation_computed_by_a_circuit():
         with pytest.raises(ValueError, match=f"'{name}' in plant is not computed by a call"):
             plant.names(name)
     with pytest.raises(ValueError, match="an operation of the language"):
-        plant._variable_named("vote/cs[0]")
+        plant._locate("vote/cs[0]")
 
 
 def test_listing_names_reads_only_the_definition_asked_about(monkeypatch):
@@ -205,7 +204,7 @@ def test_the_variables_of_a_simplified_dpp_have_no_names():
 
     assert list(caller.names()) == ["result"]
     with pytest.raises(ValueError, match="made from a program rather than traced"):
-        caller._variable_named("result/heads")
+        caller._locate("result/heads")
     with pytest.raises(ValueError, match="made from a program rather than traced"):
         caller.names("result")
 
@@ -219,9 +218,9 @@ def test_an_unknown_name_raises_with_the_closest_ones():
 
     with pytest.raises(ValueError, match=r"plant has no variable named 'pump_c'; "
                                          r"closest: pump_[ab], pump_[ab]$"):
-        plant._variable_named("pump_c")
+        plant._locate("pump_c")
     with pytest.raises(ValueError, match="is not a name"):
-        plant._variable_named("pump_a(1)")
+        plant._locate("pump_a(1)")
 
 
 def test_names_are_read_in_nested_definitions():

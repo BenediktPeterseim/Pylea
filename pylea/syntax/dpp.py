@@ -52,7 +52,7 @@ A primitive that would need a matrix of more than ``2**20`` entries and has no f
 narrower primitives is refused when it is recorded.
 """
 from __future__ import annotations
-from typing import Any, Callable, Iterable, Literal, NamedTuple, TypeVar, overload
+from typing import Any, Callable, Iterable, Literal, NamedTuple, Self, TypeVar, overload
 from abc import ABC, abstractmethod
 from collections.abc import Iterable as _IterableABC
 import numbers
@@ -63,6 +63,7 @@ from pylea.syntax.compiled import Compiled, DEFAULT_KAPPA, check_compile_options
 from pylea.syntax.encoding import BitEncoded, Encoding
 from pylea.ir.body import Body, BodyBuilder, Op
 from pylea.ir.prim import Prim as _Prim, Tag as _Tag
+from pylea.ir.transform import Moved, Target, rewritten as _rewritten
 from pylea.ir.program import (Program, intern_with_remap as _intern_with_remap,
                               reachable as _reachable)
 
@@ -468,6 +469,9 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         self.__is_discardable: bool | None = None
         # This DPP with its inputs fixed, per tuple of values, made by `_at`.
         self.__at: dict = {}
+        # For a DPP made by a transformation, how each transformation since the DPP traced
+        # from a function moved its variables, in order.
+        self.__moves: tuple[Moved, ...] = ()
 
     _accepted_types = "a subclass of Variable"
 
@@ -532,13 +536,14 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
     def _from_program(cls, program: Program, input_types: tuple[DataType, ...],
                       output_types: tuple[DataType, ...], name: str,
                       parameter_names: tuple[str, ...] = (),
-                      output_names: tuple[str | None, ...] = ()) -> DPP:
+                      output_names: tuple[str | None, ...] = ()) -> Self:
         """A `DPP` standing for `program`, with the given interface and name.
 
         For a `Program` that was not traced from a function, which is what `simplified`
-        returns.  The root body must carry one wire per bit the types declare, and
-        `ValueError` says so where it does not.  `output_names` labels the outputs, by
-        position; its variables have no names.
+        and the transformations of `pylea.syntax.traced.Traced` return.  The root body must
+        carry one wire per bit the types declare, and `ValueError` says so where it does
+        not.  `output_names` labels the outputs, by position; its variables have no names,
+        unless a transformation gives it those of the DPP it was made from.
 
         The variables are made between `_declare` and `_complete`, since `Bool` refuses a
         definition that is complete.  None of the state tracing needs is set up: a DPP
@@ -583,6 +588,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         self.__simplified = None
         self.__is_discardable = None
         self.__at = {}
+        self.__moves = ()
         return self
 
     def program(self: DPP) -> Program:
@@ -1203,6 +1209,65 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 self.name(), self.parameter_names(), self._output_names())
         return self.__simplified
 
+    def _input_wires(self) -> set[int]:
+        return set(self.program().main.inputs)
+
+    def _moved(self, found):
+        target = Target(found.path, found.wires)
+        for moved in self.__moves:
+            target = moved.located(target)
+        return found._replace(path=target.path, wires=target.wires)
+
+    def _transformed(self, kind, found, names, values=None) -> Self:
+        program, moved = _rewritten(self.program(), [Target(f.path, f.wires) for f in found],
+                                    kind, values or ())
+        added = tuple(type(f.variable) for f in found)
+        input_types, output_types = self.input_types(), self.output_types()
+        parameter_names, output_names = self.parameter_names(), self._output_names()
+        if kind == "open":
+            input_types += added
+            if parameter_names or not self.input_types():
+                parameter_names += names
+        elif kind == "expose":
+            output_types += added
+            output_names += names
+        made = type(self)._from_program(program, input_types, output_types, self.name(),
+                                        parameter_names, output_names)
+        made.__moves = self.__moves + (moved,)
+        made._carry_names_of(self)
+        made.__labels = None
+        made.__assembly = self._carried(made._assembled(), moved)
+        return made
+
+    def _carried(self: DPP, made: _Assembly, moved: Moved) -> _Assembly:
+        """`made`, the assembly of a DPP this one was rewritten into, with the labels of this
+        one's program carried to the bodies standing for them, op positions moved where
+        constants were inserted."""
+        old = self._assembled()
+        body_names: dict[int, str] = {}
+        op_names: dict[int, dict[int, str]] = {}
+        op_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
+        wire_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
+        for new, (original, path) in moved.origins.items():
+            shift = moved.positions.get(path) if path is not None else None
+
+            def at(j: int, shift=shift) -> int:
+                return shift[j] if shift else j
+
+            if original in old.body_names:
+                body_names[new] = old.body_names[original]
+            if original in old.op_names:
+                op_names[new] = {at(j): name for j, name in old.op_names[original].items()}
+            if original in old.op_groups:
+                op_groups[new] = tuple(tuple(at(j) for j in group)
+                                       for group in old.op_groups[original])
+            if original in old.wire_groups:
+                wire_groups[new] = old.wire_groups[original]
+        root = made.program.root
+        wire_groups[root] = tuple(dict.fromkeys(wire_groups.get(root, ())
+                                                + made.wire_groups.get(root, ())))
+        return _Assembly(made.program, body_names, op_names, op_groups, wire_groups)
+
     def _at(self: DPP, values: tuple) -> DPP:
         """This DPP with its inputs fixed to `values`, as a DPP without inputs calling it
         with them, made once per tuple of values of the same types.
@@ -1306,13 +1371,22 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         return dependency_graph_of(self.program(), **_overridden(supplied, kwargs))
 
     def _labels(self: DPP) -> dict[tuple[int, ...], str]:
-        """The label of each variable with a name, keyed by its wires: the first of its
-        names, in the order `pylea.syntax.traced.Traced.names` lists them.  Empty for a
-        DPP made from a program."""
+        """The label of each variable of the main definition with a name, keyed by its
+        wires: the first of its names, in the order `pylea.syntax.traced.Traced.names`
+        lists them.  Empty for a DPP made from a program; for one made by a
+        transformation, those of the DPP it was made from, where the variables moved."""
         if self.__labels is None:
             labels: dict[tuple[int, ...], str] = {}
-            for name, x in self._named_variables().items():
-                labels.setdefault(tuple(b.wire for b in x.bits()), name)
+            origin = self._origin()
+            if self.__traced:
+                for name, x in self._named_variables().items():
+                    labels.setdefault(tuple(b.wire for b in x.bits()), name)
+            elif isinstance(origin, DPP):
+                for wires, label in origin._labels().items():
+                    target = Target((), wires)
+                    for moved in self.__moves:
+                        target = moved.located(target)
+                    labels.setdefault(target.wires, label)
             self.__labels = labels
         return self.__labels
 
