@@ -43,14 +43,28 @@ prob(cooling_fails)
 cooling_fails.diagram()
 
 # %% [markdown]
+# `importance` gives the importance measures of every named event: Birnbaum, risk
+# achievement worth (RAW), risk reduction worth (RRW) and Fussell-Vesely, each computed by
+# setting the event to failed or working.
+
+# %%
+from pylea import importance
+
+print(importance(cooling_fails))
+
+# %% [markdown]
+# Pump A out for maintenance is pump A set to failed, which `do` does by name:
+
+# %%
+prob(cooling_fails.do(pump_a=True))
+
+# %% [markdown]
 # ## The Radio Block Centre
 #
 # The Radio Block Centre (RBC) of the European Train Control System computes the movement
 # authorities of trains.  The fault tree and the failure rates are from [1], as published
 # in the FFORT benchmark suite [2]; repair is left out.  A component with failure rate `λ`
-# has failed after `t` hours with probability `1 - exp(-λ t)`.  `rbc` returns the failure
-# events of the five subsystems rather than only the top-level event, so that the same DPP
-# also answers which subsystem caused a failure.
+# has failed after `t` hours with probability `1 - exp(-λ t)`.
 
 # %%
 import math
@@ -63,35 +77,25 @@ RATES = {  # failures per hour
     "power supply": 1.8182e-5, "WAN card": 2.5e-6, "bus": 4.4444e-6,
     "GSM-R card": 5.7078e-6, "CPU board": 7.4074e-6, "FPGA": 3.003e-9,
 }
-SUBSYSTEMS = ["power", "WAN interface", "system bus", "GSM-R interface", "processing"]
+SUBSYSTEMS = ["power", "wan", "bus", "gsmr", "processing"]
 
 
-def rbc(hours: float) -> DPP:
-    """Whether each subsystem of the RBC has failed after `hours` of operation."""
+def rbc_fails(hours: float) -> DPP:
+    """The event that the RBC has failed after `hours` of operation."""
 
     def failed(component: str) -> Bool:
         return flip(1 - math.exp(-RATES[component] * hours))
 
     @DPP
-    def subsystems() -> tuple[Bool, Bool, Bool, Bool, Bool]:
+    def fails() -> Bool:
         power = failed("power supply") & failed("power supply") & failed("power supply")
         wan = failed("WAN card") & failed("WAN card")
         bus = failed("bus") & failed("bus")
         gsmr = failed("GSM-R card") & failed("GSM-R card")
         cpus = at_least(2, failed("CPU board"), failed("CPU board"), failed("CPU board"))
         voter = failed("FPGA") & failed("FPGA")
-        return power, wan, bus, gsmr, cpus | voter
-
-    return subsystems
-
-
-def rbc_fails(hours: float) -> DPP:
-    """The event that the RBC has failed after `hours`."""
-    subsystems = rbc(hours)
-
-    @DPP
-    def fails() -> Bool:
-        return Bool.any(subsystems())
+        processing = cpus | voter
+        return power | wan | bus | gsmr | processing
 
     return fails
 
@@ -107,28 +111,29 @@ plt.ylabel("P(RBC failed)")
 plt.show()
 
 # %% [markdown]
-# Which subsystem has failed, given that the RBC failed within a year; `observe`
-# conditions on the top-level event:
+# Which subsystem has failed, given that the RBC failed within a year.  `make_output`
+# returns a subsystem's event beside the top-level event, by the name it has in `fails`,
+# and `observe` conditions on the top-level event:
 
 
 # %%
 def cause(name: str, hours: float) -> DPP:
-    subsystems = rbc(hours)
+    with_subsystem = rbc_fails(hours).make_output(name)
 
     @DPP
     def failed() -> Bool:
-        state = subsystems()
-        observe(Bool.any(state))
-        return state[SUBSYSTEMS.index(name)]
+        fails, subsystem = with_subsystem()
+        observe(fails)
+        return subsystem
 
     return failed
 
 
 for name in SUBSYSTEMS:
-    print(f"{name:<16} {prob(cause(name, YEAR)):.4f}")
+    print(f"{name:<12} {prob(cause(name, YEAR)):.4f}")
 
 # %%
-rbc(YEAR).diagram()
+rbc_fails(YEAR).diagram()
 
 # %% [markdown]
 # ## Fault trees in the `.dft` format
@@ -145,9 +150,8 @@ from pylea.utility.dft_to_dpp import dft_to_python
 print(dft_to_python(Path("rbc.dft").read_text(), lambda_t=YEAR))
 
 # %% [markdown]
-# The result is ordinary Pylea code, so it can be copied and edited like any other DPP:
-# to change the tree, or to return the subsystem events instead of `System` and then
-# condition on the top-level event, as `cause` does above.
+# The result is ordinary Pylea code, so it can be copied and edited like any other DPP, and
+# its events have names, so `make_output`, `do` and `importance` reach them as above.
 #
 # ## References
 #

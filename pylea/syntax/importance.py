@@ -30,7 +30,6 @@ with the weight of either output gives the normaliser of each.
 The sampling engine answers by separate queries instead, `prob(f)` and ``prob(f.do(...))``
 for each name and value, and the measures follow from their intervals.
 """
-from __future__ import annotations
 
 import math
 import time

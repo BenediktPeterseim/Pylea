@@ -177,12 +177,12 @@ class Traced(ABC):
         """The wires of the inputs of this definition's main body, in its program."""
 
     @abstractmethod
-    def _moved(self, found: Located) -> Located:
+    def _moved(self, found: _Located) -> _Located:
         """`found`, located in the program of the definition this one was transformed from,
         located in this definition's program."""
 
     @abstractmethod
-    def _transformed(self, kind: Literal["expose", "open", "fix"], found: list[Located],
+    def _transformed(self, kind: Literal["expose", "open", "fix"], found: list[_Located],
                      names: tuple[str, ...],
                      values: list[tuple[int, ...]] | None = None) -> Self:
         """This definition rewritten by `kind`, one of ``"expose"``, ``"open"`` and
@@ -624,7 +624,7 @@ class Traced(ABC):
             values.append(tuple(int(b) for b in bits))
         return self._transformed("fix", found, names, values)
 
-    def _targets(self, names: tuple, what: str, *, settable: bool = False) -> list[Located]:
+    def _targets(self, names: tuple, what: str, *, settable: bool = False) -> list[_Located]:
         """The variable each of `names` names, for the transformation `what`.
 
         With `settable`, an input of this definition and two names of one variable are
@@ -673,7 +673,7 @@ class Traced(ABC):
                              "from a function, so its variables have no names")
         return self.__names
 
-    def _locate(self, name: str) -> Located:
+    def _locate(self, name: str) -> _Located:
         """The variable `name` names, and where it is in this definition's program.
 
         Raises `ValueError` where `name` is not a name, names no variable, or enters a call
@@ -682,7 +682,7 @@ class Traced(ABC):
         """
         return self._located(_names.parsed(name), 0, self.__name)
 
-    def _located(self, segments: tuple[str, ...], i: int, top: str) -> Located:
+    def _located(self, segments: tuple[str, ...], i: int, top: str) -> _Located:
         """The variable ``segments[i:]`` names in this definition, reached from `top` by
         ``segments[:i]``, and where it is in this definition's program."""
         if self.__origin is not None:
@@ -695,7 +695,7 @@ class Traced(ABC):
                      f"{'/'.join(segments[:i])!r} in {top}")
             raise _names.unknown(segment, where, known)
         if i == len(segments) - 1:
-            return Located(self, x, (), tuple(b.wire for b in x.bits()))
+            return _Located(self, x, (), tuple(b.wire for b in x.bits()))
         call = self._call_producing(x)
         if call is None:
             raise ValueError(_not_a_call("/".join(segments[:i + 1]), top,
@@ -713,7 +713,7 @@ def _not_a_call(prefix: str, where: str, name: str) -> str:
             "the language computes, such as &, == or at_least, has no names inside")
 
 
-class Located(NamedTuple):
+class _Located(NamedTuple):
     """The variable a name names, in the definition traced from a function that has it, and
     where it is in the program of the definition the name was looked up in: the position
     of the call in each body on the way from the main one, and the variable's wires in

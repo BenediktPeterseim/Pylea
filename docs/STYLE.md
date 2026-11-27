@@ -58,6 +58,13 @@ the paper's title anywhere in the repository.
   wire may be several bits wide, but a primitive reads and writes one wire per bit, so a
   variable of several bits written in `pylea.syntax` is several wires of a `Body`.  A definition's **input variables** and **output
   variables** are its parameters and return values.
+* **name of a variable**: the identifier the variable is bound to when its definition
+  returns, with ``[key]`` for an element of a list, tuple or dict and ``.field`` for a
+  field, and ``/`` for a variable inside a call, as ``pumps[1]/motor``.  A name is not part
+  of the semantics.  Write "name", not "address" or "label"; a label is what a diagram or a
+  listing writes, the first name of a variable.
+* **setting a variable**: replacing it by a value, `do`; the intervention of causal
+  inference, as opposed to conditioning on it, `observe`.
 * **primitive**: an assignment's function that is not a name, such as a gate, a flip, an
   observation or a matrix; in the IR, a `Prim`.
 * **coin flip**: the random choice of one bit, `flip(p)`, true with probability `p`. Never shorten to "flip" unless you refer to the Pylea function `flip`. Correct where you see it used shortened.

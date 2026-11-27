@@ -324,6 +324,63 @@ calling the DPP.  Printing divides them by their sum, and `LikelihoodTable.norma
 gives a table of the divided values, as in the
 [German tank problem](examples/bayesian_statistics.html).
 
+## Asking about a part of a DPP
+
+**A variable has a name: the identifier it is bound to when the function returns.**  An
+element of a list, tuple or dict bound to one is named with ``[key]``, and a variable
+inside a call with ``/``, as ``pumps[1]/motor``.  `DPP.names` lists the names of a DPP's
+own variables:
+
+    >>> list(cooling_fails.names())
+    ['power', 'pump_a', 'pump_b', 'sensors[0]', 'sensors[1]', 'sensors[2]']
+
+A name selects a variable for one of three transformations, each returning a new DPP:
+`DPP.do` sets the variable to a value, `DPP.make_output` also returns it, and
+`DPP.make_input` replaces it by a new input.  Pump A out for maintenance is pump A set to
+failed:
+
+    >>> round(prob(cooling_fails.do(pump_a=True)), 6)
+    0.012161
+
+Observing a failure of pump A gives a different answer, since a failed pump A makes a
+failure of the power supply both pumps share more probable:
+
+    >>> @DPP
+    ... def given_pump_a_failed() -> Bool:
+    ...     fails, pump_a = cooling_fails.make_output("pump_a")()
+    ...     observe(pump_a)
+    ...     return fails
+    >>> round(prob(given_pump_a_failed), 6)
+    0.101147
+
+`make_output` also answers a diagnosis, without changing the DPP: the probability that the
+power supply failed, given that the system failed.
+
+    >>> @DPP
+    ... def power_given_failure() -> Bool:
+    ...     fails, power = cooling_fails.make_output("power")()
+    ...     observe(fails)
+    ...     return power
+    >>> round(prob(power_given_failure), 3)
+    0.438
+
+`importance` gives the importance measures of reliability engineering for each named
+`Bool` variable, every one defined by setting the variable, all from one computation:
+
+    >>> from pylea import importance
+    >>> print(importance(cooling_fails))
+    name       | Birnbaum |   RAW |   RRW | Fussell-Vesely
+    ------------------------------------------------------
+    power      |   0.9987 | 438.1 | 1.778 |         0.4375
+    pump_a     |  0.01098 | 5.328 | 1.928 |         0.4813
+    pump_b     |  0.01098 | 5.328 | 1.928 |         0.4813
+    sensors[0] |  0.03916 | 17.81 | 1.522 |         0.3431
+    sensors[1] |  0.03916 | 17.81 | 1.522 |         0.3431
+    sensors[2] |  0.03916 | 17.81 | 1.522 |         0.3431
+
+`pylea.syntax.names` says what has a name, and `pylea.syntax.importance` what each measure
+is.
+
 ## Drawing a DPP
 
 `pylea.syntax.dpp.DPP.diagram` draws a DPP as a diagram: one dot per variable, one box per
