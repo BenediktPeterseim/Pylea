@@ -281,3 +281,26 @@ def test_the_listing_of_a_transformed_dpp_keeps_its_labels():
     assert "    power = flip(0.001)" not in listing
     assert any(line.startswith("    power = ") for line in listing)
     assert any("pump_a = power | " in line for line in listing)
+
+
+def test_a_variable_assembled_without_a_step_of_its_own_cannot_be_set():
+    from pylea import Tuple
+
+    class Colour(Enum):
+        elements = ("R", "G", "B")
+
+    class Pair(Tuple):
+        types = (Colour, Bool)
+
+    @DPP
+    def green() -> Bool:
+        colour = Colour.random({"R": 0.5, "G": 0.3, "B": 0.2})
+        pair = Pair.of(colour, flip(0.4))       # the bits of `colour` and of the coin flip
+        return colour == "G"
+
+    for transformation in (lambda: green.do(pair=("R", True)),
+                           lambda: green.make_input("pair")):
+        with pytest.raises(ValueError, match="'pair' is assembled from other variables"):
+            transformation()
+    assert prob(green.do(colour="G")) == 1.0      # the variable it is made of can be set
+    assert green.make_output("pair").output_types() == (Bool, Pair)

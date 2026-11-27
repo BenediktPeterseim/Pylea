@@ -173,6 +173,12 @@ class Traced(ABC):
         and the output variables are set."""
 
     @abstractmethod
+    def _made_by_a_step(self, x: Variable) -> bool:
+        """Whether `x`, a variable of this definition, is one a step returned or an input,
+        rather than one assembled from other variables without a step of its own, as
+        `pylea.syntax.tuple.Tuple.of` assembles one, or as one bit of a wider variable is."""
+
+    @abstractmethod
     def _input_wires(self) -> set[int]:
         """The wires of the inputs of this definition's main body, in its program."""
 
@@ -538,8 +544,10 @@ class Traced(ABC):
         to the variable passes down, and other calls of the same definitions are
         unchanged.  Where the variable is defined by a coin flip, or by anything else that
         reads no other variable, this definition is the new one with the input drawn as
-        the variable was, so its probabilities are those of the new one averaged over the
-        variable's values:
+        the variable was: its semantics is the new one's averaged over the variable's
+        values.  So are its probabilities where no observation reads the variable, a query
+        dividing by the probability that the observations hold, which then depends on the
+        value:
 
             >>> from pylea import DPP, Bool, at_least, flip, prob
             >>> @DPP
@@ -627,8 +635,9 @@ class Traced(ABC):
     def _targets(self, names: tuple, what: str, *, settable: bool = False) -> list[_Located]:
         """The variable each of `names` names, for the transformation `what`.
 
-        With `settable`, an input of this definition and two names of one variable are
-        refused, since neither can be replaced by a new input or a value.
+        With `settable`, an input of this definition, a variable assembled from others
+        without a step of its own, and two names whose variables share bits are refused:
+        none can be replaced by a new input or a value without replacing others too.
         """
         if not names:
             raise TypeError(f"{what} needs at least one name of a variable")
@@ -638,17 +647,22 @@ class Traced(ABC):
         found = [self._locate(name) for name in names]
         if settable:
             inputs = self._input_wires()
-            seen: dict[tuple, str] = {}
             for name, f in zip(names, found):
                 if not f.path and set(f.wires) <= inputs:
                     raise ValueError(f"{what}: {name!r} is an input of {self.__name}; give "
                                      f"its value as an argument, as in prob({self.__name}, "
                                      "...)")
-                key = (f.path, frozenset(f.wires))
-                if key in seen:
-                    raise ValueError(f"{what}: {seen[key]!r} and {name!r} name the same "
-                                     "variable")
-                seen[key] = name
+                if not f.definition._made_by_a_step(f.variable):
+                    raise ValueError(
+                        f"{what}: {name!r} is assembled from other variables without a "
+                        "step of its own, as Tuple.of assembles one, so it cannot be set "
+                        "or replaced apart from them; name the variables it is made of")
+            for i in range(len(names)):
+                for j in range(i):
+                    if (found[i].path == found[j].path
+                            and set(found[i].wires) & set(found[j].wires)):
+                        raise ValueError(f"{what}: {names[j]!r} and {names[i]!r} name the "
+                                         "same variable, or variables sharing bits")
         return found
 
     def _origin(self) -> Traced | None:

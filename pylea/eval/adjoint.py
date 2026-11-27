@@ -58,7 +58,7 @@ from pylea.compile.plan import (
     Contract, Diagonal, Load, Plan, Reduce, Select, Spread, Transpose, operands,
 )
 from pylea.eval import kernels as K
-from pylea.eval.backend import Backend, ExtendedRangeBackend, NumpyBackend
+from pylea.eval.backend import Backend, ExtendedRangeBackend, NumpyBackend, _parts
 from pylea.eval.interp import (
     _NO_ERROR, _apply, _assignments, _callees_first, _certified, _slice_sum, product_of, run,
 )
@@ -67,11 +67,17 @@ from pylea.eval.interp import (
 @dataclass(frozen=True)
 class Environment:
     """The environment of one leaf: ``array * exp(log_scale)``, `array` having the leaf's
-    shape, and which evaluation produced it, as `pylea.eval.interp.Evaluation.path` says."""
+    shape, and which evaluation produced it, as `pylea.eval.interp.Evaluation.path` says.
+
+    `log_array` holds the natural logarithm of each entry, minus infinity for zero.  It
+    keeps the entries `array` cannot hold beside its largest one, more than about
+    ``2**1074`` times smaller, which an evaluation with an exponent per entry computes.
+    """
 
     array: np.ndarray
     log_scale: float
     path: str
+    log_array: np.ndarray
 
 
 def environments(plans: dict[int, Plan], root: int, leaves: Sequence[int],
@@ -111,8 +117,8 @@ def environments(plans: dict[int, Plan], root: int, leaves: Sequence[int],
         last = k == len(attempts) - 1
         if last or all(certified for per_seed in found for _, certified in per_seed.values()):
             return [{leaf: Environment(array.reshape(_leaf_shape(plan.leaves[leaf])), scale,
-                                       path)
-                     for leaf, ((array, scale), _) in per_seed.items()}
+                                       path, logs.reshape(_leaf_shape(plan.leaves[leaf])))
+                     for leaf, ((array, scale, logs), _) in per_seed.items()}
                     for per_seed in found]
     raise AssertionError("the last evaluation is always accepted")
 
@@ -159,7 +165,8 @@ class _Backward:
         self.peak_held = 0
 
     def environments(self, seeds: list[np.ndarray]) -> list[dict[int, tuple]]:
-        """Per seed, each leaf asked for mapped to ``((array, log_scale), certified)``."""
+        """Per seed, each leaf asked for mapped to ``((array, log_scale, log_array),
+        certified)``."""
         return [self._one(seed) for seed in seeds]
 
     def _one(self, seed: np.ndarray) -> dict[int, tuple]:
@@ -200,8 +207,12 @@ class _Backward:
                 found[leaf] = (B.zeros(prod(shape)), -math.inf,
                                (-math.inf, math.inf, _NO_ERROR))
             array, scale, record = found[leaf]
+            logs = _logs(B, array, scale)
             host, log_scale = B.finish(array, scale)
-            finished[leaf] = ((host, log_scale), _certified(host, record))
+            if logs is None:
+                with np.errstate(divide="ignore"):
+                    logs = np.log(np.asarray(host, dtype=np.float64)) + log_scale
+            finished[leaf] = ((host, log_scale, logs), _certified(host, record))
         return finished
 
     def _seed(self, seed: np.ndarray) -> tuple:
@@ -352,6 +363,20 @@ class _Backward:
             if n in keep:
                 self._hold(n, fresh[n])
         return fresh[x]
+
+
+def _logs(B, array, scale) -> np.ndarray | None:
+    """The natural logarithm of each entry of `array` at `scale`, from the exponent of each
+    entry, for an `pylea.eval.backend.ExtendedRangeBackend` array; `None` for any other
+    backend, whose float64 result holds what it computed."""
+    if not isinstance(B, ExtendedRangeBackend):
+        return None
+    mantissa, exponent = _parts(array)
+    logs = np.full(mantissa.shape, -math.inf)
+    positive = mantissa > 0.0
+    logs[positive] = (np.log(mantissa[positive]) + exponent[positive] * math.log(2.0)
+                      + float(scale))
+    return logs
 
 
 def _added(adjoints: dict, i: int, value: tuple, B) -> None:

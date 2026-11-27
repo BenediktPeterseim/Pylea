@@ -505,6 +505,9 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         # computed by a circuit, which is recorded as a call of that circuit's body too.
         # A name continues after `/` into the first kind only.
         self.__program_calls: set[int] = set()
+        # The wires of every variable a step returned, and of every input: the variables
+        # with a definition of their own, which a transformation can set or open.
+        self.__made: set[tuple[int, ...]] = set()
 
         inputs = tuple(
             t.make(*(
@@ -514,6 +517,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             for t in input_types
         )
         self.__input_wires = tuple(b.wire for v in inputs for b in v.bits())
+        self.__made.update(tuple(b.wire for b in v.bits()) for v in inputs)
         for v in inputs:
             self._group(v)
         return inputs
@@ -576,6 +580,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         self.__root = body
         self.__callees = ()
         self.__program_calls = set()
+        self.__made = set()
         self.__traced = False
         self.__assembly = _Assembly(program, {}, {}, {}, {program.root: tuple(
             tuple(b.wire for b in x.bits())
@@ -1026,6 +1031,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 f"{f.name()} declares {at} output bits but produced {len(wires)}")
         for x in outputs:
             active._group(x)
+            active.__made.add(tuple(b.wire for b in x.bits()))
 
         if len(outputs) > 1:
             return outputs
@@ -1209,6 +1215,9 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 self.name(), self.parameter_names(), self._output_names())
         return self.__simplified
 
+    def _made_by_a_step(self, x: Variable) -> bool:
+        return tuple(b.wire for b in x.bits()) in self.__made
+
     def _input_wires(self) -> set[int]:
         return set(self.program().main.inputs)
 
@@ -1270,17 +1279,18 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
 
     def _at(self: DPP, values: tuple) -> DPP:
         """This DPP with its inputs fixed to `values`, as a DPP without inputs calling it
-        with them, made once per tuple of values of the same types.
+        with them, made once per tuple of bit patterns the values encode to.
 
-        Equal values of different types, such as `True` and ``1``, are kept apart, since
-        the type decides whether an input accepts the value.  `ValueError` or `TypeError`
-        where an input does not accept its value, as for an argument of a call.
+        A value its input does not accept, such as ``1`` for a `Bool`, encodes to no bit
+        pattern, so it is never taken for an accepted one queried before, and raises
+        `ValueError` or `TypeError` as an argument of a call does.
         """
-        key: tuple | None = tuple((type(v), v) for v in values)
         try:
-            hit = self.__at.get(key)
-        except TypeError:                       # a value that cannot be hashed
-            key, hit = None, None
+            key: tuple | None = tuple(t.encoding()(v).to_bits()
+                                      for t, v in zip(self.input_types(), values))
+        except (TypeError, ValueError):
+            key = None                          # refused below, by the call
+        hit = None if key is None else self.__at.get(key)
         if hit is None:
             def fixed():
                 return self(*values)

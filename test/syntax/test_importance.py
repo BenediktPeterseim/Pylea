@@ -248,3 +248,36 @@ def test_the_exact_engine_under_a_deadline_gives_the_same_measures():
     assert list(within) == list(here)
     for name in here:
         assert within[name] == pytest.approx(here[name], rel=1e-12)
+
+
+def test_measures_keep_probabilities_too_small_for_float64_apart():
+    @DPP
+    def guarded() -> Bool:
+        x = flip(0.5)
+        observe(x | (flip(1e-200) & flip(1e-200)))   # with x false, 1e-400: not impossible
+        return x | flip(0.25)
+
+    row = importance(guarded, "x", method="exact")["x"]
+    assert row.if_false == pytest.approx(prob(guarded.do(x=False), method="exact"),
+                                         rel=1e-12)
+
+    @DPP
+    def rare() -> Bool:
+        x = flip(1e-200)
+        return x | (flip(1e-200) & flip(1e-200))     # P about 1e-200, K(false) 1e-400
+
+    assert importance(rare, "x", method="exact")["x"].rrw == pytest.approx(1e200, rel=1e-9)
+
+
+def test_without_names_a_variable_assembled_without_a_step_is_left_out():
+    class Three(Enum):
+        elements = ("a", "b", "c")
+
+    @DPP
+    def picked() -> Bool:
+        choice = Three.uniform()
+        bit = choice.bits()[0]              # one bit of `choice`, made by no step of its own
+        cold = flip(0.3)
+        return bit | cold
+
+    assert list(importance(picked)) == ["cold"]

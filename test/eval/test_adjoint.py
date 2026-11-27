@@ -182,3 +182,23 @@ def test_a_wrong_seed_or_leaf_raises():
         environments(plans, root, [0], [-seed])
     with pytest.raises(ValueError, match="is not a leaf"):
         environments(plans, root, [len(plans[root].leaves)], [seed])
+
+
+def test_the_logarithms_keep_entries_the_array_cannot_hold():
+    @DPP
+    def guarded() -> Bool:
+        x = flip(0.5)
+        observe(x | (flip(1e-200) & flip(1e-200)))
+        return x
+
+    plans, root = compile_program(guarded.program())
+    plan = plans[root]
+    k = next(k for k, leaf in enumerate(plan.leaves)
+             if isinstance(leaf, Tensor) and isinstance(leaf.callee, Prim)
+             and leaf.callee.matrix.tolist() == [[0.5], [0.5]])
+    [found] = environments(plans, root, [k], [np.array([1.0, 1.0])])
+    env = found[k]
+    logs = env.log_array.reshape(-1)
+    assert env.path == "extended"
+    assert np.isfinite(logs).all()                      # both entries are positive
+    assert logs[0] - logs[1] == pytest.approx(-400 * np.log(10.0), rel=1e-9)

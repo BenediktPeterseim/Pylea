@@ -121,3 +121,20 @@ def test_an_equal_value_of_another_type_is_not_taken_from_a_query_before():
     prob(late, True, "dry")
     with pytest.raises(ValueError, match="a Bool holds True or False"):
         prob(late, 1, "dry")            # 1 == True, but a Bool does not hold 1
+
+
+def test_an_invalid_value_inside_a_tuple_is_not_taken_from_a_query_before():
+    from pylea import Tuple
+
+    class Two(Tuple):
+        types = (Bool, Bool)
+
+    @DPP
+    def both(t: Two) -> Bool:
+        a, b = t.components()
+        assert isinstance(a, Bool) and isinstance(b, Bool)
+        return a & b | flip(0.1)
+
+    assert prob(both, (True, True)) == 1.0
+    with pytest.raises(ValueError, match="a Bool holds True or False; got 1"):
+        prob(both, (1, True))

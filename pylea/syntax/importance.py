@@ -104,7 +104,9 @@ def importance(f: DPP, *names: str, method: str | None = None,
     inputs returning one `Bool`, as an `ImportanceTable`.
 
     Without names, every `Bool` variable with a name in `f`'s own definition is measured,
-    in the order the definition makes them, each by the first of its names:
+    in the order the definition makes them, each by the first of its names; a variable
+    assembled from others without a step of its own, such as one bit of a wider variable,
+    cannot be set apart from them and is left out:
 
         >>> from pylea import DPP, Bool, at_least, flip
         >>> @DPP
@@ -146,9 +148,12 @@ def importance(f: DPP, *names: str, method: str | None = None,
 
     Raises `TypeError` where `f` is not a DPP, or a name names a variable that is not a
     `Bool`; `ValueError` where `f` has inputs or does not return one `Bool`, where a name
-    names no variable, where two names name the same variable, where the event has
-    probability 0, and where setting a variable to a value makes the observations of `f`
-    impossible, naming the variable and the value.
+    names no variable, where two names name the same variable or a variable assembled from
+    others without a step of its own, where the event has probability 0, and where setting
+    a variable to a value makes the observations of `f` impossible, naming the variable and
+    the value.  The last needs the exact engine: the sampling engine cannot tell an
+    impossible setting from a rare one, so its query runs, as `pylea.syntax.prob.prob`
+    does for an answer out of reach, until `max_time`, or without end where none is given.
     """
     query_target(f, "importance", outputs=(Bool,), output_kind="one Bool output")
     if f.input_types():
@@ -189,14 +194,15 @@ def importance(f: DPP, *names: str, method: str | None = None,
 
 
 def _own_bool_names(f: DPP) -> tuple[str, ...]:
-    """The first name of each `Bool` variable with a name in `f`'s own definition, in the
-    order of the steps making them."""
+    """The first name of each `Bool` variable with a name in `f`'s own definition that a
+    step made, in the order of the steps making them."""
     main = f.program().main
     made = {w: j for j, op in enumerate(main.ops) for w in op.outs}
     first: dict[tuple[int, ...], tuple[int, str]] = {}
     for name in f.names():
         located = f._locate(name)
-        if isinstance(located.variable, Bool) and located.wires not in first:
+        if (isinstance(located.variable, Bool) and located.wires not in first
+                and located.definition._made_by_a_step(located.variable)):
             first[located.wires] = (made.get(located.wires[0], -1), name)
     return tuple(name for _, name in sorted(first.values(), key=lambda pair: pair[0]))
 
@@ -226,13 +232,13 @@ def _closing_program(split: Program, n: int) -> Program:
 
 
 class _Parts(NamedTuple):
-    """Per name, ``K(false)``, ``K(true)`` and `P` as numbers sharing one factor
-    ``exp(log_factor)``, which ratios cancel; and the trace of the compilation."""
+    """Per name, the natural logarithms of ``K(false)``, ``K(true)`` and `P`, which keep
+    probabilities float64 cannot hold, NaN for a setting the observations make impossible;
+    and the trace of the compilation."""
 
-    k_false: list[float]
-    k_true: list[float]
-    p: list[float]
-    log_factor: list[float]
+    log_k_false: list[float]
+    log_k_true: list[float]
+    log_p: list[float]
     trace: tuple[str, ...]
 
 
@@ -269,21 +275,20 @@ def exact_parts(split: Program, n: int, discardable: bool, compile_kwargs: dict,
     seeds = [np.array([0.0, 1.0])] + ([] if discardable else [np.array([1.0, 1.0])])
     backend = chosen_backend(plans, compile_kwargs.get("device"))
     found = environments(plans, root, leaves, seeds, backend)
-    parts = _Parts([], [], [], [], trace)
+    parts = _Parts([], [], [], trace)
     for leaf in leaves:
-        E, log_scale = _equated(found[0][leaf])
-        k = E.sum(axis=0)
-        p = E[0, 0] + E[1, 1]
+        E = _equated(found[0][leaf])
+        k = np.logaddexp(E[0], E[1])                # summed over the computed value
+        p = float(np.logaddexp(E[0, 0], E[1, 1]))
         if not discardable:
-            D, log_den = _equated(found[1][leaf])
-            total = D.sum(axis=0)
-            k = np.divide(k, total, out=np.full(2, np.nan), where=total > 0.0)
-            p = p / (D[0, 0] + D[1, 1]) if D[0, 0] + D[1, 1] > 0.0 else math.nan
-            log_scale -= log_den
-        parts.k_false.append(float(k[0]))
-        parts.k_true.append(float(k[1]))
-        parts.p.append(float(p))
-        parts.log_factor.append(log_scale)
+            D = _equated(found[1][leaf])
+            total = np.logaddexp(D[0], D[1])
+            k = np.subtract(k, total, out=np.full(2, math.nan), where=total > -math.inf)
+            mass = float(np.logaddexp(D[0, 0], D[1, 1]))
+            p = p - mass if mass > -math.inf else math.nan
+        parts.log_k_false.append(float(k[0]))
+        parts.log_k_true.append(float(k[1]))
+        parts.log_p.append(p)
     return parts
 
 
@@ -317,36 +322,41 @@ def _exact_parts_within(split: Program, n: int, discardable: bool, compile_kwarg
     return response["parts"]
 
 
-def _equated(env) -> tuple[np.ndarray, float]:
-    """The environment of an `EQUATE` over the computed and the read value, ``E(c, u)``,
-    and its log scale: the environment of its matrix is ``E`` for either value of the
-    result nothing reads."""
-    return np.asarray(env.array, dtype=np.float64)[0], env.log_scale
+def _equated(env) -> np.ndarray:
+    """The natural logarithms of the environment of an `EQUATE` over the computed and the
+    read value, ``E(c, u)``: the environment of its matrix is ``E`` for either value of
+    the result nothing reads."""
+    return np.asarray(env.log_array, dtype=np.float64)[0]
 
 
 def _from_parts(names: tuple[str, ...], parts: _Parts, elapsed: float) -> ImportanceTable:
     """The table of the exact measures in `parts`, one row per name."""
     rows = {}
     for i, name in enumerate(names):
-        k0, k1, p, log_factor = (parts.k_false[i], parts.k_true[i], parts.p[i],
-                                 parts.log_factor[i])
+        k0, k1, p = parts.log_k_false[i], parts.log_k_true[i], parts.log_p[i]
         for value, k in ((False, k0), (True, k1)):
             if math.isnan(k):
                 raise ValueError(f"importance: setting {name!r} to {value} makes the "
                                  "observations impossible")
-        if not p > 0.0:
+        if math.isnan(p) or p == -math.inf:
             raise ValueError("importance: the event has probability 0, so RAW, RRW and "
                              "Fussell-Vesely, which divide by it, are undefined")
-        factor = math.exp(log_factor)
 
         def exact(value: float) -> Estimate:
             return Estimate.from_exact(value, parts.trace, elapsed)
 
+        # The ratios come from the logarithms, so that probabilities too small for float64
+        # still give them.
         rows[name] = Importance(
-            if_true=exact(k1 * factor), if_false=exact(k0 * factor),
-            birnbaum=exact((k1 - k0) * factor), raw=exact(k1 / p),
-            rrw=exact(p / k0 if k0 > 0.0 else math.inf), fussell_vesely=exact(1.0 - k0 / p))
+            if_true=exact(math.exp(k1)), if_false=exact(math.exp(k0)),
+            birnbaum=exact(math.exp(k1) - math.exp(k0)), raw=exact(_exp(k1 - p)),
+            rrw=exact(_exp(p - k0)), fussell_vesely=exact(-math.expm1(k0 - p)))
     return ImportanceTable(rows)
+
+
+def _exp(x: float) -> float:
+    """``exp(x)``, infinity where it exceeds the range of float64."""
+    return math.inf if x > 709.0 else math.exp(x)
 
 
 def _by_separate_queries(f: DPP, names: tuple[str, ...], contract,
