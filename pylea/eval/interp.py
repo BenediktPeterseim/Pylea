@@ -41,6 +41,7 @@ selects is accounted for there.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 import weakref
 from dataclasses import dataclass
 from math import prod
@@ -283,7 +284,7 @@ def _assignments(dims):
             return
 
 
-def _apply(step, plan: Plan, values: dict, matrix_of, assignment, B) -> tuple:
+def _apply(step, plan: Plan, values: Mapping, matrix_of, assignment, B) -> tuple:
     if isinstance(step, Load):
         return _leaf(plan.leaves[step.leaf], matrix_of, B)
 
@@ -307,23 +308,38 @@ def _apply(step, plan: Plan, values: dict, matrix_of, assignment, B) -> tuple:
     raise TypeError(f"unknown plan step {step!r}")
 
 
-def _contract(step: Contract, plan: Plan, values: dict, B) -> tuple:
+def _contract(step: Contract, plan: Plan, values: Mapping, B) -> tuple:
     """A contraction and its certificate, per the module docstring."""
-    a, scale_a, (Ma, La, Ea) = values[step.a]
-    b, scale_b, (Mb, Lb, Eb) = values[step.b]
+    a, b = values[step.a], values[step.b]
+
+    def product():
+        left = K.permute(B, a[0], plan.shapes[step.a], step.perm_a)
+        right = K.permute(B, b[0], plan.shapes[step.b], step.perm_b)
+        return K.contract(B, left, right, step.batch, step.left, step.sum, step.right)
+
+    return product_of(a, b, step.sum, product, B)
+
+
+def product_of(a: tuple, b: tuple, n_sum: int, product, B) -> tuple:
+    """``product()``, an array each entry of which sums `n_sum` products of an entry of the
+    value `a` and one of the value `b`, as a value with its scale and certificate.
+
+    Values are ``(array, scale, record)``.  The rule is the module docstring's; the
+    backward pass of `pylea.eval.adjoint` applies it to its products as well.
+    """
+    a, scale_a, (Ma, La, Ea) = a
+    b, scale_b, (Mb, Lb, Eb) = b
     lu = B.log_underflow_unit
     if La + Lb < lu:
         # The bounds say a product may fall below the smallest normal number; the
         # operands' own smallest entries decide.
         La, Lb = B.log_min_positive(a), B.log_min_positive(b)
     danger = La + Lb < lu
-    left = K.permute(B, a, plan.shapes[step.a], step.perm_a)
-    right = K.permute(B, b, plan.shapes[step.b], step.perm_b)
-    array = K.contract(B, left, right, step.batch, step.left, step.sum, step.right)
+    array = product()
     if Ea == _NO_ERROR and Eb == _NO_ERROR and not danger:
         E = _NO_ERROR
     else:
-        E = math.log(step.sum) + _log_sum_exp(
+        E = math.log(n_sum) + _log_sum_exp(
             Ea + Mb, Ma + Eb, Ea + Eb, (math.log(2.0) + lu) if danger else _NO_ERROR)
     L = La + Lb - _ROUNDING
     scale = B.scale_add(scale_a, scale_b)
@@ -339,7 +355,7 @@ def _contract(step: Contract, plan: Plan, values: dict, B) -> tuple:
         # An accelerator divided by the largest entry without telling the host its size.
         # `L` then drops by at most the bound on that entry, and an error, which is rare,
         # is worth one read from the device.
-        L -= Ma + Mb + math.log(step.sum)
+        L -= Ma + Mb + math.log(n_sum)
         if E != _NO_ERROR:
             E -= B.scale_float(new_scale) - B.scale_float(scale)
         return array, new_scale, (log_max, L, E)
