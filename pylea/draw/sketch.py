@@ -35,7 +35,7 @@ edges.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable
 
 from pylea.draw.glyph import GlyphKind
@@ -283,7 +283,7 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
               input_names=None, output_names=None, title: str = "",
               wire_groups: Iterable[tuple[int, ...]] = (),
               input_widths=None, output_widths=None,
-              op_groups: Iterable[tuple[int, ...]] = ()) -> Sketch:
+              op_groups: Iterable[tuple[int, ...]] = (), wire_names=None) -> Sketch:
     """The dot diagram of one body of `prog`, the root where `body` is left out.
 
     `body_names` names a called body and `op_names` an op of this body, both by index.  A
@@ -296,6 +296,9 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
     variable, every variable being one wire where they are left out, and `input_names`
     and `output_names` label the variable at each interface position.  A several-wire
     variable drawn as separate dots labels each of them by position, as ``name[0]``.
+    `wire_names` maps the wires of a variable, as a tuple, to the label of its dot, which
+    stands beside it; a variable at the interface is labelled at the edge instead, where its
+    interface position has a label.
 
         >>> from pylea import DPP, Bool, flip
         >>> @DPP
@@ -310,6 +313,7 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
     body_names, op_names = body_names or {}, op_names or {}
     input_names, output_names = input_names or {}, output_names or {}
     b = prog.bodies[prog.root if body is None else body]
+    dot_label = _dot_labels(wire_names or {})
 
     in_segments = segments(b.inputs, input_widths, "input")
     out_segments = segments(b.outputs, output_widths, "output")
@@ -326,7 +330,7 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
         run = group_of.get(w, (w,))
         for u in run:
             node_of[u] = len(nodes)
-        nodes.append(Node(GlyphKind.DOT, wire=run[0]))
+        nodes.append(Node(GlyphKind.DOT, dot_label.get(run, ""), wire=run[0]))
 
     later = {j for ops in per_bit for j in ops[1:]}
     joined = {ops[0]: ops for ops in per_bit}
@@ -364,6 +368,10 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
                                        (out_segments, output_names, False)):
         for position, segment in enumerate(interface):
             name = names.get(position, "")
+            if name:
+                # Labelled at the edge, so not beside its dot as well.
+                for w in segment:
+                    nodes[node_of[w]] = replace(nodes[node_of[w]], label="")
             if len(segment) == 1 or group_of.get(segment[0]) == segment:
                 marker(name, entering, node_of[segment[0]])
             else:
@@ -371,3 +379,21 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
                     marker(f"{name}[{i}]" if name else "", entering, node_of[w])
 
     return Sketch(tuple(nodes), tuple(edges), title)
+
+
+def _dot_labels(wire_names) -> dict[tuple[int, ...], str]:
+    """The label of each dot, keyed by the wires it stands for: a variable's own, and for
+    one wire of a variable of several, the variable's label and the wire's position, where
+    the wire has no label of its own.
+
+        >>> _dot_labels({(3,): "flag", (4, 5): "count"})
+        {(3,): 'flag', (4, 5): 'count', (4,): 'count[0]', (5,): 'count[1]'}
+    """
+    labels: dict[tuple[int, ...], str] = {}
+    for wires, name in wire_names.items():
+        labels.setdefault(tuple(wires), name)
+    for wires, name in wire_names.items():
+        if len(wires) > 1:
+            for i, w in enumerate(wires):
+                labels.setdefault((w,), f"{name}[{i}]")
+    return labels

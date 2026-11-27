@@ -1147,3 +1147,40 @@ def test_a_wide_constant_is_drawn_as_one_box():
         return [n.label for n in constant.diagram().sketch.nodes if n.op is not None]
 
     assert boxes(Wide) == boxes(Narrow) == ["200"]
+
+
+def test_a_named_variable_is_labelled_in_the_svg():
+    @DPP
+    def cooling_fails() -> Bool:
+        power = flip(0.001)
+        pump_a = power | flip(0.01)
+        pump_b = power | flip(0.01)
+        both = pump_a & pump_b
+        return both
+
+    sketch = sketch_of(cooling_fails.program(), output_names={0: "both"},
+                       wire_names=cooling_fails._labels())
+    labelled = {n.label for n in sketch.nodes if n.kind is GlyphKind.DOT and n.label}
+    assert labelled == {"power", "pump_a", "pump_b"}
+    svg = cooling_fails.diagram().svg()
+    assert all(f">{name}<" in svg for name in ("power", "pump_a", "pump_b", "both"))
+
+
+def test_a_variable_labelled_at_the_edge_is_not_labelled_beside_its_dot_too():
+    @DPP
+    def coin() -> Bool:
+        heads = flip(0.5)
+        return heads
+
+    sketch = sketch_of(coin.program(), output_names={0: "heads"},
+                       wire_names=coin._labels())
+    assert [n.label for n in sketch.nodes if n.kind is GlyphKind.DOT] == [""]
+    assert [n.label for n in sketch.nodes if n.kind is GlyphKind.BOUNDARY] == ["heads"]
+
+
+def test_a_labelled_dot_leaves_room_for_its_label():
+    style = Style()
+    bare = glyph_of(GlyphKind.DOT, "", 1, 1, style)
+    labelled = glyph_of(GlyphKind.DOT, "pump_a", 1, 1, style)
+    assert labelled.width > bare.width + 2 * style.text_width("pump_a")
+    assert labelled.in_ports == bare.in_ports == ((0.0, 0.0),)

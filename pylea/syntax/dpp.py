@@ -1312,12 +1312,19 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             >>> print(screened.diagram())
             <Diagram screened: 6 nodes, ... x ...>
 
-        The boxes are labelled with what was called, and the inputs with the parameters
-        they stand for:
+        The boxes are labelled with what was called, the inputs with the parameters they
+        stand for, and every other variable with a name by the first of its names, beside
+        its dot:
 
             >>> "test" in screened.diagram().svg()
             True
             >>> "carrier" in test.diagram().svg()
+            True
+            >>> @DPP
+            ... def alarm() -> Bool:
+            ...     burglary = flip(0.01)
+            ...     return burglary | flip(0.02)
+            >>> ">burglary<" in alarm.diagram().svg()
             True
         """
         from pylea.draw import diagram_of
@@ -1332,6 +1339,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                         output_widths=tuple(t.nbits() for t in self.output_types()),
                         wire_groups=assembly.wire_groups.get(root, ()),
                         op_groups=assembly.op_groups.get(root, ()),
+                        wire_names=self._labels(),
                         title=self.name())
         return diagram_of(assembly.program, **_overridden(supplied, kwargs))
 

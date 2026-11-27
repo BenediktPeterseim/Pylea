@@ -242,9 +242,16 @@ def glyph_of(kind: GlyphKind, label: str, n_in: int, n_out: int, style: Style) -
                      labels=(Label(0.0, away, label, style.font_size),), flat=False)
 
     if kind is GlyphKind.DOT:
+        # A label stands to the right of the dot.  The glyph is as wide on the left, the
+        # layout centring every glyph on its node, so that a neighbour keeps clear of it.
         r = style.dot_radius
-        return Glyph(2 * r, 2 * r, ((0.0, 0.0),), ((0.0, 0.0),),
-                     shapes=(Shape(_circle(0.0, 0.0, r), filled=True, solid=True),),
+        dot = (Shape(_circle(0.0, 0.0, r), filled=True, solid=True),)
+        if not label:
+            return Glyph(2 * r, 2 * r, ((0.0, 0.0),), ((0.0, 0.0),), shapes=dot, flat=False)
+        gap, text = style.font_size * 0.3, style.text_width(label)
+        return Glyph(2 * (r + gap + text), max(2 * r, style.font_size), ((0.0, 0.0),),
+                     ((0.0, 0.0),), shapes=dot,
+                     labels=(Label(r + gap + text / 2, 0.0, label, style.font_size),),
                      flat=False)
 
     if kind in (GlyphKind.AND, GlyphKind.OR):
