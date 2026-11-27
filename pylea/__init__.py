@@ -392,6 +392,7 @@ from pylea.syntax.enum import Enum
 from pylea.syntax.estimate import Estimate
 from pylea.syntax.expectation import expectation
 from pylea.syntax.flip import flip
+from pylea.syntax.importance import importance
 from pylea.syntax.integer import UInt, count
 from pylea.syntax.observe import observe
 from pylea.syntax.pmf import probability_mass_function
@@ -401,5 +402,5 @@ from pylea.syntax.variable import Variable
 
 __all__ = ["DPP", "Bool", "Enum", "Tuple", "UInt", "Variable", "flip", "observe",
            "at_least", "count", "pick", "prob", "probability_mass_function",
-           "expectation", "Estimate", "LikelihoodTable", "ExactInferenceInfeasible",
+           "expectation", "importance", "Estimate", "LikelihoodTable", "ExactInferenceInfeasible",
            "ExactInferenceTooLarge", "ExactInferenceTooSlow"]

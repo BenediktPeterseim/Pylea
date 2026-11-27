@@ -9,7 +9,11 @@ name, for messages, and one pickled response on stdout.  Mode ``"evaluate"`` com
 the full ladder and evaluates, responding with `array` and `scale` as
 `pylea.syntax.compiled.Compiled.matrix` returns them, plus `trace`; mode ``"predict"``
 compiles a greedy unsimplified plan and responds with `predicted_ms`, so the portfolio
-algorithm can budget the predictor by killing this process.  Any failure becomes an `error`
+algorithm can budget the predictor by killing this process; mode ``"importance"`` takes
+for `program` the split program of `pylea.syntax.importance`, the number of variables and
+whether the DPP conditions on nothing, and responds with the `parts` of
+`pylea.syntax.importance.exact_parts`, so that importance measures under `max_time` stop at
+the deadline.  Any failure becomes an `error`
 string; a refusal, `pylea.compile.lower.ExactInferenceInfeasible`, also carries the
 exception itself under `infeasible`, so that the caller raises it as it is and the
 portfolio algorithm can tell a refusal from a failure.  Pickling the traced `Program`
@@ -82,6 +86,11 @@ def _handle(request) -> dict:
     try:
         if mode == "predict":
             return {"predicted_ms": predict_program(program, compile_kwargs, name)}
+        if mode == "importance":
+            from pylea.syntax.importance import exact_parts
+
+            split, n, discardable = program
+            return {"parts": exact_parts(split, n, discardable, compile_kwargs, name)}
         array, scale, trace = evaluate_program(program, compile_kwargs, name)
     except ExactInferenceInfeasible as exc:
         return {**error_response(exc), "infeasible": exc}
