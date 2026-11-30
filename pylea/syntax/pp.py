@@ -32,7 +32,7 @@ from typing import Any, Callable
 from pylea.ir.prim import Prim
 from pylea.pp.ir import (Categorical, Draw, Flip, PPBodyBuilder, PPProgram,
                          intern_with_remap as _intern_with_remap)
-from pylea.syntax.dpp import Bool, ProbabilisticCallable, _is_variable_type
+from pylea.syntax.dpp import DPP, Bool, ProbabilisticCallable, _is_variable_type
 from pylea.ir.transform import rewritten as _rewritten
 from pylea.syntax.traced import Traced
 from pylea.syntax.variable import Continuous, Variable
@@ -107,8 +107,53 @@ class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         """
         return self._assembled().program
 
+    def _new_caches(self) -> None:
+        """Nothing, having set the cache of a new PP: its eliminated DPP."""
+        self.__eliminated: DPP | None = None
+
+    def eliminated(self) -> DPP:
+        """The DPP with the semantics of this PP, each parameter replaced by its Gauss rule
+        (`pylea.pp.eliminate`): one that can be queried, drawn and called from DPPs.
+
+            >>> from pylea import Bool, Probability, flip, at_least, prob
+            >>> @PP
+            ... def two_of_three() -> Bool:
+            ...     theta = Probability.beta(2, 98)
+            ...     return at_least(2, [flip(theta) for _ in range(3)])
+            >>> round(prob(two_of_three.eliminated()), 10)
+            0.0017355853
+
+        Made the first time it is asked for, and kept.  Raises `TypeError` for a PP with a
+        continuous input or output, which no DPP has, and
+        `pylea.compile.lower.ExactInferenceInfeasible` for a coin flip reading a parameter
+        in a way the Gauss rules do not cover, naming the draw.
+        """
+        if self.__eliminated is None:
+            from pylea.pp.eliminate import eliminated_program
+
+            continuous = [t.__name__ for t in self.input_types() + self.output_types()
+                          if issubclass(t, Continuous)]
+            if continuous:
+                raise TypeError(f"{self.name()!r} has a continuous input or output "
+                                f"({', '.join(continuous)}), which no DPP has; elimination "
+                                "needs a PP whose inputs and outputs are discrete")
+            assembly = self._assembled()
+
+            def describe(body: int, op: int) -> str:
+                written = assembly.op_names.get(body, {}).get(op, f"step {op + 1}")
+                where = assembly.body_names.get(body, self.name())
+                return f"{written} in {where!r}"
+
+            program = eliminated_program(self.program(), describe)
+            self.__eliminated = DPP._from_program(
+                program, self.input_types(), self.output_types(), self.name(),
+                self.parameter_names(), self._output_names(), self._parameter_shapes(),
+                self._output_shapes())
+        return self.__eliminated
+
     def compiled(self, **kwargs):
-        raise NotImplementedError("compiling a PP")
+        """`compiled` of the eliminated DPP (`eliminated`)."""
+        return self.eliminated().compiled(**kwargs)
 
     @property
     def is_deterministic(self) -> bool:

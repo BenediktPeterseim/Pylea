@@ -1,0 +1,336 @@
+"""Elimination of parameters against integration over them, computed independently of the
+Gauss rules: at fixed parameter values a PP is a DPP (`pylea.pp.reference`), whose
+semantics is a polynomial of known degree in each parameter's basis function, so it is
+interpolated at Chebyshev points and integrated against the prior's closed-form
+moments."""
+import itertools
+import math
+
+import numpy as np
+import pytest
+
+from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
+                   Rate, UInt, count, exp, flip, observe)
+from pylea.ir.prim import Prim
+from pylea.ir.reference import semantics
+from pylea.pp.eliminate import eliminated_program
+from pylea.pp.ir import (Apply, Constant, Draw, Flip, Operation, PPBodyBuilder,
+                         PPProgram)
+from pylea.pp.priors import Beta, Dirichlet, Gamma
+from pylea.pp.reference import fixed, parameters
+
+
+class Party(Enum):
+    elements = ("con", "lab", "lib")
+
+
+# -- the oracle ---------------------------------------------------------------------------
+
+def _variables(prior, time: float) -> list[tuple[str, tuple]]:
+    """The basis variables of one draw: one for a Beta or a Gamma prior, one per stick of
+    a Dirichlet prior, each with what its moments need."""
+    if isinstance(prior, Beta):
+        return [("beta", (prior.a, prior.b))]
+    if isinstance(prior, Gamma):
+        return [("gamma", (prior.shape, prior.rate, time))]
+    c = prior.concentrations
+    return [("beta", (c[k], sum(c[k + 1:]))) for k in range(len(c) - 1)]
+
+
+def _moment(kind: str, args: tuple, k: int) -> float:
+    if kind == "beta":
+        a, b = args
+        return math.prod((a + i) / (a + b + i) for i in range(k))
+    shape, rate, time = args
+    return math.fsum((-1) ** i * math.comb(k, i) * (rate / (rate + i * time)) ** shape
+                     for i in range(k + 1))
+
+
+def _value(prior, us: list[float], time: float):
+    """The draw's value at the basis values `us`."""
+    if isinstance(prior, Beta):
+        return us[0]
+    if isinstance(prior, Gamma):
+        return -math.log1p(-us[0]) / time
+    w, rest = [], 1.0
+    for u in us:
+        w.append(rest * u)
+        rest *= 1 - u
+    return w + [rest]
+
+
+def _semantics_at(pp: PP, values: list) -> np.ndarray:
+    """The semantics of `pp` with its draws fixed to `values`, by the exact engine of
+    DPPs on the DPP that fixing them leaves (`pylea.pp.reference.fixed`)."""
+    fixed_dpp = DPP._from_program(fixed(pp.program(), values), pp.input_types(),
+                                  pp.output_types(), pp.name())
+    matrix, log_scale = fixed_dpp.matrix()
+    return np.asarray(matrix) * math.exp(log_scale)
+
+
+def integrated(pp: PP, degrees: int | list[int], time: float = 1.0) -> np.ndarray:
+    """The semantics of `pp` with every draw integrated against its prior, where the
+    semantics is a polynomial of degree at most ``degrees[i]`` in basis variable `i`
+    (``u`` for a Beta parameter and each stick, ``1 - exp(-time lam)`` for a Gamma rate),
+    the variables in the order of the draws."""
+    program = pp.program()
+    priors = parameters(program)
+    variables = [v for prior in priors for v in _variables(prior, time)]
+    if isinstance(degrees, int):
+        degrees = [degrees] * len(variables)
+    assert len(degrees) == len(variables)
+    nodes = [0.5 - 0.5 * np.cos((2 * np.arange(d + 1) + 1) * np.pi / (2 * d + 2))
+             for d in degrees]
+    shape = tuple(d + 1 for d in degrees)
+    grid = None
+    for index in itertools.product(*(range(n) for n in shape)):
+        us = [float(nodes[axis][i]) for axis, i in enumerate(index)]
+        values, at = [], 0
+        for prior in priors:
+            n = len(_variables(prior, time))
+            values.append(_value(prior, us[at:at + n], time))
+            at += n
+        s = _semantics_at(pp, values)
+        if grid is None:
+            grid = np.zeros(shape + s.shape)
+        grid[index] = s
+    assert grid is not None
+    # Monomial coefficients along each axis, then the moments.
+    coefficients = grid
+    for axis, d in enumerate(degrees):
+        vandermonde = np.vander(nodes[axis], d + 1, increasing=True)
+        moved = np.moveaxis(coefficients, axis, 0)
+        solved = np.linalg.solve(vandermonde, moved.reshape(d + 1, -1))
+        coefficients = np.moveaxis(solved.reshape(moved.shape), 0, axis)
+    result = np.zeros(coefficients.shape[len(variables):])
+    for index in itertools.product(*(range(n) for n in shape)):
+        weight = math.prod(_moment(kind, args, k) for (kind, args), k
+                           in zip(variables, index))
+        result += weight * coefficients[index]
+    return result
+
+
+def eliminated_semantics(pp: PP) -> np.ndarray:
+    """The semantics of the eliminated DPP, by the exact engine."""
+    matrix, log_scale = pp.eliminated().matrix()
+    return np.asarray(matrix) * math.exp(log_scale)
+
+
+# -- the rules ----------------------------------------------------------------------------
+
+def test_a_parameter_read_once_becomes_its_mean():
+    @PP
+    def once() -> Bool:
+        return flip(Probability.beta(2.48, 7220))
+
+    np.testing.assert_allclose(eliminated_semantics(once).ravel(),
+                               [7220 / 7222.48, 2.48 / 7222.48], rtol=1e-14)
+    program = once.eliminated().program()
+    assert all(not isinstance(op.callee, Prim) or op.callee.tag.name != "MATRIX"
+               or op.callee.in_bits == 0 for b in program.bodies for op in b.ops)
+
+
+def test_the_number_of_successes_of_a_shared_parameter_is_beta_binomial():
+    a, b, m = 2.0, 5.0, 6
+
+    class Count(UInt):
+        width = 3
+
+    @PP
+    def successes() -> Count:
+        theta = Probability.beta(a, b)
+        return count([flip(theta) for _ in range(m)], data_type=Count)
+
+    got = successes.eliminated().distribution()
+    want = [math.comb(m, k) * math.exp(math.lgamma(a + k) + math.lgamma(b + m - k)
+                                       - math.lgamma(a + b + m) - math.lgamma(a)
+                                       - math.lgamma(b) + math.lgamma(a + b))
+            for k in range(m + 1)]
+    np.testing.assert_allclose(got[:m + 1], want, rtol=1e-12)
+
+
+def test_eliminated_semantics_equal_integration_over_the_parameters():
+    rng = np.random.default_rng(1)
+    for _ in range(3):
+        a, b = rng.uniform(0.5, 4, size=2)
+        shape, rate = rng.uniform(0.5, 3), rng.uniform(0.5, 4)
+        concentrations = list(rng.uniform(0.5, 3, size=3))
+
+        @PP
+        def model() -> tuple[Bool, Bool]:
+            p = Probability.beta(a, b)
+            lam = Rate.gamma(shape, rate)
+            w = Probabilities.dirichlet(Party, concentrations)
+            fails = 1 - exp(-1 * lam)
+            x = flip(p) | flip(fails)
+            y = flip(1 - p) & (Party.random(w) == "lab")
+            z = flip(p * fails) | flip(w["con"])
+            observe(x | z)
+            return x ^ y, z
+
+        # Degrees: p is read three times, the rate twice, each stick twice.
+        np.testing.assert_allclose(eliminated_semantics(model),
+                                   integrated(model, [3, 2, 2, 2]), rtol=1e-10, atol=1e-14)
+
+
+def test_a_conjugate_update_equals_integration_with_the_observation():
+    @PP
+    def screened() -> tuple[Bool, Bool]:
+        theta = Probability.beta(2, 3)
+        lam = Rate.gamma(2, 3)
+        for _ in range(3):
+            observe(flip(theta))
+        observe(~flip(1 - theta))
+        observe(~flip(1 - exp(-2 * lam)))           # survived a time of 2
+        return flip(theta), flip(1 - exp(-2 * lam))
+
+    program = screened.eliminated().program()
+    observed_flips = sum(isinstance(op.callee, Prim) and op.callee.tag.name == "OBSERVE"
+                         for b in program.bodies for op in b.ops)
+    assert observed_flips == 0                      # all absorbed into the priors
+    np.testing.assert_allclose(semantics(program), integrated(screened, 6, time=2.0),
+                               rtol=1e-10)
+
+
+def test_the_factor_of_a_conjugate_update_is_the_prior_predictive_probability():
+    @PP
+    def seen() -> Bool:
+        theta = Probability.beta(2, 3)
+        observe(flip(theta))
+        observe(flip(theta))
+        return Bool.const(True)
+
+    total = float(eliminated_semantics(seen).sum())
+    assert total == pytest.approx(2 * 3 / (5 * 6), rel=1e-14)    # E[theta**2]
+
+
+def test_a_categorical_draw_observed_updates_the_sticks():
+    @PP
+    def poll() -> Party:
+        w = Probabilities.dirichlet(Party, [2.0, 1.0, 1.5])
+        observe(Party.random(w) == "lab")
+        observe(Party.random(w) == "lib")
+        return Party.random(w)
+
+    np.testing.assert_allclose(eliminated_semantics(poll), integrated(poll, 3), rtol=1e-10)
+
+
+def test_a_factor_below_the_smallest_float_is_kept():
+    @PP
+    def unlikely() -> Bool:
+        theta = Probability.beta(1, 1e6)
+        for _ in range(60):
+            observe(flip(theta))
+        return flip(theta)
+
+    matrix, log_scale = unlikely.eliminated().matrix()
+    log_total = math.log(float(np.sum(matrix))) + log_scale
+    exact = sum(math.log((1 + i) / (1 + 1e6 + i)) for i in range(60))
+    assert log_total == pytest.approx(exact, rel=1e-12)
+
+
+# -- calls --------------------------------------------------------------------------------
+
+@PP
+def pump() -> Bool:
+    q = Probability.beta(2, 8)
+    return flip(q) | flip(q)
+
+
+def test_two_calls_of_a_pp_drawing_a_parameter_give_independent_parameters():
+    @PP
+    def both() -> Bool:
+        return pump() & pump()
+
+    single = float(eliminated_semantics(pump)[1, 0])
+    assert float(eliminated_semantics(both)[1, 0]) == pytest.approx(single ** 2, rel=1e-13)
+
+
+def test_passing_a_parameter_shares_it():
+    @PP
+    def train(q: Probability) -> Bool:
+        return flip(q)
+
+    @PP
+    def both() -> Bool:
+        q = Probability.beta(2, 8)
+        return train(q) & train(q)
+
+    assert float(eliminated_semantics(both)[1, 0]) == pytest.approx(2 * 3 / (10 * 11),
+                                                                     rel=1e-13)
+
+
+def test_a_pp_called_with_the_same_parameters_is_lowered_once():
+    @PP
+    def train(q: Probability, power: Bool) -> Bool:
+        return flip(q) | power
+
+    @PP
+    def plant() -> Bool:
+        q = Probability.beta(2, 8)
+        power = flip(0.01)
+        return train(q, power) & train(q, power) & train(q, ~power)
+
+    program = plant.eliminated().program()
+    called = [op.callee for op in program.main.ops if isinstance(op.callee, int)]
+    assert len(called) == 3 and len(set(called)) == 1
+    np.testing.assert_allclose(semantics(program), integrated(plant, 4), rtol=1e-10)
+
+
+def test_a_parameter_drawn_in_a_callee_and_returned_is_read_by_the_caller():
+    @PP
+    def data() -> Probability:
+        return Probability.beta(3, 4)
+
+    @PP
+    def plant() -> Bool:
+        q = data()
+        return flip(q) & flip(q) & ~flip(q)
+
+    np.testing.assert_allclose(eliminated_semantics(plant), integrated(plant, 4),
+                               rtol=1e-10)
+
+
+# -- coverage -----------------------------------------------------------------------------
+
+def test_an_uncovered_reader_raises_naming_the_parameter():
+    @PP
+    def through_exp() -> Bool:
+        return flip(exp(-Probability.beta(2, 3)))
+
+    with pytest.raises(ExactInferenceInfeasible, match=r"reads exp of a parameter that is "
+                                                       r"not a rate"):
+        through_exp.eliminated()
+
+    # (2 p - 1)**2, whose Bernstein coefficients are 1, -1, 1; the syntax refuses it
+    # already, by its range, so the program is built here.
+    b = PPBodyBuilder()
+    (p,) = b.emit(Draw(Beta(2, 3)), ())
+    (two,) = b.emit(Constant(2.0), ())
+    (one,) = b.emit(Constant(1.0), ())
+    (twice,) = b.emit(Apply(Operation.MUL), (two, p))
+    (d,) = b.emit(Apply(Operation.SUB), (twice, one))
+    (square,) = b.emit(Apply(Operation.MUL), (d, d))
+    (x,) = b.emit(Flip(), (square,))
+    program = PPProgram((b.finish((), (x,)),), 0)
+    with pytest.raises(ExactInferenceInfeasible, match="Bernstein coefficients"):
+        eliminated_program(program)
+
+
+def test_a_rate_read_with_commensurable_times_is_covered():
+    @PP
+    def missions() -> tuple[Bool, Bool]:
+        lam = Rate.gamma(1.5, 2.0)
+        return flip(1 - exp(-0.5 * lam)), flip(1 - exp(-1.5 * lam))
+
+    np.testing.assert_allclose(eliminated_semantics(missions),
+                               integrated(missions, 4, time=0.5), rtol=1e-10)
+
+
+def test_a_pp_with_a_continuous_input_has_no_eliminated_dpp():
+    @PP
+    def train(q: Probability) -> Bool:
+        return flip(q)
+
+    with pytest.raises(TypeError, match="continuous input or output"):
+        train.eliminated()

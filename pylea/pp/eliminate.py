@@ -1,0 +1,913 @@
+"""Elimination of parameters: a PP with a discrete interface as a DPP of the same semantics.
+
+Let a parameter be read by coin flips whose probabilities are polynomials of total degree
+`m` in its basis function `u`: the parameter itself for a Beta prior and for each stick of
+a Dirichlet prior, the probability ``u = 1 - exp(-t0 lam)`` of a failure within a time
+`t0` for a Gamma rate.  Given the parameter the coin flips are independent, so the
+semantics is a polynomial of degree `m` in `u`, integrated against the law of `u`, and
+depends on that law only through its first `m` moments.  Three rules replace parameters
+by discrete variables with these moments, each preserving the semantics:
+
+1. A parameter of degree 1 is replaced by the mean of `u`, the Gauss rule of one point.
+2. A coin flip of ``u`` or ``1 - u`` (Beta, stick), or of the survival ``exp(-t lam)`` of a
+   Gamma rate, observed to a single value and read by nothing else, is removed, and the
+   prior updated: ``Beta(a, b)`` to ``Beta(a + 1, b)`` or ``Beta(a, b + 1)``, ``Gamma(shape,
+   rate)`` to ``Gamma(shape, rate + t)``.  The normalising constant, the probability of the
+   observation under the prior, is kept as an observation of constant weight.  A
+   categorical draw observed to equal one element updates its sticks likewise.
+3. A parameter of degree `m` is replaced by its Gauss rule of ``ceil((m + 1) / 2)`` points
+   (`pylea.pp.gauss`): an index drawn with the weights, read by every coin flip that read
+   the parameter, as a table over the index.
+
+Rule 1 is rule 3 with one point.  The degree counts every coin flip reading the parameter
+in every call, as if every call of a PP were spliced in, and so does the analysis behind
+the rules; the result keeps the calls, one DPP body per call, and interning merges the
+bodies of calls in equal contexts, so that a PP of systems and trains gives a DPP of the
+same systems and trains.
+
+**Which coin flips are covered.**  A coin flip's probability is computed exactly, in
+rational arithmetic, as a polynomial in the basis functions of the parameters it reads;
+it is covered where the polynomial and its complement have non-negative coefficients in
+the Bernstein basis.  Every multilinear expression with values in ``[0, 1]`` is, such as
+``p``, ``1 - p``, ``p * q`` and ``1 - exp(-24 * lam)``.  The semantics is then a
+combination with non-negative coefficients of the Bernstein moments the Gauss rules
+reproduce, so the error of a rule bounds the error it adds to every answer, and every
+table entry is a sum of positive terms.  A coin flip that is not covered, such as one of
+``exp(-p)`` for a Beta parameter `p`, or of ``(2 * p - 1)**2``, makes elimination raise
+`pylea.compile.lower.ExactInferenceInfeasible`, naming the parameter.
+"""
+from __future__ import annotations
+
+import itertools
+import math
+from collections.abc import Callable
+from fractions import Fraction
+
+import numpy as np
+
+from pylea.compile.lower import ExactInferenceInfeasible
+from pylea.ir.body import Body, BodyBuilder, Op
+from pylea.ir.prim import Prim, Tag
+from pylea.ir.program import Program, intern
+from pylea.ir.reference import semantics
+from pylea.pp import gauss
+from pylea.pp.ir import (Apply, Categorical, Component, Constant, Draw, Flip, Operation,
+                         PPBody, PPProgram, Scalar, Simplex, kinds_of)
+from pylea.pp.priors import Beta, Dirichlet, Gamma
+
+
+# -- parameters and the values of continuous wires --------------------------------------
+
+class Param:
+    """One drawn parameter in one call: a Beta parameter or a Dirichlet stick (`kind`
+    ``"beta"``, `prior` ``(a, b)``) or a Gamma rate (``"gamma"``, ``(shape, rate)``), with
+    the degree its readers add up to, the times at which a rate is read, and the updates of
+    rule 2."""
+
+    __slots__ = ("index", "kind", "prior", "where", "degree", "times", "observed_true",
+                 "observed_false", "survived", "rule", "base")
+
+    def __init__(self, index: int, kind: str, prior: tuple[float, float], where: str):
+        self.index = index
+        self.kind = kind
+        self.prior = prior
+        self.where = where
+        self.degree = 0
+        self.times: set[Fraction] = set()
+        self.observed_true = 0
+        self.observed_false = 0
+        self.survived = Fraction(0)
+        self.rule: gauss.Rule | None = None
+        self.base = Fraction(1)
+
+    @property
+    def points(self) -> int:
+        assert self.rule is not None
+        return len(self.rule.points)
+
+    @property
+    def index_bits(self) -> int:
+        """The number of one-bit wires of the index of its rule, 0 for one point."""
+        return (self.points - 1).bit_length()
+
+
+# An atom is a basis of the polynomials: (param, None) for a Beta parameter or a stick,
+# (param, t) for exp(-t lam) of a Gamma rate.
+type Atom = tuple[Param, Fraction | None]
+type Monomial = tuple[tuple[Atom, int], ...]
+
+
+def _key(atom: Atom) -> tuple[int, Fraction]:
+    return atom[0].index, atom[1] if atom[1] is not None else Fraction(-1)
+
+
+class Poly:
+    """A polynomial with rational coefficients in atoms."""
+
+    __slots__ = ("terms",)
+
+    def __init__(self, terms: dict[Monomial, Fraction]):
+        self.terms = {m: c for m, c in terms.items() if c != 0}
+
+    @staticmethod
+    def const(value) -> Poly:
+        return Poly({(): Fraction(value)})
+
+    @staticmethod
+    def atom(atom: Atom) -> Poly:
+        return Poly({((atom, 1),): Fraction(1)})
+
+    def constant(self) -> Fraction | None:
+        """The value of a constant polynomial, `None` for any other."""
+        if not self.terms:
+            return Fraction(0)
+        if set(self.terms) == {()}:
+            return self.terms[()]
+        return None
+
+    def __add__(self, other: Poly) -> Poly:
+        terms = dict(self.terms)
+        for m, c in other.terms.items():
+            terms[m] = terms.get(m, Fraction(0)) + c
+        return Poly(terms)
+
+    def scaled(self, factor: Fraction) -> Poly:
+        return Poly({m: c * factor for m, c in self.terms.items()})
+
+    def __mul__(self, other: Poly) -> Poly:
+        terms: dict[Monomial, Fraction] = {}
+        for (m1, c1), (m2, c2) in itertools.product(self.terms.items(), other.terms.items()):
+            powers: dict[Atom, int] = dict(m1)
+            for atom, e in m2:
+                powers[atom] = powers.get(atom, 0) + e
+            m = tuple(sorted(powers.items(), key=lambda item: _key(item[0])))
+            terms[m] = terms.get(m, Fraction(0)) + c1 * c2
+        return Poly(terms)
+
+    def params(self) -> list[Param]:
+        """The parameters it reads, in the order of their indices."""
+        found = {atom[0] for m in self.terms for atom, _ in m}
+        return sorted(found, key=lambda p: p.index)
+
+
+class Linear:
+    """A constant plus a linear combination of Gamma rates, which `exp` turns into atoms."""
+
+    __slots__ = ("constant", "coefficients")
+
+    def __init__(self, constant: Fraction, coefficients: dict[Param, Fraction]):
+        self.constant = constant
+        self.coefficients = {p: c for p, c in coefficients.items() if c != 0}
+
+
+class Point:
+    """A point of a simplex: the stick parameters of a Dirichlet draw, or a constant."""
+
+    __slots__ = ("sticks", "value")
+
+    def __init__(self, sticks: tuple[Param, ...] = (), value: tuple[Fraction, ...] = ()):
+        self.sticks = sticks
+        self.value = value
+
+
+class Opaque:
+    """A value the rules do not see through, with the reason."""
+
+    __slots__ = ("reason",)
+
+    def __init__(self, reason: str):
+        self.reason = reason
+
+
+type Value = Poly | Linear | Point | Opaque
+
+
+def _as_poly(v: Value) -> Poly | Opaque:
+    if isinstance(v, Poly):
+        return v
+    if isinstance(v, Linear) and not v.coefficients:
+        return Poly.const(v.constant)
+    if isinstance(v, Opaque):
+        return v
+    return Opaque("a rate itself, rather than exp of a negative multiple of it")
+
+
+def _as_linear(v: Value) -> Linear | None:
+    if isinstance(v, Linear):
+        return v
+    if isinstance(v, Poly) and v.constant() is not None:
+        return Linear(v.constant() or Fraction(0), {})
+    return None
+
+
+def _applied(operation: Operation, args: list[Value]) -> Value:
+    """The value of `operation` of `args`."""
+    for a in args:
+        if isinstance(a, Opaque):
+            return a
+    if operation is Operation.EXP:
+        (x,) = args
+        linear = _as_linear(x)
+        if linear is None:
+            return Opaque("exp of a parameter that is not a rate")
+        if any(c > 0 for c in linear.coefficients.values()):
+            return Opaque("exp of a positive multiple of a rate")
+        result = Poly.const(1)
+        for p, c in linear.coefficients.items():
+            result = result * Poly.atom((p, -c))
+        if linear.constant != 0:
+            # exp of a constant is not rational; it scales by a float made exact.
+            result = result.scaled(Fraction(math.exp(linear.constant)))
+        return result
+    if operation is Operation.NEG:
+        (x,) = args
+        if isinstance(x, Linear):
+            return Linear(-x.constant, {p: -c for p, c in x.coefficients.items()})
+        poly = _as_poly(x)
+        return poly.scaled(Fraction(-1)) if isinstance(poly, Poly) else poly
+    a, b = args
+    if operation in (Operation.ADD, Operation.SUB):
+        sign = Fraction(1) if operation is Operation.ADD else Fraction(-1)
+        if isinstance(a, Linear) or isinstance(b, Linear):
+            la, lb = _as_linear(a), _as_linear(b)
+            if la is None or lb is None:
+                return Opaque("a rate added to a parameter that is not a rate")
+            coefficients = dict(la.coefficients)
+            for p, c in lb.coefficients.items():
+                coefficients[p] = coefficients.get(p, Fraction(0)) + sign * c
+            return Linear(la.constant + sign * lb.constant, coefficients)
+        pa, pb = _as_poly(a), _as_poly(b)
+        assert isinstance(pa, Poly) and isinstance(pb, Poly)
+        return pa + pb.scaled(sign)
+    if operation is Operation.MUL:
+        if isinstance(a, Linear) or isinstance(b, Linear):
+            linear, other = (a, b) if isinstance(a, Linear) else (b, a)
+            assert isinstance(linear, Linear)
+            factor = _as_poly(other)
+            c = factor.constant() if isinstance(factor, Poly) else None
+            if c is None:
+                return Opaque("a rate times a parameter")
+            return Linear(linear.constant * c, {p: k * c for p, k in
+                                                  linear.coefficients.items()})
+        pa, pb = _as_poly(a), _as_poly(b)
+        assert isinstance(pa, Poly) and isinstance(pb, Poly)
+        return pa * pb
+    assert operation is Operation.DIV
+    divisor = _as_poly(b)
+    c = divisor.constant() if isinstance(divisor, Poly) else None
+    if c is None or c == 0:
+        return Opaque("division by a parameter")
+    return _applied(Operation.MUL, [a, Poly.const(1 / c)])
+
+
+def _component(point: Point, index: int) -> Poly:
+    """Component `index` of `point`: ``V_index (1 - V_0) ... (1 - V_{index - 1})`` for
+    sticks ``V``, the last stick being 1."""
+    if not point.sticks:
+        return Poly.const(point.value[index])
+    result = Poly.const(1)
+    for k in range(index):
+        result = result * (Poly.const(1) + Poly.atom((point.sticks[k], None)).scaled(
+            Fraction(-1)))
+    if index < len(point.sticks):
+        result = result * Poly.atom((point.sticks[index], None))
+    return result
+
+
+# -- Bernstein forms ---------------------------------------------------------------------
+
+class Form:
+    """A probability as a Bernstein form in the basis functions of `params`: ``sum_J
+    b[J] prod_l C(d_l, J_l) u_l**J_l (1 - u_l)**(d_l - J_l)``, with the coefficients `b`
+    exact, keyed by `J`."""
+
+    __slots__ = ("params", "degrees", "coefficients")
+
+    def __init__(self, params: list[Param], degrees: list[int],
+                 coefficients: dict[tuple[int, ...], Fraction]):
+        self.params = params
+        self.degrees = degrees
+        self.coefficients = coefficients
+
+    def covered(self) -> bool:
+        """Whether every coefficient lies in ``[0, 1]``, so that the form and its
+        complement are sums of non-negative terms."""
+        return all(0 <= b <= 1 for b in self.coefficients.values())
+
+    def at(self, points: list[tuple[float, float]]) -> tuple[float, float]:
+        """The probability and its complement with each ``u_l`` and ``1 - u_l`` given."""
+        true = false = 0.0
+        for J, b in self.coefficients.items():
+            basis = 1.0
+            for (u, c), d, j in zip(points, self.degrees, J):
+                basis *= math.comb(d, j) * u ** j * c ** (d - j)
+            true += float(b) * basis
+            false += float(1 - b) * basis
+        return true, false
+
+
+def _form(poly: Poly) -> Form:
+    """`poly` as a Bernstein form in the basis functions of its parameters.  A Gamma
+    atom ``exp(-t lam)`` is ``(1 - u)**(t / t0)`` with ``u = 1 - exp(-t0 lam)``."""
+    params = poly.params()
+    position = {p: i for i, p in enumerate(params)}
+    # The polynomial in the u's, keyed by exponents.
+    in_u: dict[tuple[int, ...], Fraction] = {}
+    for monomial, coefficient in poly.terms.items():
+        factors: list[dict[tuple[int, ...], Fraction]] = [{(0,) * len(params): coefficient}]
+        for (param, t), e in monomial:
+            i = position[param]
+            if t is None:
+                exps = [0] * len(params)
+                exps[i] = e
+                factors.append({tuple(exps): Fraction(1)})
+            else:
+                r = t / param.base * e
+                assert r.denominator == 1
+                # (1 - u)**r expanded.
+                expanded: dict[tuple[int, ...], Fraction] = {}
+                for k in range(int(r) + 1):
+                    exps = [0] * len(params)
+                    exps[i] = k
+                    expanded[tuple(exps)] = Fraction((-1) ** k * math.comb(int(r), k))
+                factors.append(expanded)
+        product: dict[tuple[int, ...], Fraction] = {(0,) * len(params): Fraction(1)}
+        for factor in factors:
+            new: dict[tuple[int, ...], Fraction] = {}
+            for (e1, c1), (e2, c2) in itertools.product(product.items(), factor.items()):
+                e = tuple(x + y for x, y in zip(e1, e2))
+                new[e] = new.get(e, Fraction(0)) + c1 * c2
+            product = new
+        for e, c in product.items():
+            in_u[e] = in_u.get(e, Fraction(0)) + c
+    in_u = {e: c for e, c in in_u.items() if c != 0}
+    degrees = [max((e[i] for e in in_u), default=0) for i in range(len(params))]
+    coefficients: dict[tuple[int, ...], Fraction] = {}
+    for J in itertools.product(*(range(d + 1) for d in degrees)):
+        b = Fraction(0)
+        for e, c in in_u.items():
+            if all(i <= j for i, j in zip(e, J)):
+                term = c
+                for i, j, d in zip(e, J, degrees):
+                    term *= Fraction(math.comb(j, i), math.comb(d, i))
+                b += term
+        coefficients[J] = b
+    return Form(params, degrees, coefficients)
+
+
+# -- the passes --------------------------------------------------------------------------
+
+class _Instance:
+    """What the analysis found in one call of a PP body: the value of each continuous
+    wire, the parameters of each draw, the form of each coin flip, the point of each
+    categorical draw, and the ops rule 2 removes."""
+
+    __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "removed",
+                 "calls")
+
+    def __init__(self, body: int):
+        self.body = body
+        self.values: dict[int, Value] = {}
+        self.draws: dict[int, tuple[Param, ...]] = {}
+        self.flips: dict[int, Poly] = {}
+        self.forms: dict[int, Form] = {}
+        self.categoricals: dict[int, Point] = {}
+        self.removed: set[int] = set()
+        self.calls: dict[int, _Instance] = {}
+
+
+class _Eliminator:
+    """Elimination of one PP program; `describe` says, for a body and an op position, what
+    a message calls the draw there."""
+
+    def __init__(self, program: PPProgram, describe: Callable[[int, int], str]):
+        self.program = program
+        self.describe = describe
+        self.params: list[Param] = []
+        self.factors: list[float] = []         # logarithms of the constants of rule 2
+        # The DPP bodies as a table of their own, for the observation cones.
+        self.dpp_index = {i: k for k, i in enumerate(
+            i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
+        self.dpp_table = tuple(b.with_callees(self.dpp_index.__getitem__)
+                               for b in program.bodies if isinstance(b, Body))
+        # Per PP body, the op producing each wire and the ops reading it.
+        self._graphs: dict[int, tuple[dict[int, int], dict[int, list[int]]]] = {}
+
+    # pass 1 -----------------------------------------------------------------------------
+
+    def analyse(self, index: int, inputs: list[Value | None]) -> tuple[_Instance,
+                                                                       list[Value | None]]:
+        body = self.program.bodies[index]
+        assert isinstance(body, PPBody)
+        instance = _Instance(index)
+        values: dict[int, Value | None] = dict(zip(body.inputs, inputs))
+        for j, op in enumerate(body.ops):
+            callee = op.callee
+            if isinstance(callee, int):
+                callee_body = self.program.bodies[callee]
+                if isinstance(callee_body, PPBody):
+                    inner, outs = self.analyse(callee, [values.get(w) for w in op.args])
+                    instance.calls[j] = inner
+                    values.update(zip(op.outs, outs))
+            elif isinstance(callee, Draw):
+                values[op.outs[0]] = self._drawn(callee, index, j, instance)
+            elif isinstance(callee, Constant):
+                value = callee.value
+                values[op.outs[0]] = (Point(value=tuple(Fraction(v) for v in value))
+                                      if isinstance(value, tuple) else Poly.const(value))
+            elif isinstance(callee, Apply):
+                args = [v for v in (values[w] for w in op.args) if v is not None]
+                assert len(args) == len(op.args)            # continuous wires have values
+                values[op.outs[0]] = _applied(callee.operation, args)
+            elif isinstance(callee, Component):
+                point = values[op.args[0]]
+                assert isinstance(point, Point)
+                values[op.outs[0]] = _component(point, callee.index)
+            elif isinstance(callee, Flip):
+                instance.flips[j] = self._covered(values[op.args[0]], index, j)
+            elif isinstance(callee, Categorical):
+                point = values[op.args[0]]
+                assert isinstance(point, Point)
+                instance.categoricals[j] = point
+        instance.values = {w: v for w, v in values.items() if v is not None}
+        return instance, [values.get(w) for w in body.outputs]
+
+    def _drawn(self, draw: Draw, body: int, j: int, instance: _Instance) -> Value:
+        where = self.describe(body, j)
+        prior = draw.prior
+        if isinstance(prior, Beta):
+            params: tuple[Param, ...] = (self._param("beta", (prior.a, prior.b), where),)
+            instance.draws[j] = params
+            return Poly.atom((params[0], None))
+        if isinstance(prior, Gamma):
+            params = (self._param("gamma", (prior.shape, prior.rate), where),)
+            instance.draws[j] = params
+            return Linear(Fraction(0), {params[0]: Fraction(1)})
+        assert isinstance(prior, Dirichlet)
+        params = tuple(self._param("beta", stick, f"stick {k + 1} of {where}")
+                       for k, stick in enumerate(gauss.dirichlet_sticks(
+                           prior.concentrations)))
+        instance.draws[j] = params
+        return Point(sticks=params)
+
+    def _param(self, kind: str, prior: tuple[float, float], where: str) -> Param:
+        param = Param(len(self.params), kind, prior, where)
+        self.params.append(param)
+        return param
+
+    def _covered(self, value: Value | None, body: int, j: int) -> Poly:
+        poly = _as_poly(value) if value is not None else Opaque("no value")
+        if isinstance(poly, Opaque):
+            raise ExactInferenceInfeasible(
+                f"elimination of parameters: the coin flip at {self.describe(body, j)} "
+                f"reads {poly.reason}, which the Gauss rules do not cover")
+        for monomial in poly.terms:
+            for (param, t), _ in monomial:
+                if t is not None:
+                    param.times.add(t)
+        return poly
+
+    # pass 2 -----------------------------------------------------------------------------
+
+    def bases(self) -> None:
+        """The base time of every Gamma rate: the largest of which each time it is read
+        with is an integer multiple."""
+        for p in self.params:
+            if p.kind == "gamma" and p.times:
+                numerators = [t.numerator for t in p.times]
+                denominators = [t.denominator for t in p.times]
+                lcm_den = math.lcm(*denominators)
+                scaled = [n * (lcm_den // d) for n, d in zip(numerators, denominators)]
+                p.base = Fraction(math.gcd(*scaled), lcm_den)
+
+    def forms(self, instance: _Instance) -> None:
+        """Every coin flip's polynomial as a Bernstein form, checked to be covered, its
+        degrees added to its parameters; rule 2 where it applies."""
+        body = self.program.bodies[instance.body]
+        assert isinstance(body, PPBody)
+        for j, poly in instance.flips.items():
+            form = _form(poly)
+            if not form.covered():
+                name = form.params[0].where if form.params else self.describe(
+                    instance.body, j)
+                raise ExactInferenceInfeasible(
+                    f"elimination of parameters: the coin flip at "
+                    f"{self.describe(instance.body, j)} reads the parameter {name} through "
+                    "a polynomial whose Bernstein coefficients do not all lie in [0, 1], "
+                    "which the Gauss rules do not cover")
+            instance.forms[j] = form
+            if not self._observed_flip(instance, body, j, poly):
+                for p, d in zip(form.params, form.degrees):
+                    p.degree += d
+        for j, point in instance.categoricals.items():
+            if not point.sticks:
+                continue
+            if not self._observed_categorical(instance, body, j, point):
+                for p in point.sticks:
+                    p.degree += 1
+        for inner in instance.calls.values():
+            self.forms(inner)
+
+    def _observed_flip(self, instance: _Instance, body: PPBody, j: int, poly: Poly) -> bool:
+        """Whether rule 2 removes the coin flip at `j`, having made its update."""
+        weights = self._cone_weights(instance, body, j)
+        if weights is None:
+            return False
+        observed = [v for v, w in enumerate(weights) if w > 0]
+        if len(observed) != 1:
+            return False
+        value, weight = observed[0], weights[observed[0]]
+        params = poly.params()
+        if len(params) != 1:
+            return False
+        p = params[0]
+        one = Poly.const(1)
+        if p.kind == "beta":
+            atom = Poly.atom((p, None))
+            if _equal(poly, atom):
+                updated = "true" if value == 1 else "false"
+            elif _equal(poly, one + atom.scaled(Fraction(-1))):
+                updated = "false" if value == 1 else "true"
+            else:
+                return False
+            if updated == "true":
+                p.observed_true += 1
+            else:
+                p.observed_false += 1
+        else:
+            atoms = _single_atom(poly)
+            atom_t = atoms[0][0][1] if atoms else None
+            if atom_t is None:
+                return False
+            atom = Poly.atom((p, atom_t))
+            if _equal(poly, atom) and value == 1:
+                p.survived += atom_t
+            elif _equal(poly, one + atom.scaled(Fraction(-1))) and value == 0:
+                p.survived += atom_t
+            else:
+                return False
+        instance.removed.add(j)
+        instance.removed.update(self._cone(body, j))
+        self.factors.append(math.log(weight))
+        return True
+
+    def _observed_categorical(self, instance: _Instance, body: PPBody, j: int,
+                              point: Point) -> bool:
+        weights = self._cone_weights(instance, body, j)
+        if weights is None:
+            return False
+        op = body.ops[j]
+        callee = op.callee
+        assert isinstance(callee, Categorical)
+        observed = [v for v, w in enumerate(weights) if w > 0]
+        if len(observed) != 1 or observed[0] not in callee.patterns:
+            return False
+        element = callee.patterns.index(observed[0])
+        for k, stick in enumerate(point.sticks):
+            if k < element:
+                stick.observed_false += 1
+            elif k == element:
+                stick.observed_true += 1
+        instance.removed.add(j)
+        instance.removed.update(self._cone(body, j))
+        self.factors.append(math.log(weights[observed[0]]))
+        return True
+
+    def _graph(self, body: PPBody) -> tuple[dict[int, int], dict[int, list[int]]]:
+        """The op producing each wire of `body`, and the ops reading each wire."""
+        key = id(body)
+        found = self._graphs.get(key)
+        if found is None:
+            producer = {w: k for k, op in enumerate(body.ops) for w in op.outs}
+            readers: dict[int, list[int]] = {}
+            for k, op in enumerate(body.ops):
+                for w in op.args:
+                    readers.setdefault(w, []).append(k)
+            found = self._graphs[key] = (producer, readers)
+        return found
+
+    def _cone(self, body: PPBody, j: int) -> set[int]:
+        """The positions of the ops of the observation cone of op `j`, or the empty set
+        where it has none: ops reachable from its results that read only the cone's wires
+        and constants, whose results nothing else reads and no output names."""
+        found = self._cone_or_none(body, j)
+        return found if found is not None else set()
+
+    def _cone_or_none(self, body: PPBody, j: int) -> set[int] | None:
+        wires = set(body.ops[j].outs)
+        producer, readers = self._graph(body)
+        cone: set[int] = set()
+        frontier = list(wires)
+        while frontier:
+            w = frontier.pop()
+            for k in readers.get(w, []):
+                if k in cone:
+                    continue
+                op = body.ops[k]
+                if not (isinstance(op.callee, Prim) or (
+                        isinstance(op.callee, int)
+                        and isinstance(self.program.bodies[op.callee], Body))):
+                    return None
+                cone.add(k)
+                for a in op.args:
+                    if a not in wires:
+                        source = producer.get(a)
+                        if source is None:
+                            return None
+                        sop = body.ops[source]
+                        if not (isinstance(sop.callee, Prim) and sop.callee.tag is Tag.CONST
+                                and source != j):
+                            return None
+                        cone.add(source)
+                        wires.update(sop.outs)
+                wires.update(op.outs)
+                frontier.extend(op.outs)
+        if not cone:
+            return None
+        if any(w in wires for w in body.outputs):
+            return None
+        for w in wires:
+            if any(k not in cone and k != j for k in readers.get(w, [])):
+                return None
+        return cone
+
+    def _cone_weights(self, instance: _Instance, body: PPBody, j: int) -> list[float] | None:
+        """The weight the observation cone of op `j` gives each value of its results."""
+        cone = self._cone_or_none(body, j)
+        if cone is None:
+            return None
+        if any(k in instance.removed for k in cone):
+            return None
+        dpp_index, bodies = self.dpp_index, self.dpp_table
+        builder = BodyBuilder(bodies)
+        kinds = kinds_of(body)
+        mapped: dict[int, int] = {}
+        inputs = []
+        for w in body.ops[j].outs:
+            kind = kinds[w]
+            assert isinstance(kind, int)
+            mapped[w] = builder.fresh(kind)
+            inputs.append(mapped[w])
+        for k in sorted(cone):
+            op = body.ops[k]
+            callee = op.callee
+            assert isinstance(callee, (Prim, int))              # what a cone holds
+            target = dpp_index[callee] if isinstance(callee, int) else callee
+            outs = builder.emit(target, tuple(mapped[w] for w in op.args))
+            mapped.update(zip(op.outs, outs))
+        root = builder.finish(inputs, ())
+        program = Program(bodies + (root,), len(bodies))
+        return [float(x) for x in semantics(program).ravel()]
+
+    # pass 3 -----------------------------------------------------------------------------
+
+    def rules(self) -> None:
+        """Every parameter's Gauss rule for its remaining degree, and the logarithms of the
+        constants of its updates."""
+        for p in self.params:
+            degree = max(p.degree, 1)
+            if p.kind == "beta":
+                a, b = p.prior
+                if p.observed_true or p.observed_false:
+                    self.factors.append(_beta_log_moment(a, b, p.observed_true,
+                                                         p.observed_false))
+                    a, b = a + p.observed_true, b + p.observed_false
+                try:
+                    p.rule = gauss.beta_rule(a, b, degree)
+                except gauss.RuleNotCertified as exc:
+                    raise ExactInferenceInfeasible(f"elimination of parameters: {exc}") from None
+            else:
+                shape, rate = p.prior
+                if p.survived:
+                    self.factors.append(-shape * math.log1p(float(p.survived) / rate))
+                    rate = rate + float(p.survived)
+                try:
+                    p.rule = gauss.gamma_rule(shape, rate, float(p.base), degree)
+                except gauss.RuleNotCertified as exc:
+                    raise ExactInferenceInfeasible(f"elimination of parameters: {exc}") from None
+
+
+def _equal(a: Poly, b: Poly) -> bool:
+    return a.terms == b.terms
+
+
+def _single_atom(poly: Poly) -> list[tuple[Atom, int]]:
+    """The atoms of `poly`'s non-constant monomials, where there is exactly one such
+    monomial of one atom to the first power; empty otherwise."""
+    nonconstant = [m for m in poly.terms if m]
+    if len(nonconstant) == 1 and len(nonconstant[0]) == 1 and nonconstant[0][0][1] == 1:
+        return list(nonconstant[0])
+    return []
+
+
+def _beta_log_moment(a: float, b: float, k: int, l: int) -> float:
+    """``log E[u**k (1 - u)**l]`` for ``u ~ Beta(a, b)``, as sums of logarithms of
+    ratios of positive numbers."""
+    i = np.arange(k, dtype=float)
+    j = np.arange(l, dtype=float)
+    return float(np.log((a + i) / (a + b + i)).sum() + np.log((b + j) / (a + b + k + j)).sum())
+
+
+# -- lowering ----------------------------------------------------------------------------
+
+class _Lowering:
+    """Pass 3's construction of the DPP program, one body per call of a PP body."""
+
+    def __init__(self, eliminator: _Eliminator):
+        self.e = eliminator
+        program = eliminator.program
+        self.dpp_index = {i: k for k, i in enumerate(
+            i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
+        self.table: list[Body] = [b.with_callees(self.dpp_index.__getitem__)
+                                  for b in program.bodies if isinstance(b, Body)]
+
+    def lower(self, instance: _Instance, incoming: list[Param]) -> tuple[int, list[Param]]:
+        """The index of the DPP body for `instance`, whose continuous inputs depend on the
+        parameters `incoming`, and the parameters its index outputs carry."""
+        program = self.e.program
+        body = program.bodies[instance.body]
+        assert isinstance(body, PPBody)
+        kinds = kinds_of(body)
+        builder = BodyBuilder(self.table)
+        wires: dict[int, int] = {}
+        index: dict[Param, tuple[int, ...]] = {}
+        inputs: list[int] = []
+        for w in body.inputs:
+            kind = kinds[w]
+            if isinstance(kind, int):
+                wires[w] = builder.fresh(kind)
+                inputs.append(wires[w])
+        for p in incoming:
+            index[p] = tuple(builder.fresh(1) for _ in range(p.index_bits))
+            inputs.extend(index[p])
+        for j, op in enumerate(body.ops):
+            if j in instance.removed:
+                continue
+            callee = op.callee
+            if isinstance(callee, Prim):
+                outs = builder.emit(callee, tuple(wires[w] for w in op.args))
+                wires.update(zip(op.outs, outs))
+            elif isinstance(callee, int) and isinstance(program.bodies[callee], Body):
+                outs = builder.emit(self.dpp_index[callee], tuple(wires[w] for w in op.args))
+                wires.update(zip(op.outs, outs))
+            elif isinstance(callee, int):
+                inner = instance.calls[j]
+                inner_body = program.bodies[callee]
+                assert isinstance(inner_body, PPBody)
+                passed = _wide(_params_of(instance.values.get(w) for w in op.args))
+                child, outgoing = self.lower(inner, passed)
+                args = [wires[w] for w in op.args if isinstance(kinds[w], int)]
+                for p in passed:
+                    args.extend(index[p])
+                outs = builder.emit(child, tuple(args))
+                at = 0
+                for w in op.outs:
+                    if isinstance(kinds[w], int):
+                        wires[w] = outs[at]
+                        at += 1
+                for p in outgoing:
+                    index[p] = tuple(outs[at:at + p.index_bits])
+                    at += p.index_bits
+            elif isinstance(callee, Draw):
+                for p in instance.draws[j]:
+                    if p.index_bits:
+                        index[p] = self._drawn(builder, p)
+            elif isinstance(callee, Flip):
+                (wires[op.outs[0]],) = self._flip(builder, instance.forms[j], index)
+            elif isinstance(callee, Categorical):
+                outs = self._categorical(builder, callee, instance.categoricals[j], index)
+                wires.update(zip(op.outs, outs))
+        outputs = [wires[w] for w in body.outputs if isinstance(kinds[w], int)]
+        returned = _wide(_params_of(instance.values.get(w) for w in body.outputs))
+        outgoing = [p for p in returned if p not in incoming]
+        for p in outgoing:
+            outputs.extend(index[p])
+        self.table.append(builder.finish(inputs, outputs))
+        return len(self.table) - 1, outgoing
+
+    @staticmethod
+    def _drawn(builder: BodyBuilder, p: Param) -> tuple[int, ...]:
+        assert p.rule is not None
+        column = np.zeros((1 << p.index_bits, 1))
+        column[:p.points, 0] = p.rule.weights / p.rule.weights.sum()
+        return builder.emit(Prim.from_matrix(column), ())
+
+    @staticmethod
+    def _points(p: Param, j: int) -> tuple[float, float]:
+        assert p.rule is not None
+        return float(p.rule.points[j]), float(p.rule.complements[j])
+
+    def _flip(self, builder: BodyBuilder, form: Form,
+              index: dict[Param, tuple[int, ...]]) -> tuple[int, ...]:
+        wide = [p for p in form.params if p.index_bits]
+        if not wide:
+            true, false = form.at([self._points(p, 0) for p in form.params])
+            return builder.emit(Prim.from_matrix(np.array([[false], [true]])), ())
+        bits = sum(p.index_bits for p in wide)
+        matrix = np.zeros((2, 1 << bits))
+        matrix[0, :] = 1.0                      # patterns beyond a rule's points
+        for js in itertools.product(*(range(p.points) for p in wide)):
+            chosen = dict(zip(wide, js))
+            points = [self._points(p, chosen.get(p, 0)) for p in form.params]
+            true, false = form.at(points)
+            column = 0
+            for p, j in zip(wide, js):
+                column = (column << p.index_bits) | j
+            matrix[:, column] = (false, true)
+        args = tuple(w for p in wide for w in index[p])
+        return builder.emit(Prim.from_matrix(matrix), args)
+
+    def _categorical(self, builder: BodyBuilder, callee: Categorical, point: Point,
+                     index: dict[Param, tuple[int, ...]]) -> tuple[int, ...]:
+        size = len(callee.patterns)
+        if not point.sticks or all(not p.index_bits for p in point.sticks):
+            column = np.zeros((1 << callee.out_bits, 1))
+            for e, pattern in enumerate(callee.patterns):
+                if point.sticks:
+                    probability = 1.0
+                    for k, p in enumerate(point.sticks):
+                        u, c = self._points(p, 0)
+                        if k < e:
+                            probability *= c
+                        elif k == e:
+                            probability *= u
+                    column[pattern, 0] = probability
+                else:
+                    column[pattern, 0] = float(point.value[e])
+            return builder.emit(Prim.from_matrix(column), ())
+        # A chain of coin flips, the k-th reading stick k, selecting the first true one.
+        chosen = builder.emit(Prim.const(callee.patterns[size - 1], callee.out_bits), ())
+        for k in range(size - 2, -1, -1):
+            p = point.sticks[k]
+            form = Form([p], [1], {(0,): Fraction(0), (1,): Fraction(1)})
+            (coin,) = self._flip(builder, form, index)
+            element = builder.emit(Prim.const(callee.patterns[k], callee.out_bits), ())
+            chosen = builder.emit(Prim.ite(callee.out_bits), (coin, *element, *chosen))
+        return chosen
+
+
+def _params_of(values) -> list[Param]:
+    """The parameters `values` depend on, in order of first appearance."""
+    found: dict[Param, None] = {}
+    for v in values:
+        if isinstance(v, Poly):
+            found.update((p, None) for p in v.params())
+        elif isinstance(v, Linear):
+            found.update((p, None) for p in sorted(v.coefficients, key=lambda q: q.index))
+        elif isinstance(v, Point):
+            found.update((p, None) for p in v.sticks)
+    return list(found)
+
+
+def _wide(params: list[Param]) -> list[Param]:
+    """Those of `params` whose rule has more than one point, so an index of wires."""
+    return [p for p in params if p.index_bits]
+
+
+def eliminated_program(program: PPProgram,
+                       describe: Callable[[int, int], str] = lambda b, j: f"body {b}, op {j}"
+                       ) -> Program:
+    """The DPP program with the semantics of `program`, a PP whose main body has a
+    discrete interface, by rules 1 to 3.  `describe` says what a message calls the draw or
+    coin flip at a body and an op position.
+
+    Raises `ExactInferenceInfeasible` for a coin flip the rules do not cover, naming it,
+    and `ValueError` for a main body with a continuous input or output.
+    """
+    root = program.main
+    assert isinstance(root, PPBody)
+    kinds = kinds_of(root)
+    if any(isinstance(kinds[w], (Scalar, Simplex)) for w in root.inputs + root.outputs):
+        raise ValueError("elimination needs a PP whose inputs and outputs are discrete")
+    eliminator = _Eliminator(program, describe)
+    instance, _ = eliminator.analyse(program.root, [None] * len(root.inputs))
+    eliminator.bases()
+    eliminator.forms(instance)
+    eliminator.rules()
+    lowering = _Lowering(eliminator)
+    top, _ = lowering.lower(instance, [])
+    lowering.table[top] = _with_factor(lowering.table[top], math.fsum(eliminator.factors))
+    return intern(Program(tuple(lowering.table), top))
+
+
+# The smallest weight one observed coin flip carries; a smaller factor is split.
+_SMALLEST = 1e-300
+
+
+def _with_factor(body: Body, log_factor: float) -> Body:
+    """`body` with its semantics multiplied by ``exp(log_factor)``, as observations of a
+    constant with that weight, split where it is below the smallest float."""
+    if log_factor == 0:
+        return body
+    parts = max(1, math.ceil(abs(log_factor) / -math.log(_SMALLEST))) if log_factor < 0 \
+        else 1
+    each = math.exp(log_factor / parts)
+    bits = list(body.bits)
+    ops = list(body.ops)
+    for _ in range(parts):
+        bits.append(1)
+        one = len(bits) - 1
+        ops.append(Op(Prim.const(1, 1), (), (one,)))
+        ops.append(Op(Prim.from_matrix(np.array([[0.0, each]])), (one,), ()))
+    return Body(tuple(bits), body.inputs, body.outputs, tuple(ops))
+
