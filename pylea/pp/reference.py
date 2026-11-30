@@ -103,7 +103,8 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
             elif isinstance(callee, Draw):
                 results = [_checked(next(given), callee.prior)]
             elif isinstance(callee, Constant):
-                results = [callee.value]
+                value = callee.value
+                results = [np.array(value) if isinstance(value, tuple) else value]
             elif isinstance(callee, Apply):
                 results = [callee.operation.evaluate(*args)]
             elif isinstance(callee, Component):

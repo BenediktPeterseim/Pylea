@@ -133,9 +133,10 @@ class Draw:
 
 @dataclass(frozen=True, slots=True)
 class Constant:
-    """The number `value`: no argument, one real result."""
+    """The number `value`, or the point `value` of a simplex where it is a tuple: no
+    argument, one continuous result."""
 
-    value: float
+    value: float | tuple[float, ...]
 
     def written(self, args: list[str], label: str | None) -> str:
         return label or repr(self.value)
@@ -258,8 +259,8 @@ def signature(callee: Prim | int | Continuous,
             return tuple(kinds[w] for w in b.inputs), tuple(kinds[w] for w in b.outputs)
         case Draw(prior):
             return (), (SCALAR if prior.size == 0 else Simplex(prior.size),)
-        case Constant():
-            return (), (SCALAR,)
+        case Constant(value):
+            return (), (Simplex(len(value)) if isinstance(value, tuple) else SCALAR,)
         case Apply(operation):
             return (SCALAR,) * operation.arity, (SCALAR,)
         case Component(_, size):

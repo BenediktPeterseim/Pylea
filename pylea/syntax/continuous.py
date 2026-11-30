@@ -293,6 +293,18 @@ class Real(Continuous):
                             f"{type(value).__name__}")
         return cls.const(value)
 
+    def _constants(self, value, what: str) -> tuple[Constant]:
+        """The op computing this variable set to the number `value`.  Raises `TypeError`
+        for anything but a real number and `ValueError` for a value outside its range."""
+        if is_bool(value) or not isinstance(value, numbers.Real):
+            raise TypeError(f"{what}: expected a real number; got {type(value).__name__}")
+        number = float(value)
+        low, high = self.range
+        if not (math.isfinite(number) and low <= number <= high):
+            raise ValueError(f"{what}: {value!r} is outside the range [{low}, {high}] of the "
+                             "variable")
+        return (Constant(number),)
+
     def __add__(self, other) -> Real:
         return _applied(Operation.ADD, self, other, symbol="+")
 
@@ -477,6 +489,31 @@ class Probabilities(Continuous):
 
     def _narrow(self, low: float, high: float) -> None:
         """Nothing: a point of a simplex has no range of its own."""
+
+    def _constants(self, value, what: str) -> tuple[Constant]:
+        """The op computing this variable set to `value`, one probability per element, in
+        the order of the elements or as a mapping from element to probability.  Raises
+        `ValueError` for a negative probability, probabilities not summing to 1, or a
+        mapping or list that does not match the elements."""
+        over = type(self).over
+        assert over is not None
+        elements = list(over.elements)
+        if isinstance(value, dict):
+            if set(value) - set(elements):
+                raise ValueError(f"{what}: {sorted(map(repr, set(value) - set(elements)))} "
+                                 f"are not elements of {over.__name__}")
+            values = [value.get(e, 0.0) for e in elements]
+        else:
+            values = list(value)
+            if len(values) != len(elements):
+                raise ValueError(f"{what}: {over.__name__} has {len(elements)} elements; "
+                                 f"got {len(values)} probabilities")
+        point = tuple(float(v) for v in values)
+        if any(not (math.isfinite(v) and v >= 0) for v in point) or not math.isclose(
+                math.fsum(point), 1.0, rel_tol=1e-12):
+            raise ValueError(f"{what}: the probabilities must be non-negative and sum to 1; "
+                             f"got {point}")
+        return (Constant(point),)
 
     def __bool__(self) -> bool:
         raise TypeError("a continuous variable has no truth value while the PP is traced")

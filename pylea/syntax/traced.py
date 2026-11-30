@@ -426,7 +426,7 @@ class Traced(ABC):
 
     @abstractmethod
     def _rewritten(self, program, targets: list, kind: Literal["expose", "open", "fix"],
-                   values) -> tuple[Any, Any]:
+                   constants) -> tuple[Any, Any]:
         """`program` rewritten by `kind` at `targets`, and how it moved its variables, as
         `pylea.ir.transform.rewritten` gives for a DPP."""
 
@@ -1036,13 +1036,13 @@ class Traced(ABC):
 
     def _transformed(self, kind: Literal["expose", "open", "fix"], found: list[_Located],
                      names: tuple[str, ...],
-                     values: list[tuple[int, ...]] | None = None) -> Self:
+                     constants: list[tuple] | None = None) -> Self:
         """This definition rewritten by `kind`, one of ``"expose"``, ``"open"`` and
         ``"fix"`` (`pylea.ir.transform`), at the variables `found` that `names` name, with
-        `values` the bits of the value of each for ``"fix"``."""
+        `constants` the ops computing the value of each wire of each for ``"fix"``."""
         program, moved = self._rewritten(self._assembled().program,
                                          [_Target(f.path, f.wires) for f in found],
-                                         kind, values or ())
+                                         kind, constants or ())
         added = tuple(type(f.variable) for f in found)
         input_types, output_types = self.input_types(), self.output_types()
         shapes, output_shapes = self._parameter_shapes(), self._output_shapes()
@@ -1578,18 +1578,14 @@ class Traced(ABC):
         given.update(more)
         names = tuple(given)
         found = self._targets(names, "do", settable=True)
-        values = []
+        constants = []
         for name, f in zip(names, found):
             value, t = given[name], type(f.variable)
-            if isinstance(value, Variable):
+            if isinstance(value, (Variable, Continuous)):
                 raise TypeError(f"do: {name!r} is set to a variable; give a value of type "
                                 f"{t.__name__}")
-            try:
-                bits = t.encoding()(value).to_bits()
-            except (TypeError, ValueError) as exc:
-                raise type(exc)(f"do: {name!r}: {exc}") from None
-            values.append(tuple(int(b) for b in bits))
-        return self._transformed("fix", found, names, values)
+            constants.append(f.variable._constants(value, f"do: {name!r}"))
+        return self._transformed("fix", found, names, constants)
 
     def _targets(self, names: tuple, what: str, *, settable: bool = False) -> list[_Located]:
         """The variable each of `names` names, for the transformation `what`.

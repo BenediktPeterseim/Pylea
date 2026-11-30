@@ -33,6 +33,7 @@ from pylea.ir.prim import Prim
 from pylea.pp.ir import (Categorical, Draw, Flip, PPBodyBuilder, PPProgram,
                          intern_with_remap as _intern_with_remap)
 from pylea.syntax.dpp import Bool, ProbabilisticCallable, _is_variable_type
+from pylea.ir.transform import rewritten as _rewritten
 from pylea.syntax.traced import Traced
 from pylea.syntax.variable import Continuous, Variable
 
@@ -85,8 +86,10 @@ class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         """The `pylea.pp.ir.PPProgram` of `bodies` with root `root`, interned."""
         return _intern_with_remap(PPProgram(tuple(bodies), root))
 
-    def _rewritten(self, program, targets, kind, values):
-        raise NotImplementedError("transformations of a PP")
+    def _rewritten(self, program, targets, kind, constants):
+        """`program` rewritten by `pylea.ir.transform.rewritten`, interned as a
+        `pylea.pp.ir.PPProgram`."""
+        return _rewritten(program, targets, kind, constants, interned=_intern_with_remap)
 
     def program(self) -> PPProgram:
         """The `pylea.pp.ir.PPProgram` of this PP: its definition and those of every PP

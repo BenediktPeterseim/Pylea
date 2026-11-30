@@ -349,9 +349,9 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         """The `Program` of `bodies` with root `root`, interned."""
         return _intern_with_remap(Program(tuple(bodies), root))
 
-    def _rewritten(self, program, targets, kind, values) -> tuple[Program, Moved]:
+    def _rewritten(self, program, targets, kind, constants) -> tuple[Program, Moved]:
         """`program` rewritten by `pylea.ir.transform.rewritten`."""
-        return _rewritten(program, targets, kind, values)
+        return _rewritten(program, targets, kind, constants)
 
     def program(self: DPP) -> Program:
         """The `pylea.ir.program.Program` traced from this DPP, whose main function is

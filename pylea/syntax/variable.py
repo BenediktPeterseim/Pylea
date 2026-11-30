@@ -265,6 +265,16 @@ class Variable(ABC):
         """The wires of its definition's body holding this variable, one per bit."""
         return tuple(b.wire for b in self.__bits)
 
+    def _constants(self, value, what: str) -> tuple[Prim, ...]:
+        """The op computing each wire of this variable set to `value`, a `CONST` of one
+        bit per wire.  Raises `TypeError` or `ValueError`, starting with `what`, for a
+        value the type does not hold."""
+        try:
+            bits = type(self).encoding()(value).to_bits()
+        except (TypeError, ValueError) as exc:
+            raise _prefixed(exc, what) from None
+        return tuple(Prim.const(int(b), 1) for b in bits)
+
     @classmethod
     def _wire_kinds(cls) -> tuple[int, ...]:
         """The kind of each wire a variable of this type is held on: one bit each."""

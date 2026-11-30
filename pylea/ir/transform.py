@@ -13,6 +13,10 @@ reaches.  Three rewrites act at targets, each changing only the bodies on their 
     fix      every read of the wires reads a constant instead, recorded just after the op
              defining them; no interface changes.
 
+The rewrite works on a `Program` and on a `pylea.pp.ir.PPProgram` alike: it builds bodies
+and ops of the classes of those it rewrites, and the caller gives the interning of the
+program's kind and, for `fix`, the op computing each constant.
+
 A body on a path is copied before it is changed, and the call on the path is pointed at
 the copy, so that other calls of the same body are unchanged.  New inputs and outputs
 follow the existing ones, in the order of the targets.
@@ -29,17 +33,18 @@ be located after it, and so that labels kept per body and op position can follow
     ...     a = flip(0.25)
     ...     b = flip(0.5)
     ...     return a | b
-    >>> fixed, moved = rewritten(either.program(), [Target((), (0,))], "fix", [(1,)])
+    >>> from pylea.ir.prim import Prim
+    >>> fixed, moved = rewritten(either.program(), [Target((), (0,))], "fix",
+    ...                          [(Prim.const(1, 1),)])
     >>> semantics(fixed).ravel().tolist()
     [0.0, 1.0]
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, Sequence
+from typing import Any, Callable, Literal, NamedTuple, Sequence
 
 from pylea.ir.body import Body, Op
-from pylea.ir.prim import Prim
 from pylea.ir.program import Program, intern_with_remap
 
 type Kind = Literal["expose", "open", "fix"]
@@ -80,25 +85,30 @@ class Moved:
 
 class _Request(NamedTuple):
     """One target, as `rewritten` walks down its path: the target's position in the list,
-    what is left of its path, its wires and, for `fix`, the value of each wire."""
+    what is left of its path, its wires and, for `fix`, the op computing the constant of
+    each wire."""
 
     order: int
     rest: tuple[int, ...]
     wires: tuple[int, ...]
-    values: tuple[int, ...]
+    constants: tuple
 
 
-def rewritten(program: Program, targets: Sequence[Target], kind: Kind,
-              values: Sequence[tuple[int, ...]] = ()) -> tuple[Program, Moved]:
+def rewritten(program: Any, targets: Sequence[Target], kind: Kind,
+              constants: Sequence[tuple] = (),
+              interned: Callable[[Any], tuple[Any, dict[int, int]]] = intern_with_remap
+              ) -> tuple[Any, Moved]:
     """`program` rewritten by `kind` at each of `targets`, as the module docstring says,
     and how the rewrite moved them.
 
-    For ``"fix"``, `values` holds one tuple per target, the value of each of its wires as
-    an unsigned integer of the wire's width.  The result is interned.  Raises `ValueError`
-    where a position on a path is not a call.
+    For ``"fix"``, `constants` holds one tuple per target, the callee of the op computing
+    the constant of each of its wires: a `CONST` primitive of the wire's width for a
+    discrete wire.  The result is interned by `interned`, which is
+    `pylea.ir.program.intern_with_remap` for a `Program`.  Raises `ValueError` where a
+    position on a path is not a call.
     """
-    if kind == "fix" and len(values) != len(targets):
-        raise ValueError(f"fix needs one value per target; got {len(values)} for "
+    if kind == "fix" and len(constants) != len(targets):
+        raise ValueError(f"fix needs one value per target; got {len(constants)} for "
                          f"{len(targets)}")
     bodies = list(program.bodies)
     copies: dict[int, tuple[int, tuple[int, ...]]] = {}
@@ -110,21 +120,22 @@ def rewritten(program: Program, targets: Sequence[Target], kind: Kind,
         """The index of the copy of body `index` rewritten for `requests`, and the widths
         of its new inputs and outputs, per target."""
         body = bodies[index]
-        bits = list(body.bits)
+        bits = list(body.bits if isinstance(body, Body) else body.kinds)
+        op_type = type(body.ops[0]) if body.ops else Op
         ops = list(body.ops)
         outputs = list(body.outputs)
         new_inputs: dict[int, list[int]] = {}
         new_outputs: dict[int, list[int]] = {}
 
-        def fresh(width: int) -> int:
-            bits.append(width)
+        def fresh(kind) -> int:
+            bits.append(kind)
             return len(bits) - 1
 
         def read_instead(old: int, new: int) -> None:
             for j, op in enumerate(ops):
                 if old in op.args:
-                    ops[j] = Op(op.callee, tuple(new if w == old else w for w in op.args),
-                                op.outs)
+                    ops[j] = op_type(op.callee,
+                                     tuple(new if w == old else w for w in op.args), op.outs)
             outputs[:] = [new if w == old else w for w in outputs]
 
         here = [r for r in requests if not r.rest]
@@ -150,10 +161,10 @@ def rewritten(program: Program, targets: Sequence[Target], kind: Kind,
                     w = fresh(width)
                     outs.append(w)
                     new_outputs.setdefault(order, []).append(w)
-            ops[j] = Op(child, tuple(args), tuple(outs))
+            ops[j] = op_type(child, tuple(args), tuple(outs))
 
         producer = {w: j for j, op in enumerate(ops) for w in op.outs}
-        inserted: list[tuple[int, int, Op]] = []        # before which op, order, the op
+        inserted: list[tuple[int, int, object]] = []    # before which op, order, the op
         for r in here:
             if kind == "expose":
                 new_outputs.setdefault(r.order, []).extend(r.wires)
@@ -166,11 +177,11 @@ def rewritten(program: Program, targets: Sequence[Target], kind: Kind,
                     new_inputs.setdefault(r.order, []).append(new)
                 else:
                     inserted.append((producer.get(w, -1) + 1, len(inserted),
-                                     Op(Prim.const(r.values[k], bits[w]), (), (new,))))
+                                     op_type(r.constants[k], (), (new,))))
 
         if inserted:
             inserted.sort()
-            placed: list[Op] = []
+            placed: list = []
             moved_to: list[int] = []
             pending = iter(inserted)
             next_one = next(pending, None)
@@ -187,17 +198,17 @@ def rewritten(program: Program, targets: Sequence[Target], kind: Kind,
         inputs = list(body.inputs) + [w for order in sorted(new_inputs)
                                       for w in new_inputs[order]]
         outputs += [w for order in sorted(new_outputs) for w in new_outputs[order]]
-        bodies.append(Body(tuple(bits), tuple(inputs), tuple(outputs), tuple(ops)))
+        bodies.append(type(body)(tuple(bits), tuple(inputs), tuple(outputs), tuple(ops)))
         copies[len(bodies) - 1] = (index, path)
         return (len(bodies) - 1,
                 {order: [bits[w] for w in ws] for order, ws in new_inputs.items()},
                 {order: [bits[w] for w in ws] for order, ws in new_outputs.items()})
 
     requests = [_Request(i, t.path, tuple(t.wires),
-                         tuple(values[i]) if kind == "fix" else ())
+                         tuple(constants[i]) if kind == "fix" else ())
                 for i, t in enumerate(targets)]
     root, _, _ = visit(program.root, requests, ())
-    result, remap = intern_with_remap(Program(tuple(bodies), root))
+    result, remap = interned(type(program)(tuple(bodies), root))
     origins: dict[int, tuple[int, tuple[int, ...] | None]] = {}
     for before, after in remap.items():
         origin, path = copies.get(before, (before, None))
