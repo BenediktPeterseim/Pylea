@@ -52,6 +52,7 @@ from fractions import Fraction
 import numpy as np
 
 from pylea.compile.lower import ExactInferenceInfeasible
+from pylea.pp.fragment import BatchedEvaluationInfeasible
 from pylea.ir.body import Body, BodyBuilder, Op
 from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program, intern
@@ -68,11 +69,13 @@ class Param:
     """One drawn parameter in one call: a Beta parameter, a Dirichlet stick or the
     ``Beta(1, 1)`` variable of a uniform prior (`kind` ``"beta"``, `prior` ``(a, b)``), a
     Gamma rate (``"gamma"``, ``(shape, rate)``), or a draw from a prior without a Gauss rule
-    (``"sampled"``, the prior itself), with the degree its readers add up to, the times at
-    which a rate is read, and the updates of rule 2."""
+    (``"sampled"``, the prior itself); or an argument of a term, given per sample
+    (``"argument"``, no prior).  It carries the degree its readers add up to, the times at
+    which a rate is read, the updates of rule 2, and whether the batched evaluation samples
+    it."""
 
     __slots__ = ("index", "kind", "prior", "where", "degree", "times", "observed_true",
-                 "observed_false", "survived", "rule", "base", "log_factor")
+                 "observed_false", "survived", "rule", "base", "log_factor", "sampled")
 
     def __init__(self, index: int, kind: str, prior, where: str):
         self.index = index
@@ -88,6 +91,8 @@ class Param:
         self.base = Fraction(1)
         # The logarithm of the probability of its observations absorbed by rule 2.
         self.log_factor = 0.0
+        # Whether the batched evaluation samples it rather than giving it a Gauss rule.
+        self.sampled = kind in ("sampled", "argument")
 
     @property
     def points(self) -> int:
@@ -216,10 +221,11 @@ def _as_linear(v: Value) -> Linear | None:
 
 
 def _applied(operation: Operation, args: list[Value]) -> Value:
-    """The value of `operation` of `args`."""
+    """The value of `operation` of `args`; opaque where one of them is, reading the
+    parameters of all of them."""
     for a in args:
         if isinstance(a, Opaque):
-            return a
+            return Opaque(a.reason, args)
     if operation is Operation.EXP:
         (x,) = args
         linear = _as_linear(x)
@@ -402,7 +408,7 @@ class _Instance:
     categorical draw, and the ops rule 2 removes."""
 
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "removed",
-                 "calls", "log_factors", "lowered", "constants", "zero")
+                 "calls", "log_factors", "lowered", "constants", "zero", "data", "terms")
 
     def __init__(self, body: int):
         self.body = body
@@ -417,6 +423,12 @@ class _Instance:
         # Whether a term here has a program of total probability 0 at its arguments, which
         # gives every run through it weight 0.
         self.zero = False
+        # For the batched evaluation: the ops computed per sample, which turn values the
+        # rules do not see through, or sampled parameters, into discrete ones, each with
+        # the value it reads; and the terms whose arguments are not numbers, each with
+        # the analysis of its program.
+        self.data: dict[int, Value] = {}
+        self.terms: dict[int, tuple[Term, _Eliminator | None, _Instance | None]] = {}
         self.removed: set[int] = set()
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
@@ -430,9 +442,14 @@ class _Eliminator:
     """Elimination of one PP program; `describe` says, for a body and an op position, what
     a message calls the draw there."""
 
-    def __init__(self, program: PPProgram, describe: Callable[[int, int], str]):
+    def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
+                 sampling: bool = False):
         self.program = program
         self.describe = describe
+        # Whether the analysis is that of the batched evaluation, in which what the rules
+        # do not cover is sampled rather than refused.
+        self.sampling = sampling
+        self._changed = False
         self.params: list[Param] = []
         # The analysis of each PP body called with no continuous input and returning no
         # continuous output: it depends on the body alone, so every such call shares it.
@@ -496,7 +513,7 @@ class _Eliminator:
                 assert x is not None and y is not None      # continuous wires have values
                 a, b = _number_of(x), _number_of(y)
                 if a is None or b is None:
-                    self._opaque_reader(Opaque("a comparison", [x, y]), index, j)
+                    self._opaque_reader(Opaque("a comparison", [x, y]), index, j, instance)
                 else:
                     instance.constants[j] = (int(callee.evaluate(float(a), float(b))), 1)
                     bits[op.outs[0]] = instance.constants[j][0]
@@ -506,7 +523,7 @@ class _Eliminator:
                 if len(raws) < len(args) or any(r is None for r in raws):
                     opaque = Opaque(f"map({callee.label})", args)
                     if isinstance(callee.gives[0], int):
-                        self._opaque_reader(opaque, index, j)
+                        self._opaque_reader(opaque, index, j, instance)
                     else:
                         values[op.outs[0]] = opaque
                     continue
@@ -529,14 +546,22 @@ class _Eliminator:
                     values[op.outs[0]] = Poly.const(Fraction(result))
             elif isinstance(callee, Component):
                 point = values[op.args[0]]
-                assert isinstance(point, Point)
-                values[op.outs[0]] = _component(point, callee.index)
+                if isinstance(point, Opaque):
+                    values[op.outs[0]] = Opaque(point.reason, [point])
+                else:
+                    assert isinstance(point, Point)
+                    values[op.outs[0]] = _component(point, callee.index)
             elif isinstance(callee, Flip):
-                instance.flips[j] = self._covered(values[op.args[0]], index, j)
+                poly = self._covered(values[op.args[0]], index, j, instance)
+                if poly is not None:
+                    instance.flips[j] = poly
             elif isinstance(callee, Categorical):
                 point = values[op.args[0]]
-                assert isinstance(point, Point)
-                instance.categoricals[j] = point
+                if isinstance(point, Opaque):
+                    self._opaque_reader(point, index, j, instance)
+                else:
+                    assert isinstance(point, Point)
+                    instance.categoricals[j] = point
         instance.values = {w: v for w, v in values.items() if v is not None}
         result = instance, [values.get(w) for w in body.outputs]
         if closed:
@@ -554,8 +579,7 @@ class _Eliminator:
             v = values.get(w)
             raw = _raw(v) if v is not None else bits.get(w)
             if raw is None:
-                return Opaque(f"a {term.kind} term", [values.get(w) for w in args
-                                                      if values.get(w) is not None])
+                return self._term_per_sample(term, args, values, bits, body, j, instance)
             raws.append(raw)
         key = (term, tuple(raws))
         if key not in self._terms:
@@ -571,6 +595,52 @@ class _Eliminator:
         if isinstance(value, tuple):
             return Point(value=tuple(Fraction(v) for v in value))
         return Poly.const(Fraction(value))
+
+    def _term_per_sample(self, term: Term, args: tuple[int, ...], values: dict,
+                         bits: dict[int, int], body: int, j: int,
+                         instance: _Instance) -> Opaque:
+        """The opaque value of `term`, read with arguments that are not all numbers.  In
+        the batched evaluation the term is computed exactly at each sample: its continuous
+        arguments are sampled, its discrete arguments must be constants, and its program
+        must eliminate every parameter it draws; otherwise
+        `pylea.pp.fragment.BatchedEvaluationInfeasible` names the reason."""
+        read = [values[w] for w in args if values.get(w) is not None]
+        opaque = Opaque(f"a {term.kind} term", read)
+        if not self.sampling:
+            return opaque
+        program = self.program.bodies[term.body]
+        kinds = kinds_of(self.program.bodies[body])
+        for w in args:
+            if isinstance(kinds[w], int) and w not in bits:
+                raise BatchedEvaluationInfeasible(
+                    f"{self.describe(body, j)} has a discrete argument that the PP computes, "
+                    "so its value is a continuous variable computed from a discrete one, "
+                    "which the batched evaluation does not compute")
+        self._sample(opaque.params)
+        if isinstance(program, Body):
+            instance.terms[j] = (term, None, None)
+            return opaque
+        sub = _Eliminator(self.program, self.describe, sampling=True)
+        inputs: list[Value | None] = []
+        for w in program.inputs:
+            if isinstance(kinds_of(program)[w], int):
+                inputs.append(None)
+            else:
+                argument = sub._param("argument", None, f"an argument of {self.describe(body, j)}")
+                inputs.append(Opaque("an argument of the term", [Poly.atom((argument, None))]))
+        top, _ = sub.analyse(term.body, inputs, [bits.get(w) for w in args])
+        sub.decide(top)
+        sub.classify(top, [])
+        inside = [p for p in sub.params if p.sampled and p.kind != "argument"]
+        if inside:
+            raise BatchedEvaluationInfeasible(
+                f"{inside[0].where}, drawn inside the program of {self.describe(body, j)}, "
+                "is read together with an argument of the term, or through an operation "
+                "the Gauss rules do not cover; the batched evaluation computes a term "
+                "exactly at each sample, which needs every parameter its program draws "
+                "eliminated")
+        instance.terms[j] = (term, sub, top)
+        return opaque
 
     def _drawn(self, draw: Draw, body: int, j: int, instance: _Instance) -> Value:
         where = self.describe(body, j)
@@ -606,20 +676,36 @@ class _Eliminator:
         self.params.append(param)
         return param
 
-    def _covered(self, value: Value | None, body: int, j: int) -> Poly:
+    def _covered(self, value: Value | None, body: int, j: int,
+                 instance: _Instance) -> Poly | None:
+        """The probability of the coin flip at `j` as a polynomial, or `None` where the
+        rules do not see through it and it is computed per sample."""
         poly = _as_poly(value) if value is not None else Opaque("no value")
         if isinstance(poly, Opaque):
-            self._opaque_reader(poly, body, j)
-        assert isinstance(poly, Poly)
+            self._opaque_reader(poly, body, j, instance)
+            return None
         return poly
 
-    def _opaque_reader(self, value: Opaque, body: int, j: int) -> None:
-        """Nothing returned: `ExactInferenceInfeasible`, since the step at `j` of `body`
-        turns parameters into discrete values through `value`, which no rule covers."""
+    def _opaque_reader(self, value: Opaque, body: int, j: int, instance: _Instance) -> None:
+        """Nothing, having recorded that the step at `j` of `body` turns parameters into
+        discrete values through `value`, which no rule covers: in the batched evaluation
+        the step is computed per sample and those parameters are sampled; elimination
+        raises `ExactInferenceInfeasible` instead."""
+        if self.sampling:
+            instance.data[j] = value
+            self._sample(value.params)
+            return
         read = " and ".join(p.where for p in value.params) or "a parameter"
         raise ExactInferenceInfeasible(
             f"elimination of parameters: {self.describe(body, j)} reads {read} through "
             f"{value.reason}, which the Gauss rules do not cover")
+
+    def _sample(self, params) -> None:
+        """Nothing, having marked `params` as sampled."""
+        for p in params:
+            if not p.sampled:
+                p.sampled = True
+                self._changed = True
 
     # pass 2 -----------------------------------------------------------------------------
 
@@ -667,11 +753,11 @@ class _Eliminator:
                 degree = sum(t / p.base for t in p.times)
                 if degree > _MAX_GAMMA_DEGREE:
                     times = ", ".join(str(float(t)) for t in sorted(p.times))
-                    raise ExactInferenceInfeasible(
+                    self._refuse([p], (
                         f"elimination of parameters: the rate {p.where} is read at the "
                         f"times {times}, which are integer multiples of no time larger than "
                         f"{float(p.base)!r}; its Gauss rule would have degree at least "
-                        f"{degree}, and at most {_MAX_GAMMA_DEGREE} is computed")
+                        f"{degree}, and at most {_MAX_GAMMA_DEGREE} is computed"))
 
     def forms(self, top: _Instance) -> None:
         """Every remaining coin flip's polynomial as a Bernstein form, checked to be
@@ -684,11 +770,12 @@ class _Eliminator:
                 form = _form(poly)
                 if not form.covered():
                     read = " and ".join(p.where for p in form.params)
-                    raise ExactInferenceInfeasible(
+                    self._refuse(form.params, (
                         f"elimination of parameters: "
                         f"{self.describe(instance.body, j)} reads {read} through a "
                         "polynomial whose Bernstein coefficients do not all lie in [0, 1], "
-                        "which the Gauss rules do not cover")
+                        "which the Gauss rules do not cover"))
+                    continue
                 instance.forms[j] = form
                 for p, d in zip(form.params, form.degrees):
                     p.degree += d
@@ -698,9 +785,47 @@ class _Eliminator:
                         p.degree += 1
         for p in self.params:
             if p.kind == "gamma" and p.degree > _MAX_GAMMA_DEGREE:
-                raise ExactInferenceInfeasible(
+                self._refuse([p], (
                     f"elimination of parameters: the rate {p.where} is read by coin flips "
-                    f"of total degree {p.degree}; at most {_MAX_GAMMA_DEGREE} is computed")
+                    f"of total degree {p.degree}; at most {_MAX_GAMMA_DEGREE} is computed"))
+
+    def _refuse(self, params, message: str) -> None:
+        """Nothing, having marked `params` as sampled, in the batched evaluation;
+        `ExactInferenceInfeasible` with `message` in elimination."""
+        if not self.sampling:
+            raise ExactInferenceInfeasible(message)
+        self._sample(params)
+
+    def classify(self, top: _Instance, outputs: list[Value | None]) -> None:
+        """For the batched evaluation: every parameter marked as sampled or not, after rule
+        2 has been decided.  A parameter is sampled where a reader the rules do not cover
+        reads it, where its prior has no Gauss rule, where it reaches `outputs`, the values
+        of the continuous outputs, or the argument of a term, or where a coin flip or a
+        categorical draw reading it reads a sampled parameter too; such a reader becomes a
+        data op.  The other parameters, and the forms and degrees of the coin flips
+        reading them, are those of elimination."""
+        assert self.sampling
+        self._sample([p for v in outputs if v is not None for p in _read_params(v)])
+        self._changed = True
+        while self._changed:
+            self._changed = False
+            for instance in self._instances(top):
+                for j, poly in list(instance.flips.items()):
+                    if j not in instance.removed and any(p.sampled for p in poly.params()):
+                        self._sample(poly.params())
+                        instance.data[j] = instance.flips.pop(j)
+                for j, point in list(instance.categoricals.items()):
+                    if j not in instance.removed and any(p.sampled for p in point.sticks):
+                        self._sample(point.sticks)
+                        instance.data[j] = instance.categoricals.pop(j)
+            if self._changed:
+                continue
+            for p in self.params:
+                p.degree, p.times = 0, set()
+            for instance in self._instances(top):
+                instance.forms = {}
+            self.bases(top)
+            self.forms(top)
 
     def _observed_flip(self, instance: _Instance, body: PPBody, j: int, poly: Poly) -> bool:
         """Whether rule 2 removes the coin flip at `j`, having made its update."""
@@ -859,8 +984,8 @@ class _Eliminator:
         """Every parameter's Gauss rule for its remaining degree, and the logarithms of the
         constants of its updates."""
         for p in self.params:
-            if p.kind == "sampled":
-                continue                            # read by nothing, as a reader raises
+            if p.sampled:
+                continue                    # sampled, or in elimination read by nothing
             degree = max(p.degree, 1)
             if p.kind == "beta":
                 a, b = p.prior
@@ -1056,6 +1181,11 @@ class _Lowering:
             element = builder.emit(Prim.const(callee.patterns[k], callee.out_bits), ())
             chosen = builder.emit(Prim.ite(callee.out_bits), (coin, *element, *chosen))
         return chosen
+
+
+def _read_params(v: Value) -> list[Param]:
+    """The parameters `v` is computed from, opaque or not."""
+    return v.params if isinstance(v, Opaque) else _params_of([v])
 
 
 def _params_of(values) -> list[Param]:

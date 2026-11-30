@@ -218,6 +218,11 @@ def _accepted(value, t, what: str):
     return as_variable(value, t, what)
 
 
+def _is_continuous(t) -> bool:
+    """Whether `t` is a continuous type."""
+    return isinstance(t, type) and issubclass(t, Continuous)
+
+
 def _shown(f) -> str:
     """What a message calls `f`: what it is written as, where that differs from its name."""
     return getattr(f, "label", None) or f.name()
@@ -1447,6 +1452,15 @@ class Traced(ABC):
         def agree(t, d) -> bool:
             if _record_fields(t) is not None or _record_fields(d) is not None:
                 return t is d
+            if _is_continuous(t) or _is_continuous(d):
+                # A real variable agrees with a declared real type whose bounds hold those
+                # of its class, as a Rate returned where a Real is declared.
+                found_bounds = getattr(t, "_bounds", None)
+                declared_bounds = getattr(d, "_bounds", None)
+                if found_bounds is None or declared_bounds is None:
+                    return t is d
+                return declared_bounds[0] <= found_bounds[0] <= found_bounds[1] \
+                    <= declared_bounds[1]
             return reads_as(t, d)
 
         if len(declared) == 2 and declared[1] is Ellipsis:

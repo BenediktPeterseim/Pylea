@@ -326,3 +326,16 @@ def test_priors_without_a_gauss_rule_and_uniform_priors_have_their_ranges():
             Rate.lognormal(1e-4, 1)
 
     _traced(check)
+
+
+def test_a_pp_declared_to_return_a_real_may_return_a_variable_of_a_narrower_class():
+    @PP
+    def doubled() -> Real:
+        return 2 * Probability.beta(2, 8)
+
+    assert doubled.output_types() == (Rate,)
+    with pytest.raises(TypeError, match="returns Rate, but its return annotation says "
+                                        "Probability"):
+        @PP
+        def narrower() -> Probability:
+            return 2 * Probability.beta(2, 8)
