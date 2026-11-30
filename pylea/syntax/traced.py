@@ -1,16 +1,20 @@
 """The base class of definitions made by running a Python function once.
 
 Tracing a definition runs its function once, over one variable per input, and records each
-step the function takes.  `Traced` holds the part of this that does not depend on what the
-steps are recorded into: reading the input types from the signature of the function,
-making the definition the active one while the function runs, reading the names of its
-variables when it returns (`pylea.syntax.names`), and checking what it returns against its
-return annotation.  `pylea.syntax.dpp.DPP` is the subclass that records the steps into
-the intermediate representation of `pylea.ir`, through four methods: `Traced._accepts`
-says which types its variables may have, `Traced._begin_tracing` makes the input variables
-before the function runs, `Traced._end_tracing` completes the record once it has returned,
-and `Traced._call_producing` says which call of another definition computes a variable,
-which is where a name continues after ``/``.
+step the function takes.  `Traced` holds what every kind of definition shares: reading the
+input types from the signature of the function, making the definition the active one while
+the function runs, recording each step into the body of the definition, reading the names
+of its variables when it returns (`pylea.syntax.names`), and checking what it returns
+against its return annotation.
+
+A step is a call of a primitive, such as a gate or a coin flip, or of another definition.
+`Traced._record` records it: a primitive as itself, another definition as a slot of the
+definition's table of callees, whose body the program of the definition later takes in.
+What is recorded into depends on the subclass: `pylea.syntax.dpp.DPP` gives a
+`pylea.ir.body.BodyBuilder` through `Traced._builder`, and says through `Traced._accepts`
+which types its variables may have.  Once the function has returned, the record is kept as
+a `_Recording`: the body, the definitions called, and what a diagram or a name needs and
+the semantics does not, such as the name each call was made through.
 
 `Traced.make_output`, `Traced.make_input` and `Traced.do` make a new definition from this
 one at variables given by name, through `Traced._transformed`, which rewrites the
@@ -32,8 +36,9 @@ import contextvars
 import inspect
 import sys
 
+from pylea.ir.prim import Prim as _Prim, Tag as _Tag
 from pylea.syntax import names as _names
-from pylea.syntax.variable import DataType, Variable, reads_as
+from pylea.syntax.variable import DataType, Variable, as_variable, reads_as
 
 
 if sys.version_info >= (3, 14):
@@ -121,6 +126,78 @@ _KINDS = {Parameter.VAR_POSITIONAL: "variable-length",
           Parameter.VAR_KEYWORD: "a collection of keyword arguments"}
 _STARS = {Parameter.VAR_POSITIONAL: "*", Parameter.VAR_KEYWORD: "**"}
 
+# Above this, a primitive other than a constant or a uniform draw is recorded as several
+# narrower ones where it has such a form, and refused where it has none: an if-then-else
+# over 7 bits would be a 128 x 32768 matrix.  A `MATRIX` is never refused, its array
+# already existing.
+_MAX_FACTOR_ENTRIES = 1 << 20
+
+# A constant or a uniform draw wider than this is recorded one bit at a time.  Decided
+# empirically: a dense constant of `w` bits is a tensor of ``2**w`` entries that every
+# contraction through it carries, and from 11 bits on it made compilation and evaluation
+# take seconds, where per bit they stayed below a second up to 16 bits.  At 8 bits or
+# fewer the primitive stays one assignment, so an `Enum` constant of up to 256 elements
+# is one box in a diagram.
+_MAX_CONSTANT_BITS = 8
+
+
+class UnconvertibleCallee(TypeError):
+    """Raised for a callee that is neither a definition nor carries `prim` or `source`."""
+
+
+def _shown(f) -> str:
+    """What a message calls `f`: what it is written as, where that differs from its name."""
+    return getattr(f, "label", None) or f.name()
+
+
+class _Recording(NamedTuple):
+    """The steps of one definition as tracing recorded them, kept once it is complete.
+
+    `root` is the body of the definition's own steps, in which a call of another
+    definition names a slot: `callees` holds the definition called through each slot and
+    `slot_names` the name it was called by.  The rest is no part of the semantics:
+    `op_names` holds, by position, the name of each step calling a table, another
+    definition or a constant; `op_groups` the positions of the steps one call recorded,
+    where it recorded several; `wire_groups` the wires of each variable of several bits;
+    `program_calls` the positions of the steps calling another definition, as opposed to
+    an operation of the language computed by a circuit of its own; and `made` the wires of
+    each input and of each variable a step returned.
+    """
+
+    root: Any
+    callees: tuple[Traced, ...]
+    slot_names: Mapping[int, str]
+    op_names: Mapping[int, str]
+    op_groups: tuple[tuple[int, ...], ...]
+    wire_groups: tuple[tuple[int, ...], ...]
+    program_calls: frozenset[int]
+    made: frozenset[tuple[int, ...]]
+
+
+class _Recorder:
+    """What recording the steps of a definition needs while its function runs, from which
+    `_Recording` is made once it has returned."""
+
+    __slots__ = ("builder", "slot_bodies", "callee_index", "slot_names", "op_names",
+                 "op_groups", "groups", "program_calls", "made", "input_wires")
+
+    def __init__(self, builder, slot_bodies: list) -> None:
+        self.builder = builder
+        # The root body of each callee, by slot, which is all the builder reads of it.
+        self.slot_bodies = slot_bodies
+        # Keyed on the callee object, never on `id(g)`.  A definition built inside a helper
+        # becomes unreachable as soon as the call returns and its address may then be
+        # reused, at which point an id-keyed entry would answer for an unrelated callee.  A
+        # dict keyed by the object holds a reference, so the address cannot be recycled.
+        self.callee_index: dict[Traced, int] = {}
+        self.slot_names: dict[int, str] = {}
+        self.op_names: dict[int, str] = {}
+        self.op_groups: list[tuple[int, ...]] = []
+        self.groups: list[tuple[int, ...]] = []
+        self.program_calls: set[int] = set()
+        self.made: set[tuple[int, ...]] = set()
+        self.input_wires: tuple[int, ...] = ()
+
 
 # The definition being traced in the current thread or task.  A `ContextVar` keeps
 # definitions in separate threads, and in separate asyncio tasks, apart, and `reset`
@@ -163,20 +240,21 @@ class Traced(ABC):
         """Whether `t` is a type that an input or an output of such a definition may have."""
 
     @abstractmethod
-    def _begin_tracing(self, input_types: tuple[DataType, ...]) -> tuple[Variable, ...]:
-        """The input variables, one of each of `input_types`, made before the function
-        runs."""
+    def _builder(self, slot_bodies: list) -> Any:
+        """An empty builder of the body of this definition's own steps, with the methods
+        `fresh`, `emit` and `finish` of `pylea.ir.body.BodyBuilder`, which resolves a call
+        of slot `i` against ``slot_bodies[i]``, the root body of the definition called."""
 
     @abstractmethod
-    def _end_tracing(self) -> None:
-        """Nothing, having completed the record of the steps once the function has returned
-        and the output variables are set."""
+    def _variable(self, t: DataType, wires: tuple[int, ...]) -> Variable:
+        """A variable of type `t` of this definition, held on `wires` of its body."""
 
-    @abstractmethod
     def _made_by_a_step(self, x: Variable) -> bool:
         """Whether `x`, a variable of this definition, is one a step returned or an input,
         rather than one assembled from other variables without a step of its own, as
         `pylea.syntax.tuple.Tuple.of` assembles one, or as one bit of a wider variable is."""
+        assert self.__recording is not None
+        return tuple(b.wire for b in x.bits()) in self.__recording.made
 
     @abstractmethod
     def _input_wires(self) -> set[int]:
@@ -195,11 +273,35 @@ class Traced(ABC):
         ``"fix"`` (`pylea.ir.transform`), at the variables `found` that `names` name, with
         `values` the bits of the value of each for ``"fix"``."""
 
-    @abstractmethod
     def _call_producing(self, x: Variable) -> tuple[int, Traced] | None:
         """The position of the step of this definition that calls another definition and
-        computes `x`, and the definition it calls; `None` where `x` is an input or an
-        operation of the language computes it, whatever computes the operation."""
+        computes every bit of `x`, and the definition it calls; `None` where no one such
+        step computes them all, as for an input or a variable an operation of the language
+        computes.  A `pylea.syntax.dpp.Primitive` is an operation even where a circuit of
+        its own computes it, as for ``==``, ``+`` and `at_least`."""
+        recording = self.__recording
+        assert recording is not None
+        if self.__producers is None:
+            self.__producers = {w: j for j, op in enumerate(recording.root.ops)
+                                for w in op.outs}
+        steps = {self.__producers.get(b.wire) for b in x.bits()}
+        if len(steps) != 1:
+            return None
+        (j,) = steps
+        if j not in recording.program_calls:
+            return None
+        return j, recording.callees[recording.root.ops[j].callee]
+
+    def _recording(self) -> _Recording:
+        """The steps of this definition as recorded, once it is complete."""
+        assert self.__recording is not None
+        return self.__recording
+
+    def _callees(self) -> tuple[Traced, ...]:
+        """The definitions this one calls directly, in the order of their first calls; `()`
+        for a definition made from steps already recorded, as a DPP made from a program
+        is, whose callees are part of those steps."""
+        return self._recording().callees
 
     def _trace(self, function: Callable[..., Any], name: str | None,
                scope: Mapping[str, Any]) -> None:
@@ -256,17 +358,229 @@ class Traced(ABC):
         # For a definition made by a transformation, the one traced from a function whose
         # names it has.
         self.__origin: Traced | None = None
+        # The steps as recorded, set once the definition is complete.
+        self.__recording: _Recording | None = None
+        # The step producing each wire of the root body, made when first asked for.
+        self.__producers: dict[int, int] | None = None
 
-    def _complete(self, inputs: tuple[Variable, ...], outputs: tuple[Variable, ...]) -> None:
-        """Nothing, having set the input and output variables; no variable of the definition
-        can be made afterwards."""
+    def _complete(self, inputs: tuple[Variable, ...], outputs: tuple[Variable, ...],
+                  recording: _Recording) -> None:
+        """Nothing, having set the input and output variables and the steps recorded; no
+        variable of the definition can be made afterwards."""
         self.__input_variables = inputs
         self.__output_variables = outputs
+        self.__recording = recording
 
     def _is_complete(self) -> bool:
         """Whether the output variables are set, after which no variable of the definition
         can be made."""
         return self.__output_variables is not None
+
+    # -- recording the steps ---------------------------------------------------------
+
+    def _begin_tracing(self, input_types: tuple[DataType, ...]) -> tuple[Variable, ...]:
+        """The input variables, one of each of `input_types`, made before the function
+        runs, together with the state that recording its steps needs."""
+        slot_bodies: list = []
+        recorder = self.__recorder = _Recorder(self._builder(slot_bodies), slot_bodies)
+        inputs = tuple(self._fresh(t) for t in input_types)
+        recorder.input_wires = tuple(b.wire for v in inputs for b in v.bits())
+        recorder.made.update(tuple(b.wire for b in v.bits()) for v in inputs)
+        for v in inputs:
+            self._group(v)
+        return inputs
+
+    def _fresh(self, t: DataType) -> Variable:
+        """A variable of type `t` of this definition on fresh wires, one per bit."""
+        builder = self.__recorder.builder
+        return self._variable(t, tuple(builder.fresh(1) for _ in range(t.nbits())))
+
+    def _end_tracing(self) -> None:
+        """Nothing, having finished the body with the output variables, kept what was
+        recorded and dropped the state that only tracing needs."""
+        recorder = self.__recorder
+        for v in self.output_variables():
+            self._group(v)
+        output_wires = tuple(b.wire for v in self.output_variables() for b in v.bits())
+        self.__recording = _Recording(
+            recorder.builder.finish(recorder.input_wires, output_wires),
+            tuple(recorder.callee_index), recorder.slot_names, recorder.op_names,
+            tuple(recorder.op_groups), tuple(dict.fromkeys(recorder.groups)),
+            frozenset(recorder.program_calls), frozenset(recorder.made))
+        del self.__recorder
+
+    @staticmethod
+    def _record_call(f, *args) -> tuple[Variable, ...] | Variable | None:
+        """The output variables of a call of `f` with `args`, recorded as a step of the
+        active definition by `_record`.  Raises `RuntimeError` where no definition is
+        active."""
+        definition = active_definition()
+        if definition is None:
+            raise RuntimeError(
+                f"{_shown(f)} was called outside a DPP definition: flip, observe, "
+                "operations on variables and calls of DPPs work only inside a function "
+                "decorated with @DPP.")
+        return definition._record(f, args)
+
+    def _record(self, f, args: tuple) -> tuple[Variable, ...] | Variable | None:
+        """The output variables of a call of `f`, which is now recorded as a step of this
+        definition.
+
+        A single variable where `f` has one output, a tuple where it has several, and
+        `None` where it has none.  Each argument goes through
+        `pylea.syntax.variable.as_variable`: a variable of the declared type is used as it
+        is, a value of that type becomes a constant, a variable of another type raises
+        `TypeError` and a value the type cannot hold `ValueError`, each naming `f` and
+        the position.  Raises `TypeError` if the argument count is wrong, and
+        `ValueError` if an argument belongs to a different definition or `f` is a
+        definition still being traced, which a definition calling itself would be.
+        """
+        shown = _shown(f)
+        recorder = self.__recorder
+        declared = f.input_types()
+        if len(args) != len(declared):
+            raise TypeError(f"{shown} takes {len(declared)} "
+                            f"argument{'' if len(declared) == 1 else 's'}; got {len(args)}")
+        names = f.parameter_names()
+        args = tuple(
+            as_variable(arg, t, f"{shown}: argument {i + 1}"
+                        + (f" ({names[i]})" if i < len(names) else ""))
+            for i, (arg, t) in enumerate(zip(args, declared)))
+        for i, arg in enumerate(args):
+            owner = arg.to_be_used_within()
+            if owner is not self:
+                raise ValueError(
+                    f"{shown}: argument {i + 1} is a variable of the "
+                    f"{type(owner).__name__} {owner.name()!r}, used in the definition of "
+                    f"{self.name()!r}; a variable can be used only in the definition that "
+                    "made it.")
+
+        callee = self._resolve(f)
+        ops = recorder.builder.ops
+        first = len(ops)
+        wires = self._emit(callee, tuple(b.wire for x in args for b in x.bits()))
+        if isinstance(f, Traced):
+            recorder.program_calls.add(first)
+        if not isinstance(callee, _Prim) or callee.tag in (_Tag.MATRIX, _Tag.CONST):
+            # A matrix is opaque, and a constant holds the bit pattern rather than the value
+            # of the type it belongs to.  A called body may be shared by callables of other
+            # names, since equal bodies merge, so the name at the call site is the one to
+            # show.  One call can emit several ops, which is why the range is taken.
+            written = getattr(f, "label", None) or f.name()
+            for op in range(first, len(ops)):
+                recorder.op_names[op] = written
+        if len(ops) - first > 1:
+            recorder.op_groups.append(tuple(range(first, len(ops))))
+        outputs: tuple[Variable, ...] = ()
+        at = 0
+        for t in f.output_types():
+            outputs += (self._variable(t, wires[at:at + t.nbits()]),)
+            at += t.nbits()
+        if at != len(wires):
+            raise ValueError(
+                f"{f.name()} declares {at} output bits but produced {len(wires)}")
+        for x in outputs:
+            self._group(x)
+            recorder.made.add(tuple(b.wire for b in x.bits()))
+
+        if len(outputs) > 1:
+            return outputs
+        elif len(outputs) == 1:
+            return outputs[0]
+        return None
+
+    def _resolve(self, f) -> _Prim | int:
+        """`f` as a primitive, or as a slot of this definition's table of callees.
+
+        The name of `f` is recorded against the slot it resolves to, so that a diagram can
+        label the call.  It is the name of the callable at the call site rather than the
+        one the body was traced under, which is what makes a retyped comparison show as
+        `_EQ_Colour_` rather than as the `_eq` circuit beneath it.
+
+        Raises `UnconvertibleCallee` for a callee with neither form.
+        """
+        if isinstance(f, Traced):
+            return self._named(self._slot(f), f.name())
+        prim = getattr(f, "prim", None)
+        if prim is not None:
+            return prim
+        source = getattr(f, "source", None)
+        if source is not None:
+            return self._named(self._slot(source), f.name())
+        raise UnconvertibleCallee(
+            f"{type(f).__name__} {f.name()!r} has no IR form: it is neither a DPP nor a "
+            f"primitive.  Give its construction site a `prim=` (if its matrix is small) "
+            f"or a `source=` (if it is a merged view of a DPP)."
+        )
+
+    def _named(self, slot: int, name: str) -> int:
+        """`slot`, with `name` recorded for it unless it is named already."""
+        self.__recorder.slot_names.setdefault(slot, name)
+        return slot
+
+    def _group(self, x: Variable) -> None:
+        """The wires of `x` recorded as one variable of this body, where it has several.
+
+        What a diagram draws as a single dot; the semantics is the same without it.
+        """
+        if len(x.bits()) > 1:
+            self.__recorder.groups.append(tuple(b.wire for b in x.bits()))
+
+    def _slot(self, g: Traced) -> int:
+        """The slot of `g` in this definition's table of callees, added on its first call.
+
+        The slot holds `g`'s root body, whose interface is all the builder reads; its
+        callees are reached through `g` when the program is assembled.  Raises
+        `ValueError` where `g` is a definition still being traced, which is a definition
+        calling itself, directly or from a definition made inside it.
+        """
+        recorder = self.__recorder
+        slot = recorder.callee_index.get(g)
+        if slot is not None:
+            return slot
+        if g.__recording is None:
+            raise ValueError(f"{g.name()!r} is called inside its own definition; a "
+                             f"{type(g).__name__} cannot call itself, directly or from a "
+                             f"{type(g).__name__} defined inside it")
+        slot = recorder.callee_index[g] = len(recorder.slot_bodies)
+        recorder.slot_bodies.append(g.__recording.root)
+        return slot
+
+    def _emit(self, callee: _Prim | int, args: tuple[int, ...]) -> tuple[int, ...]:
+        """The result wires of one call, which is now recorded.
+
+        A constant or a uniform draw of more than `_MAX_CONSTANT_BITS` bits is recorded as
+        one of each bit, most significant first, which keeps a type of any width able to
+        hold a constant.  An if-then-else whose matrix would be larger than
+        `_MAX_FACTOR_ENTRIES` is recorded as one per bit, sharing the condition.  A
+        `MATRIX` is recorded as it is, whatever its size.  Any other primitive above that
+        bound raises `UnconvertibleCallee`, having no form in narrower primitives.
+        """
+        builder = self.__recorder.builder
+        if isinstance(callee, _Prim):
+            if callee.tag is _Tag.CONST and callee.out_bits > _MAX_CONSTANT_BITS:
+                value, n = callee.params
+                return tuple(builder.emit(_Prim.const((value >> (n - 1 - i)) & 1, 1), ())[0]
+                             for i in range(n))
+            if callee.tag is _Tag.UNIFORM and callee.out_bits > _MAX_CONSTANT_BITS:
+                one = _Prim.uniform(1)
+                return tuple(builder.emit(one, ())[0] for _ in range(callee.out_bits))
+            too_wide = _MAX_FACTOR_ENTRIES.bit_length() - 1
+            if callee.tag is not _Tag.MATRIX and callee.in_bits + callee.out_bits > too_wide:
+                if callee.tag is _Tag.ITE:
+                    # An m-bit if-then-else is m one-bit ones sharing the condition, far
+                    # smaller than its ``2**m x 2**(2m + 1)`` matrix.
+                    m = callee.params[0]
+                    cond, then_, else_ = args[0], args[1:1 + m], args[1 + m:]
+                    one = _Prim.ite(1)
+                    return tuple(builder.emit(one, (cond, t, e))[0]
+                                 for t, e in zip(then_, else_))
+                n = callee.in_bits + callee.out_bits
+                raise UnconvertibleCallee(
+                    f"the {callee.tag.name} primitive over {n} bits would need a matrix of "
+                    f"2**{n} entries, more than 2**{too_wide}, and has no form in narrower "
+                    "primitives")
+        return builder.emit(callee, args)
 
     def _types_form(self, params) -> tuple[tuple[DataType, ...], bool]:
         """The input types a `types` keyword argument declares, and whether the other

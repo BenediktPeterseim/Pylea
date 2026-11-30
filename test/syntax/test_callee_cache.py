@@ -169,6 +169,7 @@ def _examples_and_their_callees() -> list[DPP]:
     pending = list(found)
     while pending:
         for callee in pending.pop()._callees():
+            assert isinstance(callee, DPP)      # a DPP calls DPPs only
             if callee not in found:
                 found[callee] = None
                 pending.append(callee)
@@ -184,6 +185,7 @@ def test_a_callers_program_holds_each_callees_program_as_it_is():
         called = set(program.main.callees())
         held = {intern(Program(program.bodies, i)) for i in called}
         for callee in caller._callees():
+            assert isinstance(callee, DPP)
             assert callee.program() in held, (caller.name(), callee.name())
 
 

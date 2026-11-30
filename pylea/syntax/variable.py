@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
     from pylea.syntax.dpp import DPP, Bool
+    from pylea.syntax.traced import Traced
 
 def is_bool(value) -> bool:
     """Whether `value` is a Python or numpy Boolean, which a `Bool` accepts as a constant;
@@ -173,7 +174,7 @@ class Variable(ABC):
         if len(xs) == n and n != 0:
             dpp = xs[0].to_be_used_within()
             self.__bits: tuple[Bool, ...] = xs
-            self.__to_be_used_within: DPP = dpp
+            self.__to_be_used_within: Traced = dpp
             self.name = name
         elif n == 0:
             raise ValueError(
@@ -214,8 +215,8 @@ class Variable(ABC):
         """
         return cls.encoding().decoded()
 
-    def to_be_used_within(self) -> DPP:
-        """The DPP whose definition this variable belongs to."""
+    def to_be_used_within(self) -> Traced:
+        """The definition this variable belongs to."""
         return self.__to_be_used_within
 
     def bits(self) -> tuple[Bool, ...]:

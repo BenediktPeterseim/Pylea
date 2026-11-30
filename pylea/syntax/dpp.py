@@ -32,9 +32,11 @@ the DPP compiled for the exact engine.  `DPP.diagram` draws the traced definitio
 `DPP.simplified` returns the result of simplification as a DPP in its own right.  Printing a
 DPP lists its main definition, one line per assignment, and its `repr` gives its signature.
 
-The part of tracing that does not depend on the IR, reading the signature of the function,
-holding the definition being traced, checking what the function returns and reading the
-names of its variables, is `pylea.syntax.traced.Traced`, which `DPP` extends.
+Tracing itself, reading the signature of the function, holding the definition being traced,
+recording each step, checking what the function returns and reading the names of its
+variables, is `pylea.syntax.traced.Traced`, which `DPP` extends: a DPP records its steps
+into a `pylea.ir.body.BodyBuilder` and assembles its program from the bodies of the DPPs
+it calls.
 
 Tracing also records the name each call was made through: that of every DPP, table and
 other matrix called, and the value of every constant.  A diagram labels its boxes with these, and the
@@ -58,7 +60,7 @@ from collections.abc import Iterable as _IterableABC
 import numbers
 import sys
 from pylea.syntax.variable import DataType, Variable, as_variable, is_bool
-from pylea.syntax.traced import Traced, active_definition
+from pylea.syntax.traced import Traced, _Recording, _shown
 from pylea.syntax.compiled import Compiled, DEFAULT_KAPPA, check_compile_options
 from pylea.syntax.encoding import BitEncoded, Encoding
 from pylea.ir.body import Body, BodyBuilder, Op
@@ -69,29 +71,9 @@ from pylea.ir.program import (Program, intern_with_remap as _intern_with_remap,
 
 _T = TypeVar('_T', bound=Variable)
 
-# Above this, a primitive other than a constant or a uniform draw is recorded as several
-# narrower ones where it has such a form, and refused where it has none: an if-then-else
-# over 7 bits would be a 128 x 32768 matrix.  A `MATRIX` is never refused, its array
-# already existing.
-_MAX_FACTOR_ENTRIES = 1 << 20
-
-# A constant or a uniform draw wider than this is recorded one bit at a time.  Decided
-# empirically: a dense constant of `w` bits is a tensor of ``2**w`` entries that every
-# contraction through it carries, and from 11 bits on it made compilation and evaluation
-# take seconds, where per bit they stayed below a second up to 16 bits.  At 8 bits or
-# fewer the primitive stays one assignment, so an `Enum` constant of up to 256 elements
-# is one box in a diagram.
-_MAX_CONSTANT_BITS = 8
-
-
 def _is_variable_type(value) -> bool:
     """Whether `value` is a `Variable` subclass."""
     return isinstance(value, type) and issubclass(value, Variable)
-
-
-def _shown(f: ProbabilisticCallable) -> str:
-    """What a message calls `f`: what it is written as, where that differs from its name."""
-    return getattr(f, "label", None) or f.name()
 
 
 class _Assembly(NamedTuple):
@@ -265,10 +247,6 @@ def _assignment_text(op: Op, named: _VariableNames, op_name: str | None,
     return f"{tag.name.lower()}({', '.join(args)})"
 
 
-class UnconvertibleCallee(TypeError):
-    """Raised for a callee that is neither a `DPP` nor carries `prim` or `source`."""
-
-
 class ProbabilisticCallable[**P, Q: tuple[Variable, ...] | Variable | None](ABC):
     """Something callable inside a `DPP` definition.
 
@@ -345,7 +323,7 @@ class ProbabilisticCallable[**P, Q: tuple[Variable, ...] | Variable | None](ABC)
         of another type; `RuntimeError` outside a DPP definition.
         """
         bound = self._bound(args, kwargs) if kwargs else args
-        return DPP._call(self, *bound)  # type: ignore
+        return Traced._record_call(self, *bound)  # type: ignore
 
     def _bound(self, args: tuple, kwargs: dict) -> tuple:
         """`args` followed by the keyword arguments `kwargs`, in parameter order."""
@@ -460,10 +438,8 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         # The label of each output, for a DPP made from a program; a traced DPP takes its
         # labels from its names.
         self.__output_names: tuple[str | None, ...] = ()
-        # Each variable's wires with its label, and the step producing each wire, made the
-        # first time they are asked for.
+        # Each variable's wires with its label, made the first time they are asked for.
         self.__labels: dict[tuple[int, ...], str] | None = None
-        self.__producers: dict[int, int] | None = None
         self.__compiled: dict = {}
         self.__simplified: DPP | None = None
         self.__is_discardable: bool | None = None
@@ -480,61 +456,16 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         """Whether `t` is a `Variable` subclass, the type of every variable of a DPP."""
         return _is_variable_type(t)
 
-    def _begin_tracing(self, input_types: tuple[DataType, ...]) -> tuple[Variable, ...]:
-        """The input variables, one wire per bit, made with the state that recording the
-        steps of the definition needs."""
-        # Tracing builds the IR body directly: every `Bool` names a wire and every recorded
-        # call is an `Op`.  A call of a DPP names a slot of `callee_index`, one per distinct
-        # callee, whose root body is all the builder reads; `_assemble` puts the program
-        # together from the callees when it is first asked for.
-        self.__root: Body | None = None
-        self.__slot_bodies: list[Body] = []
-        self.__builder = BodyBuilder(self.__slot_bodies)
-        self.__callee_index: dict[DPP, int] = {}
-        # What a diagram labels a box with.  Names are not part of the semantics and no
-        # pass carries them, so they are held here rather than on `Program`.
-        self.__slot_names: dict[int, str] = {}
-        self.__own_op_names: dict[int, str] = {}
-        # The ops each call recorded, where it recorded several, which a diagram may draw
-        # as one box.
-        self.__own_op_groups: list[tuple[int, ...]] = []
-        # The wires of each variable of more than one bit, which a diagram draws as one
-        # dot.  Like the names, no part of the semantics.
-        self.__own_groups: list[tuple[int, ...]] = []
-        # The steps that call another DPP, as opposed to an operation of the language
-        # computed by a circuit, which is recorded as a call of that circuit's body too.
-        # A name continues after `/` into the first kind only.
-        self.__program_calls: set[int] = set()
-        # The wires of every variable a step returned, and of every input: the variables
-        # with a definition of their own, which a transformation can set or open.
-        self.__made: set[tuple[int, ...]] = set()
+    def _builder(self, slot_bodies: list) -> BodyBuilder:
+        """An empty `pylea.ir.body.BodyBuilder`: a DPP's steps are ops of the DPP IR, and a
+        call of another DPP is an op on a slot whose root body is all the builder reads;
+        `_assemble` puts the program together from the callees when it is first asked
+        for."""
+        return BodyBuilder(slot_bodies)
 
-        inputs = tuple(
-            t.make(*(
-                Bool(self, wire=self.__builder.fresh(1))  # type: ignore[arg-type]
-                for _ in range(t.nbits())
-            ))
-            for t in input_types
-        )
-        self.__input_wires = tuple(b.wire for v in inputs for b in v.bits())
-        self.__made.update(tuple(b.wire for b in v.bits()) for v in inputs)
-        for v in inputs:
-            self._group(v)
-        return inputs
-
-    def _end_tracing(self) -> None:
-        """Nothing, having finished the body with the output variables and dropped the
-        state that only tracing needs."""
-        for v in self.output_variables():
-            self._group(v)
-        output_wires = tuple(b.wire for v in self.output_variables() for b in v.bits())
-        self.__root = self.__builder.finish(self.__input_wires, output_wires)
-        # The callee of each slot, in the order of their first calls.
-        self.__callees: tuple[DPP, ...] = tuple(self.__callee_index)
-        self.__op_groups = tuple(self.__own_op_groups)
-        self.__wire_groups = tuple(dict.fromkeys(self.__own_groups))
-        del (self.__builder, self.__slot_bodies, self.__callee_index,
-             self.__own_op_groups, self.__own_groups, self.__input_wires)
+    def _variable(self, t: DataType, wires: tuple[int, ...]) -> Variable:
+        """A variable of type `t` of this DPP, one `Bool` per wire."""
+        return t.make(*(Bool(self, wire=w) for w in wires))
 
     @classmethod
     def _from_program(cls, program: Program, input_types: tuple[DataType, ...],
@@ -569,18 +500,14 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         def variables(types, wires):
             at, made = 0, []
             for t in types:
-                made.append(t.make(*(Bool(self, wire=w)
-                                     for w in wires[at:at + t.nbits()])))
+                made.append(self._variable(t, tuple(wires[at:at + t.nbits()])))
                 at += t.nbits()
             return tuple(made)
 
         self._complete(variables(input_types, body.inputs),
-                       variables(output_types, body.outputs))
+                       variables(output_types, body.outputs),
+                       _Recording(body, (), {}, {}, (), (), frozenset(), frozenset()))
 
-        self.__root = body
-        self.__callees = ()
-        self.__program_calls = set()
-        self.__made = set()
         self.__traced = False
         self.__assembly = _Assembly(program, {}, {}, {}, {program.root: tuple(
             tuple(b.wire for b in x.bits())
@@ -588,7 +515,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             if len(x.bits()) > 1)})
         self.__output_names = output_names
         self.__labels = {}
-        self.__producers = {}
         self.__compiled = {}
         self.__simplified = None
         self.__is_discardable = None
@@ -626,31 +552,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         """
         return self._assembled().program
 
-    def _callees(self: DPP) -> tuple[DPP, ...]:
-        """The DPPs this definition calls directly, in the order of their first calls; `()`
-        for a DPP made from a program, whose callees are part of that program."""
-        return self.__callees
-
-    def _call_producing(self: DPP, x: Variable) -> tuple[int, DPP] | None:
-        """The position in the main definition of the call of another DPP computing every
-        bit of `x`, and that DPP; `None` where no one call of a DPP computes them all, as
-        for an input or a variable an operation of the language computes.  A `Primitive`
-        is an operation even where a circuit of its own computes it, as for ``==``, ``+``
-        and `at_least`."""
-        root = self.__root
-        assert root is not None
-        if self.__producers is None:
-            self.__producers = {w: j for j, op in enumerate(root.ops) for w in op.outs}
-        steps = {self.__producers.get(b.wire) for b in x.bits()}
-        if len(steps) != 1:
-            return None
-        (j,) = steps
-        if j not in self.__program_calls:
-            return None
-        callee = root.ops[j].callee
-        assert not isinstance(callee, _Prim)
-        return j, self.__callees[callee]
-
     def _assembled(self: DPP) -> _Assembly:
         """This DPP's program and labels, made by `_assemble` on first use.
 
@@ -674,36 +575,37 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         is `_carried`'s rule for every table.
         """
         bodies: list[Body] = []
-        index: dict[DPP, int] = {}          # the position of each DPP's root body
-        named: dict[DPP, str] = {}
+        index: dict[Traced, int] = {}       # the position of each DPP's root body
+        named: dict[Traced, str] = {}
         body_names: dict[int, str] = {}
         op_names: dict[int, dict[int, str]] = {}
         op_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
         wire_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
 
-        stack = [(self, iter(enumerate(self.__callees)))]
+        stack = [(self, iter(enumerate(self._recording().callees)))]
         while stack:
             d, pending = stack[-1]
             step = next(pending, None)
             if step is None:
                 stack.pop()
                 at = index[d] = len(bodies)
-                slots, root = d.__callees, d.__root
-                assert root is not None
+                recording = d._recording()
+                slots, root = recording.callees, recording.root
                 bodies.append(Body(root.bits, root.inputs, root.outputs, tuple(
                     op if isinstance(op.callee, _Prim)
                     else Op(index[slots[op.callee]], op.args, op.outs)
                     for op in root.ops)))
-                op_names[at] = d.__own_op_names
-                op_groups[at] = d.__op_groups
-                wire_groups[at] = d.__wire_groups
+                op_names[at] = dict(recording.op_names)
+                op_groups[at] = recording.op_groups
+                wire_groups[at] = recording.wire_groups
                 continue
             slot, g = step
-            named.setdefault(g, d.__slot_names[slot])
+            named.setdefault(g, d._recording().slot_names[slot])
             if g in index:
                 continue
+            assert isinstance(g, DPP)           # a DPP calls DPPs only
             if g.__traced:
-                stack.append((g, iter(enumerate(g.__callees))))
+                stack.append((g, iter(enumerate(g._recording().callees))))
                 continue
             given = g._assembled()
             offset = len(bodies)
@@ -721,104 +623,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         program, remap = _intern_with_remap(Program(tuple(bodies), index[self]))
         return _Assembly(program, _carried(body_names, remap), _carried(op_names, remap),
                          _carried(op_groups, remap), _carried(wire_groups, remap))
-
-    # -- tracing into the IR ----------------------------------------------------
-
-    def _resolve(self: DPP, f: ProbabilisticCallable) -> _Prim | int:
-        """`f` as a primitive, or as a slot of this DPP's table of callees.
-
-        The name of `f` is recorded against the slot it resolves to, so that a diagram can
-        label the call.  It is the name of the callable at the call site rather than the
-        one the body was traced under, which is what makes a retyped comparison show as
-        `_EQ_Colour_` rather than as the `_eq` circuit beneath it.
-
-        Raises `UnconvertibleCallee` for a callee with neither form.
-        """
-        if isinstance(f, DPP):
-            return self._named(self._slot(f), f.name())
-        prim = getattr(f, "prim", None)
-        if prim is not None:
-            return prim
-        source = getattr(f, "source", None)
-        if source is not None:
-            return self._named(self._slot(source), f.name())
-        raise UnconvertibleCallee(
-            f"{type(f).__name__} {f.name()!r} has no IR form: it is neither a DPP nor a "
-            f"primitive.  Give its construction site a `prim=` (if its matrix is small) "
-            f"or a `source=` (if it is a merged view of a DPP)."
-        )
-
-    def _named(self: DPP, slot: int, name: str) -> int:
-        """`slot`, with `name` recorded for it unless it is named already."""
-        self.__slot_names.setdefault(slot, name)
-        return slot
-
-    def _group(self: DPP, x: Variable) -> None:
-        """The wires of `x` recorded as one variable of this body, where it has several.
-
-        What `DPP.diagram` draws as a single dot; the semantics is the same without it.
-        """
-        if len(x.bits()) > 1:
-            self.__own_groups.append(tuple(b.wire for b in x.bits()))
-
-    def _slot(self: DPP, g: DPP) -> int:
-        """The slot of `g` in this DPP's table of callees, added on its first call.
-
-        The slot holds `g`'s root body, whose interface is all the builder reads; its
-        callees are reached through `g` when the program is assembled.  Raises
-        `ValueError` where `g` is a DPP whose definition is still being traced, which is a
-        DPP calling itself, directly or from a DPP defined inside it.
-        """
-        # Keyed on the callee object, never on `id(g)`.  A DPP built inside a helper becomes
-        # unreachable as soon as the call returns and its address may then be reused, at
-        # which point an id-keyed entry would answer for an unrelated callee.  A dict keyed
-        # by the object holds a reference, so the address cannot be recycled.
-        slot = self.__callee_index.get(g)
-        if slot is not None:
-            return slot
-        root = g.__root
-        if root is None:
-            raise ValueError(f"{g.name()!r} is called inside its own definition; a DPP "
-                             "cannot call itself, directly or from a DPP defined inside it")
-        slot = self.__callee_index[g] = len(self.__slot_bodies)
-        self.__slot_bodies.append(root)
-        return slot
-
-    def _emit(self: DPP, callee: _Prim | int, args: tuple[int, ...]) -> tuple[int, ...]:
-        """The result wires of one call, which is now recorded.
-
-        A constant or a uniform draw of more than `_MAX_CONSTANT_BITS` bits is recorded as
-        one of each bit, most significant first, which keeps a type of any width able to
-        hold a constant.  An if-then-else whose matrix would be larger than
-        `_MAX_FACTOR_ENTRIES` is recorded as one per bit, sharing the condition.  A
-        `MATRIX` is recorded as it is, whatever its size.  Any other primitive above that
-        bound raises `UnconvertibleCallee`, having no form in narrower primitives.
-        """
-        if isinstance(callee, _Prim):
-            if callee.tag is _Tag.CONST and callee.out_bits > _MAX_CONSTANT_BITS:
-                value, n = callee.params
-                return tuple(self.__builder.emit(_Prim.const((value >> (n - 1 - i)) & 1, 1),
-                                                 ())[0]
-                             for i in range(n))
-            if callee.tag is _Tag.UNIFORM and callee.out_bits > _MAX_CONSTANT_BITS:
-                one = _Prim.uniform(1)
-                return tuple(self.__builder.emit(one, ())[0] for _ in range(callee.out_bits))
-            too_wide = _MAX_FACTOR_ENTRIES.bit_length() - 1
-            if callee.tag is not _Tag.MATRIX and callee.in_bits + callee.out_bits > too_wide:
-                if callee.tag is _Tag.ITE:
-                    # An m-bit if-then-else is m one-bit ones sharing the condition, far
-                    # smaller than its ``2**m x 2**(2m + 1)`` matrix.
-                    m = callee.params[0]
-                    cond, then_, else_ = args[0], args[1:1 + m], args[1 + m:]
-                    one = _Prim.ite(1)
-                    return tuple(self.__builder.emit(one, (cond, t, e))[0]
-                                 for t, e in zip(then_, else_))
-                n = callee.in_bits + callee.out_bits
-                raise UnconvertibleCallee(
-                    f"the {callee.tag.name} primitive over {n} bits would need a matrix of "
-                    f"2**{n} entries, more than 2**{too_wide}, and has no form in narrower "
-                    "primitives")
-        return self.__builder.emit(callee, args)
 
     @property
     def is_deterministic(self) -> bool:
@@ -962,81 +766,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         elif not body.ops:
             lines.append("    pass")
         return "\n".join(lines)
-
-    @staticmethod
-    def _call(
-            f: ProbabilisticCallable,
-            *args: Variable,
-        ) -> tuple[Variable, ...] | Variable | None:
-        """The output variables of a call to `f`, which is now recorded as an `Op`.
-
-        A single `Variable` where `f` has one output, a tuple where it has several, and
-        `None` where it has none.  Each argument goes through
-        `pylea.syntax.variable.as_variable`: a variable of the declared type is used as it
-        is, a value of that type becomes a constant, a variable of another type raises
-        `TypeError` and a value the type cannot hold `ValueError`, each naming `f` and
-        the position.  Raises `RuntimeError` outside a DPP definition,
-        `TypeError` if the argument count is wrong, and `ValueError` if an argument
-        belongs to a different definition or `f` is a DPP still being defined, which a
-        DPP calling itself would be.
-        """
-        shown = _shown(f)
-        active = active_definition()
-        if active is None:
-            raise RuntimeError(
-                f"{shown} was called outside a DPP definition: flip, observe, operations "
-                "on variables and calls of DPPs work only inside a function decorated "
-                "with @DPP.")
-        assert isinstance(active, DPP)          # every definition traced is a DPP
-        declared = f.input_types()
-        if len(args) != len(declared):
-            raise TypeError(f"{shown} takes {len(declared)} "
-                            f"argument{'' if len(declared) == 1 else 's'}; got {len(args)}")
-        names = f.parameter_names()
-        args = tuple(
-            as_variable(arg, t, f"{shown}: argument {i + 1}"
-                        + (f" ({names[i]})" if i < len(names) else ""))
-            for i, (arg, t) in enumerate(zip(args, declared)))
-        for i, arg in enumerate(args):
-            owner = arg.to_be_used_within()
-            if owner is not active:
-                raise ValueError(
-                    f"{shown}: argument {i + 1} is a variable of the DPP {owner.name()!r}, "
-                    f"used in the definition of {active.name()!r}; a variable can be used "
-                    "only in the definition that made it.")
-
-        callee = active._resolve(f)
-        first = len(active.__builder.ops)
-        wires = active._emit(callee, tuple(b.wire for x in args for b in x.bits()))
-        if isinstance(f, DPP):
-            active.__program_calls.add(first)
-        if not isinstance(callee, _Prim) or callee.tag in (_Tag.MATRIX, _Tag.CONST):
-            # A matrix is opaque, and a constant holds the bit pattern rather than the value
-            # of the type it belongs to.  A called body may be shared by callables of other
-            # names, since equal bodies merge, so the name at the call site is the one to
-            # show.  One call can emit several ops, which is why the range is taken.
-            written = getattr(f, "label", None) or f.name()
-            for op in range(first, len(active.__builder.ops)):
-                active.__own_op_names[op] = written
-        if len(active.__builder.ops) - first > 1:
-            active.__own_op_groups.append(tuple(range(first, len(active.__builder.ops))))
-        outputs: tuple[Variable, ...] = ()
-        at = 0
-        for t in f.output_types():
-            outputs += (t.make(*(Bool(active, wire=w)
-                                 for w in wires[at:at + t.nbits()])),)
-            at += t.nbits()
-        if at != len(wires):
-            raise ValueError(
-                f"{f.name()} declares {at} output bits but produced {len(wires)}")
-        for x in outputs:
-            active._group(x)
-            active.__made.add(tuple(b.wire for b in x.bits()))
-
-        if len(outputs) > 1:
-            return outputs
-        elif len(outputs) == 1:
-            return outputs[0]
 
     def compiled(self: DPP, order_finder=None, kappa: int | None = DEFAULT_KAPPA,
                  recompile: bool = False, simplify: bool | Literal["always"] = True,
@@ -1214,9 +943,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 simplify(self.program()), self.input_types(), self.output_types(),
                 self.name(), self.parameter_names(), self._output_names())
         return self.__simplified
-
-    def _made_by_a_step(self, x: Variable) -> bool:
-        return tuple(b.wire for b in x.bits()) in self.__made
 
     def _input_wires(self) -> set[int]:
         return set(self.program().main.inputs)
@@ -1611,19 +1337,19 @@ class Bool(Variable):
 
     def __init__(
             self,
-            to_be_used_within: DPP,
+            to_be_used_within: Traced,
             name: str | None = None,
             wire: int = -1,
         ) -> None:
 
-        if not isinstance(to_be_used_within, DPP):
-            raise ValueError(f"Expected DPP; got {type(to_be_used_within)}")
+        if not isinstance(to_be_used_within, Traced):
+            raise ValueError(f"Expected a definition; got {type(to_be_used_within)}")
         if to_be_used_within._is_complete():
             raise ValueError(
                 "Cannot create Boolean variable to be used within "
                 f"DPP \"{to_be_used_within.name()}\": definition is already complete."
             )
-        self.__to_be_used_within: DPP = to_be_used_within
+        self.__to_be_used_within: Traced = to_be_used_within
         self.name = name
         # A `Bool` is the only variable naming a wire; every other one is a view over `Bool`s.
         self.wire = wire
@@ -1639,7 +1365,7 @@ class Bool(Variable):
     def encoding(cls) -> Encoding:
         return EncodedBool
 
-    def to_be_used_within(self) -> DPP:
+    def to_be_used_within(self) -> Traced:
         return self.__to_be_used_within
 
     def bits(self) -> tuple[Bool, ...]:
