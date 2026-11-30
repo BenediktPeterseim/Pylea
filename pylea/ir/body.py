@@ -95,6 +95,13 @@ class Body:
         """The body indices this body calls, in order, one entry per call site."""
         return tuple(op.callee for op in self.ops if not isinstance(op.callee, Prim))
 
+    def with_callees(self, f) -> Body:
+        """This body with each call of body `c` calling body ``f(c)`` instead, as when a
+        table of bodies is renumbered."""
+        return Body(self.bits, self.inputs, self.outputs, tuple(
+            op if isinstance(op.callee, Prim) else Op(f(op.callee), op.args, op.outs)
+            for op in self.ops))
+
 
 def prune_wires(body: Body) -> Body:
     """`body` with the wires nothing names dropped and the rest renumbered consecutively.

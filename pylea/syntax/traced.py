@@ -37,7 +37,9 @@ import inspect
 import sys
 
 from pylea.ir.prim import Prim as _Prim, Tag as _Tag
+from pylea.ir.transform import Target as _Target
 from pylea.syntax import names as _names
+from pylea.syntax.listing import VariableNames, assignment_text
 from pylea.syntax.variable import DataType, Variable, as_variable, reads_as
 
 
@@ -199,6 +201,44 @@ class _Recorder:
         self.input_wires: tuple[int, ...] = ()
 
 
+class _Assembly(NamedTuple):
+    """A definition's program and what a diagram labels it with, each table keyed by body
+    index.
+
+    `body_names` names a called body, `op_names` the ops of a body by position,
+    `op_groups` the ops one call recorded where it recorded several, and `wire_groups` the
+    wires of each variable of more than one bit.
+    """
+
+    program: Any
+    body_names: dict[int, str]
+    op_names: dict[int, dict[int, str]]
+    op_groups: dict[int, tuple[tuple[int, ...], ...]]
+    wire_groups: dict[int, tuple[tuple[int, ...], ...]]
+
+
+def _carried_table(table: dict, remap: dict[int, int]) -> dict:
+    """`table`, keyed by body index, moved onto the indices `remap` gives.
+
+    `remap` runs callees before callers, so where several bodies merged into one the entry
+    of the first of them survives.
+    """
+    moved: dict = {}
+    for old, new in remap.items():
+        if old in table:
+            moved.setdefault(new, table[old])
+    return moved
+
+
+def _interface_labels(names, variables) -> dict[int, str]:
+    """A label for each position of `variables`, taken from the matching name in `names`.
+
+    Keyed by position among the variables, a variable of several bits being one position.
+    A position whose name is missing or empty is left out.
+    """
+    return {i: name for i, (name, _) in enumerate(zip(names, variables)) if name}
+
+
 # The definition being traced in the current thread or task.  A `ContextVar` keeps
 # definitions in separate threads, and in separate asyncio tasks, apart, and `reset`
 # restores the outer definition exactly for nested ones.  The class-level caches of types
@@ -249,29 +289,32 @@ class Traced(ABC):
     def _variable(self, t: DataType, wires: tuple[int, ...]) -> Variable:
         """A variable of type `t` of this definition, held on `wires` of its body."""
 
+    @abstractmethod
+    def _visits(self, g: Traced) -> bool:
+        """Whether assembling this definition's program takes in the callee `g` body by
+        body, as for a definition of the same kind traced from a function, rather than
+        taking in `g`'s whole program."""
+
+    @abstractmethod
+    def _interned(self, bodies: list, root: int) -> tuple[Any, dict[int, int]]:
+        """The program of `bodies` with root `root`, equal bodies merged and unreachable
+        ones dropped, and the map from old body index to new."""
+
+    @abstractmethod
+    def _rewritten(self, program, targets: list, kind: Literal["expose", "open", "fix"],
+                   values) -> tuple[Any, Any]:
+        """`program` rewritten by `kind` at `targets`, and how it moved its variables, as
+        `pylea.ir.transform.rewritten` gives for a DPP."""
+
+    def _new_caches(self) -> None:
+        """Nothing, having set what a subclass keeps of a new definition; nothing here."""
+
     def _made_by_a_step(self, x: Variable) -> bool:
         """Whether `x`, a variable of this definition, is one a step returned or an input,
         rather than one assembled from other variables without a step of its own, as
         `pylea.syntax.tuple.Tuple.of` assembles one, or as one bit of a wider variable is."""
         assert self.__recording is not None
         return tuple(b.wire for b in x.bits()) in self.__recording.made
-
-    @abstractmethod
-    def _input_wires(self) -> set[int]:
-        """The wires of the inputs of this definition's main body, in its program."""
-
-    @abstractmethod
-    def _moved(self, found: _Located) -> _Located:
-        """`found`, located in the program of the definition this one was transformed from,
-        located in this definition's program."""
-
-    @abstractmethod
-    def _transformed(self, kind: Literal["expose", "open", "fix"], found: list[_Located],
-                     names: tuple[str, ...],
-                     values: list[tuple[int, ...]] | None = None) -> Self:
-        """This definition rewritten by `kind`, one of ``"expose"``, ``"open"`` and
-        ``"fix"`` (`pylea.ir.transform`), at the variables `found` that `names` name, with
-        `values` the bits of the value of each for ``"fix"``."""
 
     def _call_producing(self, x: Variable) -> tuple[int, Traced] | None:
         """The position of the step of this definition that calls another definition and
@@ -321,6 +364,7 @@ class Traced(ABC):
         `ValueError` where it returns a variable of another definition.
         """
         self._declare(function.__name__ if name is None else name)
+        self.__traced = True
         token = _ACTIVE.set(self)
         try:
             sig, annotations = _signature_and_annotations(function)
@@ -362,6 +406,19 @@ class Traced(ABC):
         self.__recording: _Recording | None = None
         # The step producing each wire of the root body, made when first asked for.
         self.__producers: dict[int, int] | None = None
+        # Whether the definition was traced from a function, rather than made from a
+        # program.
+        self.__traced = False
+        # The program and its labels, made by `_assemble` on first use.
+        self.__assembly: _Assembly | None = None
+        # The label of each output, for a definition made from a program; a traced one
+        # takes its labels from its names.
+        self.__output_names: tuple[str | None, ...] = ()
+        # Each variable's wires with its label, made the first time they are asked for.
+        self.__labels: dict[tuple[int, ...], str] | None = None
+        # For a definition made by a transformation, how each transformation since the
+        # definition traced from a function moved its variables, in order.
+        self.__moves: tuple = ()
 
     def _complete(self, inputs: tuple[Variable, ...], outputs: tuple[Variable, ...],
                   recording: _Recording) -> None:
@@ -581,6 +638,343 @@ class Traced(ABC):
                     f"2**{n} entries, more than 2**{too_wide}, and has no form in narrower "
                     "primitives")
         return builder.emit(callee, args)
+
+    # -- the program, its labels and its listing ------------------------------------
+
+    def _is_traced(self) -> bool:
+        """Whether this definition was traced from a function, rather than made from a
+        program."""
+        return self.__traced
+
+    @classmethod
+    def _from_program(cls, program, input_types: tuple[DataType, ...],
+                      output_types: tuple[DataType, ...], name: str,
+                      parameter_names: tuple[str, ...] = (),
+                      output_names: tuple[str | None, ...] = ()) -> Self:
+        """A definition of this kind standing for `program`, with the given interface and
+        name.
+
+        For a program that was not traced from a function, which is what
+        `pylea.syntax.dpp.DPP.simplified` and the transformations return.  The root body
+        must carry one wire per bit the types declare, and `ValueError` says so where it
+        does not.  `output_names` labels the outputs, by position; its variables have no
+        names, unless a transformation gives it those of the definition it was made from.
+
+        The variables are made between `_declare` and `_complete`, since `Bool` refuses a
+        definition that is complete.  None of the state tracing needs is set up: a
+        definition built this way is already finished, so it can be called but not traced
+        into.  Its program is `program` as given, and a definition calling it takes in all
+        of `program`.
+        """
+        body = program.main
+        for label, types, wires in (("input", input_types, body.inputs),
+                                    ("output", output_types, body.outputs)):
+            declared = sum(t.nbits() for t in types)
+            if declared != len(wires):
+                raise ValueError(f"{name}: the types declare {declared} {label} bits, but "
+                                 f"the main definition of the program has {len(wires)}")
+
+        self = cls.__new__(cls)
+        self._declare(name, parameter_names)
+
+        def variables(types, wires):
+            at, made = 0, []
+            for t in types:
+                made.append(self._variable(t, tuple(wires[at:at + t.nbits()])))
+                at += t.nbits()
+            return tuple(made)
+
+        self._complete(variables(input_types, body.inputs),
+                       variables(output_types, body.outputs),
+                       _Recording(body, (), {}, {}, (), (), frozenset(), frozenset()))
+        self.__assembly = _Assembly(program, {}, {}, {}, {program.root: tuple(
+            tuple(b.wire for b in x.bits())
+            for x in self.input_variables() + self.output_variables()
+            if len(x.bits()) > 1)})
+        self.__output_names = output_names
+        self.__labels = {}
+        self._new_caches()
+        return self
+
+    def _assembled(self) -> _Assembly:
+        """This definition's program and labels, made by `_assemble` on first use.
+
+        Two threads asking at once may both make it; the results are equal.
+        """
+        if self.__assembly is None:
+            self.__assembly = self._assemble()
+        return self.__assembly
+
+    def _assemble(self) -> _Assembly:
+        """The program and labels of this definition, put together from its callees.
+
+        Visits each distinct definition reachable from this one that `_visits` accepts
+        once, without recursion, callees before callers in the order of their first calls,
+        and appends its root body with each call redirected from the caller's slot to the
+        callee's body.  Any other callee, such as a definition made by `_from_program` or,
+        for a PP, a DPP, contributes its whole program.  Interning the table then merges
+        equal bodies and numbers them as `pylea.ir.program.reachable` lists them.
+
+        The name of a body is that of the call through which the visit first reached its
+        definition; where several bodies merge, the first of them that has a name keeps
+        it, which is `_carried_table`'s rule for every table.
+        """
+        bodies: list = []
+        index: dict[Traced, int] = {}       # the position of each root body
+        named: dict[Traced, str] = {}
+        body_names: dict[int, str] = {}
+        op_names: dict[int, dict[int, str]] = {}
+        op_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
+        wire_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
+
+        stack: list[tuple[Traced, Any]] = [(self, iter(enumerate(self._recording().callees)))]
+        while stack:
+            d, pending = stack[-1]
+            step = next(pending, None)
+            if step is None:
+                stack.pop()
+                at = index[d] = len(bodies)
+                recording = d._recording()
+                slots = recording.callees
+                bodies.append(recording.root.with_callees(lambda c: index[slots[c]]))
+                op_names[at] = dict(recording.op_names)
+                op_groups[at] = recording.op_groups
+                wire_groups[at] = recording.wire_groups
+                continue
+            slot, g = step
+            named.setdefault(g, d._recording().slot_names[slot])
+            if g in index:
+                continue
+            if self._visits(g):
+                stack.append((g, iter(enumerate(g._recording().callees))))
+                continue
+            given = g._assembled()
+            offset = len(bodies)
+            bodies.extend(b.with_callees(lambda c: c + offset)
+                          for b in given.program.bodies)
+            index[g] = offset + given.program.root
+            body_names.update((offset + i, e) for i, e in given.body_names.items())
+            op_names.update((offset + i, e) for i, e in given.op_names.items())
+            op_groups.update((offset + i, e) for i, e in given.op_groups.items())
+            wire_groups.update((offset + i, e) for i, e in given.wire_groups.items())
+
+        body_names.update((index[g], name) for g, name in named.items())
+        program, remap = self._interned(bodies, index[self])
+        return _Assembly(program, _carried_table(body_names, remap),
+                         _carried_table(op_names, remap), _carried_table(op_groups, remap),
+                         _carried_table(wire_groups, remap))
+
+    def __repr__(self) -> str:
+        """The name of this definition and its signature, as the definition would be written.
+
+            >>> from pylea import DPP, Bool, flip
+            >>> @DPP
+            ... def test(has_it: Bool) -> tuple[Bool, Bool]:
+            ...     return has_it & flip(0.99), ~has_it & flip(0.05)
+            >>> test
+            <DPP test(has_it: Bool) -> tuple[Bool, Bool]>
+
+        An input declared through the `types` argument has no parameter name, and is shown
+        by its type alone.
+        """
+        return f"<{type(self).__name__} {self.name()}{self._signature()}>"
+
+    def _signature(self) -> str:
+        """``(parameters) -> outputs``, each parameter with its type."""
+        labels = self._input_labels()
+        parameters = ", ".join(f"{labels[i]}: {t.__name__}" if i in labels else t.__name__
+                               for i, t in enumerate(self.input_types()))
+        outputs = [t.__name__ for t in self.output_types()]
+        returned = ("None" if not outputs else outputs[0] if len(outputs) == 1
+                    else f"tuple[{', '.join(outputs)}]")
+        return f"({parameters}) -> {returned}"
+
+    def __str__(self) -> str:
+        """The main definition as a listing, one line per assignment.
+
+        An input is written by its parameter name, a variable with a name by the first of
+        its names (`pylea.syntax.traced.Traced.names`), and any other variable as ``w``
+        followed by a number.  A call of another DPP or of a table is written with the
+        name it was called by, and a constant by its value.  A variable of several bits is
+        one name, and a single bit of it is written with its position, as in ``w4[0]``.
+
+            >>> from pylea import DPP, Bool, flip, observe
+            >>> @DPP
+            ... def test(has_it: Bool) -> Bool:
+            ...     return has_it & flip(0.99)
+            >>> @DPP
+            ... def screened() -> Bool:
+            ...     ill = flip(0.01)
+            ...     observe(test(ill))
+            ...     return ill
+            >>> print(test)
+            @DPP
+            def test(has_it: Bool) -> Bool:
+                w1 = flip(0.99)
+                w2 = has_it & w1
+                return w2
+            >>> print(screened)
+            @DPP
+            def screened() -> Bool:
+                ill = flip(0.01)
+                w1 = test(ill)
+                observe(w1)
+                return ill
+
+        The listing is of the definition as it was traced; for a DPP, `simplified` gives
+        the DPP that simplification makes of it, which prints the same way.
+        """
+        assembly = self._assembled()
+        program = assembly.program
+        body = program.main
+        op_names = assembly.op_names.get(program.root, {})
+        named = VariableNames(assembly.wire_groups.get(program.root, ()),
+                              self.input_variables(), self._input_labels(),
+                              self._labels())
+
+        # Constants and uniform draws recorded one bit at a time are one line.
+        joined: dict[int, tuple[int, ...]] = {}
+        for ops in assembly.op_groups.get(program.root, ()):
+            tags = {c.tag if isinstance(c, _Prim) and c.in_bits == 0 else None
+                    for c in (body.ops[j].callee for j in ops)}
+            if (len(ops) > 1 and len(tags) == 1 and tags <= {_Tag.CONST, _Tag.UNIFORM}
+                    and not any(j in joined for j in ops)):
+                for j in ops:
+                    joined[j] = ops
+
+        lines = [f"@{type(self).__name__}", f"def {self.name()}{self._signature()}:"]
+        for j, op in enumerate(body.ops):
+            ops = joined.get(j, (j,))
+            if j != ops[0]:
+                continue
+            outs = named.written(tuple(w for k in ops for w in body.ops[k].outs))
+            rhs = assignment_text(op, named, op_names.get(j),
+                                  assembly.body_names.get(op.callee)
+                                  if isinstance(op.callee, int) else None,
+                                  tuple(body.ops[k].callee for k in ops))
+            lines.append(f"    {', '.join(outs)} = {rhs}" if outs else f"    {rhs}")
+        if body.outputs:
+            lines.append(f"    return {', '.join(named.written(body.outputs))}")
+        elif not body.ops:
+            lines.append("    pass")
+        return "\n".join(lines)
+
+    def _input_wires(self) -> set[int]:
+        """The wires of the inputs of this definition's main body, in its program."""
+        return set(self._assembled().program.main.inputs)
+
+    def _moved(self, found: _Located) -> _Located:
+        """`found`, located in the program of the definition this one was transformed from,
+        located in this definition's program."""
+        target = _Target(found.path, found.wires)
+        for moved in self.__moves:
+            target = moved.located(target)
+        return found._replace(path=target.path, wires=target.wires)
+
+    def _transformed(self, kind: Literal["expose", "open", "fix"], found: list[_Located],
+                     names: tuple[str, ...],
+                     values: list[tuple[int, ...]] | None = None) -> Self:
+        """This definition rewritten by `kind`, one of ``"expose"``, ``"open"`` and
+        ``"fix"`` (`pylea.ir.transform`), at the variables `found` that `names` name, with
+        `values` the bits of the value of each for ``"fix"``."""
+        program, moved = self._rewritten(self._assembled().program,
+                                         [_Target(f.path, f.wires) for f in found],
+                                         kind, values or ())
+        added = tuple(type(f.variable) for f in found)
+        input_types, output_types = self.input_types(), self.output_types()
+        parameter_names, output_names = self.parameter_names(), self._output_names()
+        if kind == "open":
+            input_types += added
+            if parameter_names or not self.input_types():
+                parameter_names += names
+        elif kind == "expose":
+            output_types += added
+            output_names += names
+        made = type(self)._from_program(program, input_types, output_types, self.name(),
+                                        parameter_names, output_names)
+        made.__moves = self.__moves + (moved,)
+        made._carry_names_of(self)
+        made.__labels = None
+        made.__assembly = self._carried(made._assembled(), moved)
+        return made
+
+    def _carried(self, made: _Assembly, moved) -> _Assembly:
+        """`made`, the assembly of a definition this one was rewritten into, with the labels of this
+        one's program carried to the bodies standing for them, op positions moved where
+        constants were inserted."""
+        old = self._assembled()
+        body_names: dict[int, str] = {}
+        op_names: dict[int, dict[int, str]] = {}
+        op_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
+        wire_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
+        for new, (original, path) in moved.origins.items():
+            shift = moved.positions.get(path) if path is not None else None
+
+            def at(j: int, shift=shift) -> int:
+                return shift[j] if shift else j
+
+            if original in old.body_names:
+                body_names[new] = old.body_names[original]
+            if original in old.op_names:
+                op_names[new] = {at(j): name for j, name in old.op_names[original].items()}
+            if original in old.op_groups:
+                op_groups[new] = tuple(tuple(at(j) for j in group)
+                                       for group in old.op_groups[original])
+            if original in old.wire_groups:
+                wire_groups[new] = old.wire_groups[original]
+        root = made.program.root
+        wire_groups[root] = tuple(dict.fromkeys(wire_groups.get(root, ())
+                                                + made.wire_groups.get(root, ())))
+        return _Assembly(made.program, body_names, op_names, op_groups, wire_groups)
+
+    def _labels(self) -> dict[tuple[int, ...], str]:
+        """The label of each variable of the main definition with a name, keyed by its
+        wires: the first of its names, in the order `pylea.syntax.traced.Traced.names`
+        lists them.  Empty for a definition made from a program; for one made by a
+        transformation, those of the definition it was made from, where the variables
+        moved."""
+        if self.__labels is None:
+            labels: dict[tuple[int, ...], str] = {}
+            origin = self._origin()
+            if self.__traced:
+                for name, x in self._named_variables().items():
+                    labels.setdefault(tuple(b.wire for b in x.bits()), name)
+            elif origin is not None:
+                for wires, label in origin._labels().items():
+                    target = _Target((), wires)
+                    for moved in self.__moves:
+                        target = moved.located(target)
+                    labels.setdefault(target.wires, label)
+            self.__labels = labels
+        return self.__labels
+
+    def _output_names(self) -> tuple[str | None, ...]:
+        """The label of each output, by position, or `None` for an output without one."""
+        if not self.__traced:
+            return self.__output_names
+        labels = self._labels()
+        return tuple(labels.get(tuple(b.wire for b in x.bits()))
+                     for x in self.output_variables())
+
+    def _output_labels(self) -> dict[int, str]:
+        """A label for each output position, where the variable returned there has a
+        name.
+
+        Keyed by position among the output variables, a value of several bits being one
+        position.  An output returning the same variable twice is two positions and so
+        two labels.
+        """
+        return _interface_labels(self._output_names(), self.output_variables())
+
+    def _input_labels(self) -> dict[int, str]:
+        """A name for each input position, taken from the parameter whose value it
+        carries.
+
+        Keyed by position among the parameters, a parameter of several bits being one
+        position.  A definition declaring its input types through the `types` argument has no
+        parameter names to take, so it labels nothing.
+        """
+        return _interface_labels(self.parameter_names(), self.input_variables())
 
     def _types_form(self, params) -> tuple[tuple[DataType, ...], bool]:
         """The input types a `types` keyword argument declares, and whether the other

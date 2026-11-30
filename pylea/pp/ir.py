@@ -201,6 +201,13 @@ class PPBody:
         """The body indices this body calls, in order, one entry per call site."""
         return tuple(op.callee for op in self.ops if isinstance(op.callee, int))
 
+    def with_callees(self, f) -> PPBody:
+        """This body with each call of body `c` calling body ``f(c)`` instead, as when a
+        table of bodies is renumbered."""
+        return PPBody(self.kinds, self.inputs, self.outputs, tuple(
+            PPOp(f(op.callee), op.args, op.outs) if isinstance(op.callee, int) else op
+            for op in self.ops))
+
 
 def kinds_of(body: PPBody | Body) -> tuple[Kind, ...]:
     """The kind of each wire of `body`, its width where it is a `Body`."""
@@ -328,21 +335,12 @@ class PPProgram:
 def intern_with_remap(prog: PPProgram) -> tuple[PPProgram, dict[int, int]]:
     """An equivalent PP with equal bodies merged and unreachable ones dropped, and the map
     from old body index to new, as `pylea.ir.program.intern_with_remap` gives for a DPP."""
-    from pylea.ir.body import Op
-
     remap: dict[int, int] = {}
     canon: dict[PPBody | Body, int] = {}
     bodies: list[PPBody | Body] = []
     for i in reachable(prog):                       # callees first
         b = prog.bodies[i]
-        if isinstance(b, PPBody):
-            rewritten: PPBody | Body = PPBody(b.kinds, b.inputs, b.outputs, tuple(
-                PPOp(remap[op.callee] if isinstance(op.callee, int) else op.callee,
-                     op.args, op.outs) for op in b.ops))
-        else:
-            rewritten = Body(b.bits, b.inputs, b.outputs, tuple(
-                Op(op.callee if isinstance(op.callee, Prim) else remap[op.callee],
-                   op.args, op.outs) for op in b.ops))
+        rewritten = b.with_callees(remap.__getitem__)
         j = canon.get(rewritten)
         if j is None:
             j = canon[rewritten] = len(bodies)

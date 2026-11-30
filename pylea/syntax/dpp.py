@@ -54,18 +54,18 @@ A primitive that would need a matrix of more than ``2**20`` entries and has no f
 narrower primitives is refused when it is recorded.
 """
 from __future__ import annotations
-from typing import Any, Callable, Iterable, Literal, NamedTuple, Self, TypeVar, overload
+from typing import Any, Callable, Iterable, Literal, TypeVar, overload
 from abc import ABC, abstractmethod
 from collections.abc import Iterable as _IterableABC
 import numbers
 import sys
 from pylea.syntax.variable import DataType, Variable, as_variable, is_bool
-from pylea.syntax.traced import Traced, _Recording, _shown
+from pylea.syntax.traced import Traced, _shown
 from pylea.syntax.compiled import Compiled, DEFAULT_KAPPA, check_compile_options
 from pylea.syntax.encoding import BitEncoded, Encoding
-from pylea.ir.body import Body, BodyBuilder, Op
-from pylea.ir.prim import Prim as _Prim, Tag as _Tag
-from pylea.ir.transform import Moved, Target, rewritten as _rewritten
+from pylea.ir.body import BodyBuilder
+from pylea.ir.prim import Prim as _Prim
+from pylea.ir.transform import Moved, rewritten as _rewritten
 from pylea.ir.program import (Program, intern_with_remap as _intern_with_remap,
                               reachable as _reachable)
 
@@ -74,34 +74,6 @@ _T = TypeVar('_T', bound=Variable)
 def _is_variable_type(value) -> bool:
     """Whether `value` is a `Variable` subclass."""
     return isinstance(value, type) and issubclass(value, Variable)
-
-
-class _Assembly(NamedTuple):
-    """A DPP's program and what a diagram labels it with, each table keyed by body index.
-
-    `body_names` names a called body, `op_names` the ops of a body by position,
-    `op_groups` the ops one call recorded where it recorded several, and `wire_groups` the
-    wires of each variable of more than one bit.
-    """
-
-    program: Program
-    body_names: dict[int, str]
-    op_names: dict[int, dict[int, str]]
-    op_groups: dict[int, tuple[tuple[int, ...], ...]]
-    wire_groups: dict[int, tuple[tuple[int, ...], ...]]
-
-
-def _carried(table: dict, remap: dict[int, int]) -> dict:
-    """`table`, keyed by body index, moved onto the indices `remap` gives.
-
-    `remap` runs callees before callers, so where several bodies merged into one the entry
-    of the first of them survives.
-    """
-    moved: dict = {}
-    for old, new in remap.items():
-        if old in table:
-            moved.setdefault(new, table[old])
-    return moved
 
 
 def _overridden(supplied: dict, given: dict) -> dict:
@@ -119,132 +91,18 @@ def _overridden(supplied: dict, given: dict) -> dict:
     return merged
 
 
-def _interface_labels(names, variables) -> dict[int, str]:
-    """A label for each position of `variables`, taken from the matching name in `names`.
-
-    Keyed by position among the variables, a variable of several bits being one position.
-    A position whose name is missing or empty is left out.
-    """
-    return {i: name for i, (name, _) in enumerate(zip(names, variables)) if name}
-
-
 def _variable_labels(names, variables) -> dict[int, str]:
     """A label for every position of `variables`: its name in `names`, or else its type.
 
-    Unlike `_interface_labels`, which leaves an unnamed position to be drawn without a
-    label, every position gets one here, a node of a dependency graph being nothing but
-    its label.  A DPP declaring its input types through the `types` argument has one
+    Unlike the labels of an interface, which leave an unnamed position to be drawn
+    without a label, every position gets one here, a node of a dependency graph being
+    nothing but its label.  A DPP declaring its input types through the `types` argument has one
     parameter for any number of inputs, so it offers no name for any of them.
     """
     names = tuple(names)[:len(variables)]
     names += (None,) * (len(variables) - len(names))
     return {i: name or type(x).__name__
             for i, (name, x) in enumerate(zip(names, variables))}
-
-
-class _VariableNames:
-    """How `DPP.__str__` writes the variables of one body.
-
-    An input is written by its parameter name where it has one, another variable by its
-    label, and a variable without either as ``w`` and its first wire.  A variable of
-    several bits is a group of wires, taken from the inputs, then from the variables with
-    labels, the wider first, and then from `groups`, the first group holding a wire
-    keeping it; a run of wires equal to a group is written as one name, and a single wire
-    of it as the name and its position.  A label already written for other wires is not
-    used again.
-    """
-
-    def __init__(self, groups, inputs, input_labels: dict[int, str],
-                 labels: dict[tuple[int, ...], str]) -> None:
-        self._group_of: dict[int, tuple[int, ...]] = {}
-        self._name: dict[tuple[int, ...], str] = {}
-        self._bit: dict[int, str] = {}
-        self._used: set[str] = set()
-        for i, x in enumerate(inputs):
-            self._add(tuple(b.wire for b in x.bits()), input_labels.get(i))
-        for wires, label in sorted(labels.items(), key=lambda item: -len(item[0])):
-            self._add(wires, label)
-        for g in groups:
-            self._add(tuple(g), None)
-
-    def _add(self, wires: tuple[int, ...], name: str | None) -> None:
-        if (not wires or len(set(wires)) != len(wires)
-                or any(w in self._group_of or w in self._bit for w in wires)):
-            return
-        if name in self._used:
-            name = None
-        name = name or f"w{wires[0]}"
-        self._used.add(name)
-        if len(wires) == 1:
-            self._bit[wires[0]] = name
-            return
-        self._name[wires] = name
-        for k, w in enumerate(wires):
-            self._group_of[w] = wires
-            self._bit[w] = f"{name}[{k}]"
-
-    def written(self, wires) -> list[str]:
-        """`wires` as names, a run equal to a group being one name."""
-        out: list[str] = []
-        wires = tuple(wires)
-        i = 0
-        while i < len(wires):
-            g = self._group_of.get(wires[i])
-            if g is not None and wires[i:i + len(g)] == g:
-                out.append(self._name[g])
-                i += len(g)
-                continue
-            out.append(self._bit.get(wires[i], f"w{wires[i]}"))
-            i += 1
-        return out
-
-
-def _assignment_text(op: Op, named: _VariableNames, op_name: str | None,
-                     body_name: str | None, callees: tuple) -> str:
-    """The right-hand side of the line `DPP.__str__` writes for `op`.
-
-    `op_name` is the name the call was recorded under, `body_name` that of a called body,
-    and `callees` the primitives of every op the line stands for, where it stands for
-    several constants or uniform draws recorded one bit at a time.
-    """
-    args = named.written(op.args)
-    bits = [named.written((w,))[0] for w in op.args]      # one name per wire
-    callee = op.callee
-    if not isinstance(callee, _Prim):
-        name = op_name or body_name or f"f{callee}"
-        return f"{name.strip('_') or name}({', '.join(args)})"
-    tag = callee.tag
-    if tag is _Tag.AND:
-        return f"{bits[0]} & {bits[1]}"
-    if tag is _Tag.OR:
-        return f"{bits[0]} | {bits[1]}"
-    if tag is _Tag.NOT:
-        return f"~{bits[0]}"
-    if tag is _Tag.FLIP:
-        return f"flip({callee.params[0]!r})"
-    if tag is _Tag.OBSERVE:
-        return f"observe({bits[0]})"
-    if tag is _Tag.CONST:
-        if op_name is not None:
-            return op_name
-        value = 0
-        for c in callees:                   # the first is the most significant
-            bit_value, bits = c.params
-            value = (value << bits) | bit_value
-        return str(value)
-    if tag is _Tag.UNIFORM:
-        return "uniform_bits()"
-    if tag is _Tag.ITE:
-        m = callee.params[0]
-        then_, else_ = (named.written(op.args[1:1 + m]),
-                        named.written(op.args[1 + m:]))
-        shown = [", ".join(part) if len(part) == 1 else f"({', '.join(part)})"
-                 for part in (then_, else_)]
-        return f"{shown[0]} if {bits[0]} else {shown[1]}"
-    if tag is _Tag.MATRIX:
-        name = op_name or "table"
-        return f"{name.strip('_') or name}({', '.join(args)})"
-    return f"{tag.name.lower()}({', '.join(args)})"
 
 
 class ProbabilisticCallable[**P, Q: tuple[Variable, ...] | Variable | None](ABC):
@@ -433,21 +291,16 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             self._trace(defining_function, name, caller.f_locals)
         finally:
             del caller
-        self.__traced = True
-        self.__assembly: _Assembly | None = None
-        # The label of each output, for a DPP made from a program; a traced DPP takes its
-        # labels from its names.
-        self.__output_names: tuple[str | None, ...] = ()
-        # Each variable's wires with its label, made the first time they are asked for.
-        self.__labels: dict[tuple[int, ...], str] | None = None
+        self._new_caches()
+
+    def _new_caches(self) -> None:
+        """Nothing, having set the caches of a new DPP: its compiled forms, its simplified
+        form, whether it is discardable, and itself at constant inputs."""
         self.__compiled: dict = {}
         self.__simplified: DPP | None = None
         self.__is_discardable: bool | None = None
         # This DPP with its inputs fixed, per tuple of values, made by `_at`.
         self.__at: dict = {}
-        # For a DPP made by a transformation, how each transformation since the DPP traced
-        # from a function moved its variables, in order.
-        self.__moves: tuple[Moved, ...] = ()
 
     _accepted_types = "a subclass of Variable"
 
@@ -467,60 +320,18 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         """A variable of type `t` of this DPP, one `Bool` per wire."""
         return t.make(*(Bool(self, wire=w) for w in wires))
 
-    @classmethod
-    def _from_program(cls, program: Program, input_types: tuple[DataType, ...],
-                      output_types: tuple[DataType, ...], name: str,
-                      parameter_names: tuple[str, ...] = (),
-                      output_names: tuple[str | None, ...] = ()) -> Self:
-        """A `DPP` standing for `program`, with the given interface and name.
+    def _visits(self, g: Traced) -> bool:
+        """Whether `g` is a DPP traced from a function, whose bodies assembly takes in one
+        by one; a DPP made from a program contributes its whole program."""
+        return isinstance(g, DPP) and g._is_traced()
 
-        For a `Program` that was not traced from a function, which is what `simplified`
-        and the transformations of `pylea.syntax.traced.Traced` return.  The root body must
-        carry one wire per bit the types declare, and `ValueError` says so where it does
-        not.  `output_names` labels the outputs, by position; its variables have no names,
-        unless a transformation gives it those of the DPP it was made from.
+    def _interned(self, bodies: list, root: int) -> tuple[Program, dict[int, int]]:
+        """The `Program` of `bodies` with root `root`, interned."""
+        return _intern_with_remap(Program(tuple(bodies), root))
 
-        The variables are made between `_declare` and `_complete`, since `Bool` refuses a
-        definition that is complete.  None of the state tracing needs is set up: a DPP
-        built this way is already finished, so it can be called and compiled but not
-        traced into.  Its program is `program` as given, and a DPP calling it takes in all
-        of `program`.
-        """
-        body = program.main
-        for label, types, wires in (("input", input_types, body.inputs),
-                                    ("output", output_types, body.outputs)):
-            declared = sum(t.nbits() for t in types)
-            if declared != len(wires):
-                raise ValueError(f"{name}: the types declare {declared} {label} bits, but "
-                                 f"the main definition of the program has {len(wires)}")
-
-        self = cls.__new__(cls)
-        self._declare(name, parameter_names)
-
-        def variables(types, wires):
-            at, made = 0, []
-            for t in types:
-                made.append(self._variable(t, tuple(wires[at:at + t.nbits()])))
-                at += t.nbits()
-            return tuple(made)
-
-        self._complete(variables(input_types, body.inputs),
-                       variables(output_types, body.outputs),
-                       _Recording(body, (), {}, {}, (), (), frozenset(), frozenset()))
-
-        self.__traced = False
-        self.__assembly = _Assembly(program, {}, {}, {}, {program.root: tuple(
-            tuple(b.wire for b in x.bits())
-            for x in self.input_variables() + self.output_variables()
-            if len(x.bits()) > 1)})
-        self.__output_names = output_names
-        self.__labels = {}
-        self.__compiled = {}
-        self.__simplified = None
-        self.__is_discardable = None
-        self.__at = {}
-        self.__moves = ()
-        return self
+    def _rewritten(self, program, targets, kind, values) -> tuple[Program, Moved]:
+        """`program` rewritten by `pylea.ir.transform.rewritten`."""
+        return _rewritten(program, targets, kind, values)
 
     def program(self: DPP) -> Program:
         """The `pylea.ir.program.Program` traced from this DPP, whose main function is
@@ -551,78 +362,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         of the call reached first in that order.
         """
         return self._assembled().program
-
-    def _assembled(self: DPP) -> _Assembly:
-        """This DPP's program and labels, made by `_assemble` on first use.
-
-        Two threads asking at once may both make it; the results are equal.
-        """
-        if self.__assembly is None:
-            self.__assembly = self._assemble()
-        return self.__assembly
-
-    def _assemble(self: DPP) -> _Assembly:
-        """The program and labels of this DPP, put together from its callees.
-
-        Visits each distinct DPP reachable from this one once, without recursion, callees
-        before callers in the order of their first calls, and appends its root body with
-        each call redirected from the caller's slot to the callee's body.  A DPP made by
-        `_from_program` contributes its whole program.  Interning the table then merges
-        equal bodies and numbers them as `pylea.ir.program.reachable` lists them.
-
-        The name of a body is that of the call through which the visit first reached its
-        DPP; where several bodies merge, the first of them that has a name keeps it, which
-        is `_carried`'s rule for every table.
-        """
-        bodies: list[Body] = []
-        index: dict[Traced, int] = {}       # the position of each DPP's root body
-        named: dict[Traced, str] = {}
-        body_names: dict[int, str] = {}
-        op_names: dict[int, dict[int, str]] = {}
-        op_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
-        wire_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
-
-        stack = [(self, iter(enumerate(self._recording().callees)))]
-        while stack:
-            d, pending = stack[-1]
-            step = next(pending, None)
-            if step is None:
-                stack.pop()
-                at = index[d] = len(bodies)
-                recording = d._recording()
-                slots, root = recording.callees, recording.root
-                bodies.append(Body(root.bits, root.inputs, root.outputs, tuple(
-                    op if isinstance(op.callee, _Prim)
-                    else Op(index[slots[op.callee]], op.args, op.outs)
-                    for op in root.ops)))
-                op_names[at] = dict(recording.op_names)
-                op_groups[at] = recording.op_groups
-                wire_groups[at] = recording.wire_groups
-                continue
-            slot, g = step
-            named.setdefault(g, d._recording().slot_names[slot])
-            if g in index:
-                continue
-            assert isinstance(g, DPP)           # a DPP calls DPPs only
-            if g.__traced:
-                stack.append((g, iter(enumerate(g._recording().callees))))
-                continue
-            given = g._assembled()
-            offset = len(bodies)
-            bodies.extend(Body(b.bits, b.inputs, b.outputs, tuple(
-                op if isinstance(op.callee, _Prim)
-                else Op(op.callee + offset, op.args, op.outs)
-                for op in b.ops)) for b in given.program.bodies)
-            index[g] = offset + given.program.root
-            body_names.update((offset + i, e) for i, e in given.body_names.items())
-            op_names.update((offset + i, e) for i, e in given.op_names.items())
-            op_groups.update((offset + i, e) for i, e in given.op_groups.items())
-            wire_groups.update((offset + i, e) for i, e in given.wire_groups.items())
-
-        body_names.update((index[g], name) for g, name in named.items())
-        program, remap = _intern_with_remap(Program(tuple(bodies), index[self]))
-        return _Assembly(program, _carried(body_names, remap), _carried(op_names, remap),
-                         _carried(op_groups, remap), _carried(wire_groups, remap))
 
     @property
     def is_deterministic(self) -> bool:
@@ -671,101 +410,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 for op in program.bodies[i].ops
                 if isinstance(op.callee, _Prim))
         return self.__is_discardable
-
-    def __repr__(self: DPP) -> str:
-        """The name of this DPP and its signature, as the definition would be written.
-
-            >>> from pylea import flip
-            >>> @DPP
-            ... def test(has_it: Bool) -> tuple[Bool, Bool]:
-            ...     return has_it & flip(0.99), ~has_it & flip(0.05)
-            >>> test
-            <DPP test(has_it: Bool) -> tuple[Bool, Bool]>
-
-        An input declared through the `types` argument has no parameter name, and is shown
-        by its type alone.
-        """
-        return f"<DPP {self.name()}{self._signature()}>"
-
-    def _signature(self: DPP) -> str:
-        """``(parameters) -> outputs``, each parameter with its type."""
-        labels = self._input_labels()
-        parameters = ", ".join(f"{labels[i]}: {t.__name__}" if i in labels else t.__name__
-                               for i, t in enumerate(self.input_types()))
-        outputs = [t.__name__ for t in self.output_types()]
-        returned = ("None" if not outputs else outputs[0] if len(outputs) == 1
-                    else f"tuple[{', '.join(outputs)}]")
-        return f"({parameters}) -> {returned}"
-
-    def __str__(self: DPP) -> str:
-        """The main definition of this DPP as a listing, one line per assignment.
-
-        An input is written by its parameter name, a variable with a name by the first of
-        its names (`pylea.syntax.traced.Traced.names`), and any other variable as ``w``
-        followed by a number.  A call of another DPP or of a table is written with the
-        name it was called by, and a constant by its value.  A variable of several bits is
-        one name, and a single bit of it is written with its position, as in ``w4[0]``.
-
-            >>> from pylea import flip, observe
-            >>> @DPP
-            ... def test(has_it: Bool) -> Bool:
-            ...     return has_it & flip(0.99)
-            >>> @DPP
-            ... def screened() -> Bool:
-            ...     ill = flip(0.01)
-            ...     observe(test(ill))
-            ...     return ill
-            >>> print(test)
-            @DPP
-            def test(has_it: Bool) -> Bool:
-                w1 = flip(0.99)
-                w2 = has_it & w1
-                return w2
-            >>> print(screened)
-            @DPP
-            def screened() -> Bool:
-                ill = flip(0.01)
-                w1 = test(ill)
-                observe(w1)
-                return ill
-
-        The listing is of the definition as it was traced; `simplified` gives the DPP
-        that simplification makes of it, which prints the same way.
-        """
-        assembly = self._assembled()
-        program = assembly.program
-        body = program.main
-        op_names = assembly.op_names.get(program.root, {})
-        named = _VariableNames(assembly.wire_groups.get(program.root, ()),
-                               self.input_variables(), self._input_labels(),
-                               self._labels())
-
-        # Constants and uniform draws recorded one bit at a time are one line.
-        joined: dict[int, tuple[int, ...]] = {}
-        for ops in assembly.op_groups.get(program.root, ()):
-            tags = {c.tag if isinstance(c, _Prim) and c.in_bits == 0 else None
-                    for c in (body.ops[j].callee for j in ops)}
-            if (len(ops) > 1 and len(tags) == 1 and tags <= {_Tag.CONST, _Tag.UNIFORM}
-                    and not any(j in joined for j in ops)):
-                for j in ops:
-                    joined[j] = ops
-
-        lines = ["@DPP", f"def {self.name()}{self._signature()}:"]
-        for j, op in enumerate(body.ops):
-            ops = joined.get(j, (j,))
-            if j != ops[0]:
-                continue
-            outs = named.written(tuple(w for k in ops for w in body.ops[k].outs))
-            rhs = _assignment_text(op, named, op_names.get(j),
-                                   assembly.body_names.get(op.callee)
-                                   if not isinstance(op.callee, _Prim) else None,
-                                   tuple(body.ops[k].callee for k in ops))
-            lines.append(f"    {', '.join(outs)} = {rhs}" if outs else f"    {rhs}")
-        if body.outputs:
-            lines.append(f"    return {', '.join(named.written(body.outputs))}")
-        elif not body.ops:
-            lines.append("    pass")
-        return "\n".join(lines)
 
     def compiled(self: DPP, order_finder=None, kappa: int | None = DEFAULT_KAPPA,
                  recompile: bool = False, simplify: bool | Literal["always"] = True,
@@ -944,65 +588,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 self.name(), self.parameter_names(), self._output_names())
         return self.__simplified
 
-    def _input_wires(self) -> set[int]:
-        return set(self.program().main.inputs)
-
-    def _moved(self, found):
-        target = Target(found.path, found.wires)
-        for moved in self.__moves:
-            target = moved.located(target)
-        return found._replace(path=target.path, wires=target.wires)
-
-    def _transformed(self, kind, found, names, values=None) -> Self:
-        program, moved = _rewritten(self.program(), [Target(f.path, f.wires) for f in found],
-                                    kind, values or ())
-        added = tuple(type(f.variable) for f in found)
-        input_types, output_types = self.input_types(), self.output_types()
-        parameter_names, output_names = self.parameter_names(), self._output_names()
-        if kind == "open":
-            input_types += added
-            if parameter_names or not self.input_types():
-                parameter_names += names
-        elif kind == "expose":
-            output_types += added
-            output_names += names
-        made = type(self)._from_program(program, input_types, output_types, self.name(),
-                                        parameter_names, output_names)
-        made.__moves = self.__moves + (moved,)
-        made._carry_names_of(self)
-        made.__labels = None
-        made.__assembly = self._carried(made._assembled(), moved)
-        return made
-
-    def _carried(self: DPP, made: _Assembly, moved: Moved) -> _Assembly:
-        """`made`, the assembly of a DPP this one was rewritten into, with the labels of this
-        one's program carried to the bodies standing for them, op positions moved where
-        constants were inserted."""
-        old = self._assembled()
-        body_names: dict[int, str] = {}
-        op_names: dict[int, dict[int, str]] = {}
-        op_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
-        wire_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
-        for new, (original, path) in moved.origins.items():
-            shift = moved.positions.get(path) if path is not None else None
-
-            def at(j: int, shift=shift) -> int:
-                return shift[j] if shift else j
-
-            if original in old.body_names:
-                body_names[new] = old.body_names[original]
-            if original in old.op_names:
-                op_names[new] = {at(j): name for j, name in old.op_names[original].items()}
-            if original in old.op_groups:
-                op_groups[new] = tuple(tuple(at(j) for j in group)
-                                       for group in old.op_groups[original])
-            if original in old.wire_groups:
-                wire_groups[new] = old.wire_groups[original]
-        root = made.program.root
-        wire_groups[root] = tuple(dict.fromkeys(wire_groups.get(root, ())
-                                                + made.wire_groups.get(root, ())))
-        return _Assembly(made.program, body_names, op_names, op_groups, wire_groups)
-
     def _at(self: DPP, values: tuple) -> DPP:
         """This DPP with its inputs fixed to `values`, as a DPP without inputs calling it
         with them, made once per tuple of bit patterns the values encode to.
@@ -1113,54 +698,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             output_widths=tuple(t.nbits() for t in self.output_types()),
             title=self.name())
         return dependency_graph_of(self.program(), **_overridden(supplied, kwargs))
-
-    def _labels(self: DPP) -> dict[tuple[int, ...], str]:
-        """The label of each variable of the main definition with a name, keyed by its
-        wires: the first of its names, in the order `pylea.syntax.traced.Traced.names`
-        lists them.  Empty for a DPP made from a program; for one made by a
-        transformation, those of the DPP it was made from, where the variables moved."""
-        if self.__labels is None:
-            labels: dict[tuple[int, ...], str] = {}
-            origin = self._origin()
-            if self.__traced:
-                for name, x in self._named_variables().items():
-                    labels.setdefault(tuple(b.wire for b in x.bits()), name)
-            elif isinstance(origin, DPP):
-                for wires, label in origin._labels().items():
-                    target = Target((), wires)
-                    for moved in self.__moves:
-                        target = moved.located(target)
-                    labels.setdefault(target.wires, label)
-            self.__labels = labels
-        return self.__labels
-
-    def _output_names(self: DPP) -> tuple[str | None, ...]:
-        """The label of each output, by position, or `None` for an output without one."""
-        if not self.__traced:
-            return self.__output_names
-        labels = self._labels()
-        return tuple(labels.get(tuple(b.wire for b in x.bits()))
-                     for x in self.output_variables())
-
-    def _output_labels(self: DPP) -> dict[int, str]:
-        """A label for each output position, where the variable returned there has a
-        name.
-
-        Keyed by position among the output variables, a value of several bits being one
-        position.  An output returning the same variable twice is two positions and so
-        two labels.
-        """
-        return _interface_labels(self._output_names(), self.output_variables())
-
-    def _input_labels(self: DPP) -> dict[int, str]:
-        """A name for each input position, taken from the parameter whose value it
-        carries.
-
-        Keyed by position among the parameters, a parameter of several bits being one
-        position.  A DPP declaring its input types through the `types` argument has no
-        parameter names to take, so it labels nothing.
-        """
-        return _interface_labels(self.parameter_names(), self.input_variables())
 
     def distribution(self: DPP, **kwargs):
         """The normalised distribution over this DPP's outputs, as a flat array.
