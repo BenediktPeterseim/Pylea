@@ -156,25 +156,25 @@ def test_draws_coin_flips_and_categorical_draws_are_recorded_as_ops_of_the_pp_ir
 
 
 def test_a_record_of_parameters_is_passed_and_read_by_field():
-    class Data(NamedTuple):
-        fails_to_start: Probability
-        fails_to_run: Rate
+    class Data(NamedTuple):                     # fields named by their rows of the
+        mov_fto: Probability                    # industry data
+        aov_fc: Rate
 
     @PP
     def industry_data() -> Data:
         return Data(Probability.beta(2.48, 7220), Rate.gamma(1.26, 7.17e6))
 
     @PP
-    def pump(data: Data) -> Bool:
-        return flip(data.fails_to_start) | flip(1 - exp(-24 * data.fails_to_run))
+    def injection_line(data: Data) -> Bool:
+        return flip(data.mov_fto) | flip(1 - exp(-24 * data.aov_fc))
 
     @PP
     def both() -> Bool:
         data = industry_data()
-        return pump(data) & pump(data)
+        return injection_line(data) & injection_line(data)
 
     assert industry_data.output_types() == (Probability, Rate)
-    assert pump._input_names() == ("data.fails_to_start", "data.fails_to_run")
+    assert injection_line._input_names() == ("data.mov_fto", "data.aov_fc")
     draws = [op.callee for b in both.program().bodies if isinstance(b, PPBody)
              for op in b.ops if isinstance(op.callee, Draw)]
     assert draws == [Draw(Beta(2.48, 7220)), Draw(Gamma(1.26, 7.17e6))]
