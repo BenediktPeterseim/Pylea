@@ -73,7 +73,7 @@ def test_a_query_of_an_undecorated_function_names_the_missing_decorator(query):
     def coin() -> Bool:
         return flip(0.5)
 
-    with pytest.raises(TypeError, match="coin is a function not decorated with @DPP"):
+    with pytest.raises(TypeError, match="coin is a function not decorated with @DPP or @PP"):
         query(coin)  # type: ignore[arg-type]
 
 

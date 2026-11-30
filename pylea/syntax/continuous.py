@@ -288,10 +288,15 @@ class Real(Continuous):
                                  f"got a variable of range [{value.range[0]}, "
                                  f"{value.range[1]}]")
             return value
-        if isinstance(value, Variable):
+        if isinstance(value, Variable) or is_bool(value) or not isinstance(value,
+                                                                           numbers.Real):
             raise TypeError(f"{what} must be a {cls.__name__}; got a "
                             f"{type(value).__name__}")
-        return cls.const(value)
+        low, high = cls._bounds
+        if not (math.isfinite(float(value)) and low <= float(value) <= high):
+            raise ValueError(f"{what} must be a {cls.__name__}, within [{low}, {high}]; "
+                             f"got {value!r}")
+        return cls.const(float(value))
 
     def _constants(self, value, what: str) -> tuple[Constant]:
         """The op computing this variable set to the number `value`.  Raises `TypeError`

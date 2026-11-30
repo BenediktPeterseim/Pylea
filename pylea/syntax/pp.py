@@ -137,19 +137,20 @@ class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 raise TypeError(f"{self.name()!r} has a continuous input or output "
                                 f"({', '.join(continuous)}), which no DPP has; elimination "
                                 "needs a PP whose inputs and outputs are discrete")
-            assembly = self._assembled()
-
-            def describe(body: int, op: int) -> str:
-                written = assembly.op_names.get(body, {}).get(op, f"step {op + 1}")
-                where = assembly.body_names.get(body, self.name())
-                return f"{written} in {where!r}"
-
-            program = eliminated_program(self.program(), describe)
+            program = eliminated_program(self.program(), self._describe)
             self.__eliminated = DPP._from_program(
                 program, self.input_types(), self.output_types(), self.name(),
                 self.parameter_names(), self._output_names(), self._parameter_shapes(),
                 self._output_shapes())
         return self.__eliminated
+
+    def _describe(self, body: int, op: int) -> str:
+        """What a message of elimination calls the step at `op` of `body` of this PP's
+        program: the name it was recorded under, and the definition it is in."""
+        assembly = self._assembled()
+        written = assembly.op_names.get(body, {}).get(op, f"step {op + 1}")
+        where = assembly.body_names.get(body, self.name())
+        return f"{written} in {where!r}"
 
     def compiled(self, **kwargs):
         """`compiled` of the eliminated DPP (`eliminated`)."""

@@ -74,11 +74,11 @@ MAX_OUTPUT_BITS = 20
 
 
 def query_target(f, what: str, *, outputs: tuple | None = None, output_kind: str = ""):
-    """`f`, checked to be a DPP that query `what` can answer.
+    """`f`, checked to be a DPP or a PP that query `what` can answer.
 
-    Raises `TypeError` for anything that is not a DPP, naming what to do instead, and
-    `ValueError` for a DPP whose output types are not `outputs`, where that is given;
-    `output_kind` describes them in the message.
+    Raises `TypeError` for anything else, naming what to do instead, and `ValueError` for
+    one whose output types are not `outputs`, where that is given; `output_kind`
+    describes them in the message.
 
         >>> from pylea import DPP, Bool, flip
         >>> def coin() -> Bool:
@@ -86,19 +86,19 @@ def query_target(f, what: str, *, outputs: tuple | None = None, output_kind: str
         >>> query_target(coin, "prob")
         Traceback (most recent call last):
           ...
-        TypeError: prob needs a DPP; coin is a function not decorated with @DPP.  Decorate it with @DPP.
+        TypeError: prob needs a DPP or a PP; coin is a function not decorated with @DPP or @PP.  Decorate it with one of them.
     """
-    from pylea.syntax.dpp import DPP
+    from pylea.syntax.traced import Traced
     from pylea.semantics.likelihood_table import LikelihoodTable
 
-    if not isinstance(f, DPP):
+    if not isinstance(f, Traced):
         if isinstance(f, LikelihoodTable):
-            raise TypeError(f"{what} needs a DPP; got a LikelihoodTable.  Call the table "
-                            "inside a DPP and query that DPP.")
+            raise TypeError(f"{what} needs a DPP or a PP; got a LikelihoodTable.  Call the "
+                            "table inside a DPP and query that DPP.")
         if callable(f) and hasattr(f, "__name__"):
-            raise TypeError(f"{what} needs a DPP; {f.__name__} is a function not "
-                            "decorated with @DPP.  Decorate it with @DPP.")
-        raise TypeError(f"{what} needs a DPP; got {f!r} ({type(f).__name__})")
+            raise TypeError(f"{what} needs a DPP or a PP; {f.__name__} is a function not "
+                            "decorated with @DPP or @PP.  Decorate it with one of them.")
+        raise TypeError(f"{what} needs a DPP or a PP; got {f!r} ({type(f).__name__})")
     takes, gives = f.input_types(), f.output_types()
     if outputs is not None and gives != outputs:
         raise ValueError(
@@ -109,7 +109,8 @@ def query_target(f, what: str, *, outputs: tuple | None = None, output_kind: str
 
 def at_values(f, values: tuple, what: str):
     """The DPP without inputs whose queries are those of `f` at `values`, one value per
-    input of `f`; `f` itself where it has no inputs.
+    parameter of `f`; `f` itself where it is a DPP without inputs.  For a PP, the DPP of
+    the same semantics, `pylea.syntax.pp.PP.eliminated`.
 
     The result calls `f` with the values, each becoming a constant of its input's type,
     as an argument of a call does.  It is made once per DPP and tuple of values, so that
@@ -130,7 +131,8 @@ def at_values(f, values: tuple, what: str):
     among them, since a query is made of a DPP rather than inside one; a value its input's
     type cannot hold raises `ValueError`, as an argument of a call does.
     """
-    from pylea.syntax.variable import Variable
+    from pylea.syntax.dpp import DPP
+    from pylea.syntax.variable import Continuous, Variable
 
     declared = f._parameter_shapes()
     if len(values) != len(declared):
@@ -143,12 +145,15 @@ def at_values(f, values: tuple, what: str):
             f"{f' ({inputs})' if inputs else ''}, so the query needs {len(declared)} "
             f"value{'' if len(declared) == 1 else 's'} after the DPP; got {len(values)}")
     for i, value in enumerate(f._flat_arguments(values, what)):
-        if isinstance(value, Variable):
+        if isinstance(value, (Variable, Continuous)):
             raise TypeError(
                 f"{what}: value {i + 1} for {f.name()!r} is a variable of the DPP "
                 f"{value.to_be_used_within().name()!r}; a query takes a value for each "
                 f"input, such as True or an element of an Enum")
-    return f._at(values) if values else f
+    fixed = f._at(values) if values else f
+    # A PP is queried through the DPP of the same semantics, so that every engine and every
+    # contract of a query of a DPP holds for it.
+    return fixed if isinstance(fixed, DPP) else fixed.eliminated()
 
 
 def _types_in_words(types: tuple) -> str:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pylea.semantics.likelihood_table import normalised_distribution
 from pylea.syntax.dpp import DPP
@@ -13,8 +13,11 @@ from pylea.syntax.method import (ExactTable, MAX_OUTPUT_BITS, at_values, query_t
                                  report_missed_target, resolve,
                                  table_query)
 
+if TYPE_CHECKING:
+    from pylea.syntax.pp import PP
 
-def probability_mass_function(f: DPP, *values, rel_err: float | None = None,
+
+def probability_mass_function(f: DPP | PP, *values, rel_err: float | None = None,
                               floor: float | None = None, confidence: float | None = None,
                               max_time: float | None = None, method: str | None = None,
                               seed: int | None = None, strict: bool = False,

@@ -168,6 +168,19 @@ class UnconvertibleCallee(TypeError):
     """Raised for a callee that is neither a definition nor carries `prim` or `source`."""
 
 
+def _value_key(t, value) -> object:
+    """What tells `value`, given for an input of type `t`, from other values: the bit
+    pattern it encodes to for a discrete type, the number or the point for a continuous
+    one.  Raises `TypeError` or `ValueError` for a value the type does not hold."""
+    if isinstance(t, type) and issubclass(t, Continuous):
+        if isinstance(value, dict):
+            return tuple(sorted((repr(k), float(v)) for k, v in value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(float(v) for v in value)
+        return float(value)
+    return t.encoding()(value).to_bits()
+
+
 def _accepted(value, t, what: str):
     """`value` where a variable of type `t` is expected: by `as_variable` for a discrete
     type, by the type itself for a continuous one."""
@@ -566,6 +579,8 @@ class Traced(ABC):
         # For a definition made by a transformation, how each transformation since the
         # definition traced from a function moved its variables, in order.
         self.__moves: tuple = ()
+        # This definition with its inputs fixed, per tuple of values, made by `_at`.
+        self.__at: dict = {}
 
     def _complete(self, inputs: tuple[Variable, ...], outputs: tuple[Variable, ...],
                   recording: _Recording) -> None:
@@ -794,6 +809,35 @@ class Traced(ABC):
         return builder.emit(callee, args)
 
     # -- the program, its labels and its listing ------------------------------------
+
+    def _at(self, values: tuple) -> Self:
+        """This definition with its inputs fixed to `values`, one per parameter, as one of
+        the same kind without inputs calling it with them, made once per tuple of values:
+        the bit patterns a discrete value encodes to, and a continuous value itself.
+
+        A value its input does not accept, such as ``1`` for a `Bool`, encodes to no bit
+        pattern, so it is never taken for an accepted one queried before, and raises
+        `ValueError` or `TypeError` as an argument of a call does.
+        """
+        try:
+            flat = self._flat_arguments(values, self.name())
+            key: tuple | None = tuple(_value_key(t, v)
+                                      for t, v in zip(self.input_types(), flat))
+        except (TypeError, ValueError):
+            key = None                          # refused below, by the call
+        hit = None if key is None else self.__at.get(key)
+        if hit is None:
+            # A subclass, DPP or PP, is callable and made from a function.
+            called: Any = self
+            kind: Any = type(self)
+
+            def fixed():
+                return called(*values)
+
+            hit = kind(fixed, name=f"{self.name()}({', '.join(map(repr, values))})")
+            if key is not None:
+                self.__at[key] = hit
+        return hit
 
     def _is_traced(self) -> bool:
         """Whether this definition was traced from a function, rather than made from a

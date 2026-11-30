@@ -35,15 +35,18 @@ import math
 import time
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Iterator, NamedTuple
+from typing import TYPE_CHECKING, Iterator, NamedTuple
 
 import numpy as np
 
 from pylea.ir.body import BodyBuilder
 from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program
-from pylea.ir.transform import Target, rewritten
+from pylea.ir.transform import Target
 from pylea.syntax.dpp import DPP, Bool
+
+if TYPE_CHECKING:
+    from pylea.syntax.pp import PP
 from pylea.syntax.estimate import Estimate
 from pylea.syntax.method import query_target, resolve
 
@@ -96,7 +99,7 @@ class ImportanceTable(Mapping[str, Importance]):
         return "\n".join(lines + [line(row) for row in rows])
 
 
-def importance(f: DPP, *names: str, method: str | None = None,
+def importance(f: "DPP | PP", *names: str, method: str | None = None,
                rel_err: float | None = None, confidence: float | None = None,
                max_time: float | None = None, seed: int | None = None,
                strict: bool = False, **kwargs) -> ImportanceTable:
@@ -157,9 +160,9 @@ def importance(f: DPP, *names: str, method: str | None = None,
     """
     query_target(f, "importance", outputs=(Bool,), output_kind="one Bool output")
     if f.input_types():
-        raise ValueError(f"importance needs a DPP without inputs; {f.name()!r} takes "
-                         f"{len(f.input_types())}.  Measure a DPP calling it with values "
-                         "for them.")
+        raise ValueError(f"importance needs a {type(f).__name__} without inputs; "
+                         f"{f.name()!r} takes {len(f.input_types())}.  Measure a "
+                         f"{type(f).__name__} calling it with values for them.")
     names = tuple(names) if names else _own_bool_names(f)
     if not names:
         raise ValueError(f"{f.name()} has no Bool variable with a name in its own "
@@ -176,7 +179,7 @@ def importance(f: DPP, *names: str, method: str | None = None,
         from pylea.compile.lower import ExactInferenceInfeasible
 
         started = time.perf_counter()
-        split = _split_program(f.program(), [Target(x.path, x.wires) for x in found])
+        split = _split_program(f, [Target(x.path, x.wires) for x in found])
         try:
             if contract.max_time is None:
                 parts = exact_parts(split, len(names), f.is_discardable, kwargs, f.name())
@@ -193,7 +196,7 @@ def importance(f: DPP, *names: str, method: str | None = None,
     return _by_separate_queries(f, names, contract, kwargs)
 
 
-def _own_bool_names(f: DPP) -> tuple[str, ...]:
+def _own_bool_names(f: "DPP | PP") -> tuple[str, ...]:
     """The first name of each `Bool` variable with a name in `f`'s own definition that a
     step made, in the order of the steps making them."""
     main = f.program().main
@@ -207,14 +210,18 @@ def _own_bool_names(f: DPP) -> tuple[str, ...]:
     return tuple(name for _, name in sorted(first.values(), key=lambda pair: pair[0]))
 
 
-def _split_program(program: Program, targets: list[Target]) -> Program:
-    """`program` with each variable of `targets` read from a new input and the value it
-    computes returned as a new output."""
-    opened, _ = rewritten(program, targets, "open")
+def _split_program(f, targets: list[Target]) -> Program:
+    """The program of `f` with each variable of `targets` read from a new input and the
+    value it computes returned as a new output; for a PP, the DPP program it is
+    eliminated into (`pylea.pp.eliminate`), whose interface is discrete."""
+    opened, _ = f._rewritten(f._assembled().program, targets, "open", ())
     # Opening inserts no step, so the paths hold, and the wires it replaced, which the
     # defining steps still compute, are what is returned.
-    split, _ = rewritten(opened, targets, "expose")
-    return split
+    split, _ = f._rewritten(opened, targets, "expose", ())
+    if isinstance(split, Program):
+        return split
+    from pylea.pp.eliminate import eliminated_program
+    return eliminated_program(split, f._describe)
 
 
 def _closing_program(split: Program, n: int) -> Program:
@@ -359,7 +366,7 @@ def _exp(x: float) -> float:
     return math.inf if x > 709.0 else math.exp(x)
 
 
-def _by_separate_queries(f: DPP, names: tuple[str, ...], contract,
+def _by_separate_queries(f: "DPP | PP", names: tuple[str, ...], contract,
                          compile_kwargs: dict) -> ImportanceTable:
     """The measures from separate queries of `f` and of `f` with each variable set, each
     at the confidence that makes all intervals hold at `contract.confidence` together."""

@@ -295,12 +295,10 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
 
     def _new_caches(self) -> None:
         """Nothing, having set the caches of a new DPP: its compiled forms, its simplified
-        form, whether it is discardable, and itself at constant inputs."""
+        form and whether it is discardable."""
         self.__compiled: dict = {}
         self.__simplified: DPP | None = None
         self.__is_discardable: bool | None = None
-        # This DPP with its inputs fixed, per tuple of values, made by `_at`.
-        self.__at: dict = {}
 
     _accepted_types = "a subclass of Variable"
 
@@ -608,30 +606,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 self.name(), self.parameter_names(), self._output_names(),
                 self._parameter_shapes(), self._output_shapes())
         return self.__simplified
-
-    def _at(self: DPP, values: tuple) -> DPP:
-        """This DPP with its inputs fixed to `values`, as a DPP without inputs calling it
-        with them, made once per tuple of bit patterns the values encode to.
-
-        A value its input does not accept, such as ``1`` for a `Bool`, encodes to no bit
-        pattern, so it is never taken for an accepted one queried before, and raises
-        `ValueError` or `TypeError` as an argument of a call does.
-        """
-        try:
-            flat = self._flat_arguments(values, self.name())
-            key: tuple | None = tuple(t.encoding()(v).to_bits()
-                                      for t, v in zip(self.input_types(), flat))
-        except (TypeError, ValueError):
-            key = None                          # refused below, by the call
-        hit = None if key is None else self.__at.get(key)
-        if hit is None:
-            def fixed():
-                return self(*values)
-
-            hit = DPP(fixed, name=f"{self.name()}({', '.join(map(repr, values))})")
-            if key is not None:
-                self.__at[key] = hit
-        return hit
 
     def diagram(self: DPP, **kwargs):
         """The diagram of this DPP's main definition, as a `pylea.draw.Diagram`.

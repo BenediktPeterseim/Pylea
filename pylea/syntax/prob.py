@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 
 from pylea.semantics.likelihood_table import normalised_distribution
@@ -9,8 +11,11 @@ from pylea.syntax.dpp import Bool, DPP
 from pylea.syntax.estimate import Estimate
 from pylea.syntax.method import at_values, query_target, resolve, scalar_query
 
+if TYPE_CHECKING:
+    from pylea.syntax.pp import PP
 
-def prob(e: DPP, *values, rel_err: float | None = None, floor: float | None = None,
+
+def prob(e: DPP | PP, *values, rel_err: float | None = None, floor: float | None = None,
          confidence: float | None = None, max_time: float | None = None,
          method: str | None = None, seed: int | None = None, strict: bool = False,
          **kwargs) -> Estimate:

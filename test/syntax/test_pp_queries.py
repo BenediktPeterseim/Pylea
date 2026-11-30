@@ -1,0 +1,118 @@
+"""Queries of PPs: `prob`, `probability_mass_function`, `expectation` and `importance`,
+through the DPP of the same semantics, under every method."""
+import math
+from typing import NamedTuple
+
+import pytest
+
+from pylea import (PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
+                   Rate, UInt, at_least, count, exp, expectation, flip, importance,
+                   observe, prob, probability_mass_function)
+
+
+class Party(Enum):
+    elements = ("con", "lab", "lib")
+
+
+@PP
+def two_of_three() -> Bool:
+    theta = Probability.beta(2, 98)
+    return at_least(2, [flip(theta) for _ in range(3)])
+
+
+def test_prob_of_a_pp_equals_prob_of_its_eliminated_dpp():
+    assert float(prob(two_of_three)) == float(prob(two_of_three.eliminated()))
+    assert float(prob(two_of_three, method="exact")) == pytest.approx(0.0017355853232382,
+                                                                       rel=1e-13)
+
+
+def test_a_shared_parameter_raises_the_probability_above_the_plug_in_value():
+    @PP
+    def plug_in() -> Bool:
+        return at_least(2, [flip(0.02) for _ in range(3)])
+
+    assert float(prob(plug_in)) == pytest.approx(0.001184, rel=1e-12)
+    assert float(prob(two_of_three)) > 1.46 * float(prob(plug_in))
+
+
+def test_prob_at_parameter_values_equals_the_dpp_with_those_numbers():
+    class Data(NamedTuple):
+        fails_to_start: Probability
+        fails_to_run: Rate
+
+    @PP
+    def pump(data: Data, power: Bool) -> Bool:
+        return flip(data.fails_to_start) | flip(1 - exp(-24 * data.fails_to_run)) | power
+
+    values = Data._make((0.01, 1e-3))
+    expected = 1 - 0.99 * math.exp(-0.024)
+    assert float(prob(pump, values, False)) == pytest.approx(expected, rel=1e-13)
+    assert float(prob(pump, values, True)) == 1.0
+    with pytest.raises(ValueError, match=r"argument 1 \(data.fails_to_start\) must be a "
+                                         r"Probability, within \[0.0, 1.0\]; got 1.5"):
+        prob(pump, Data._make((1.5, 1e-3)), False)
+
+
+def test_probability_mass_function_and_expectation_of_a_pp():
+    class Count(UInt):
+        width = 2
+
+    @PP
+    def vote() -> Party:
+        w = Probabilities.dirichlet(Party, [2.0, 1.0, 1.0])
+        observe(Party.random(w) == "con")
+        return Party.random(w)
+
+    pmf = probability_mass_function(vote)
+    assert pmf["con"] == pytest.approx(3 / 5, rel=1e-13)
+    assert pmf["lab"] == pytest.approx(1 / 5, rel=1e-13)
+
+    @PP
+    def failures() -> Count:
+        theta = Probability.beta(1, 3)
+        return count([flip(theta) for _ in range(3)], data_type=Count)
+
+    assert float(expectation(failures)) == pytest.approx(3 * 0.25, rel=1e-13)
+
+
+def test_a_coin_flip_outside_the_rules_raises_under_every_method():
+    @PP
+    def through_exp() -> Bool:
+        return flip(exp(-Probability.beta(2, 3)))
+
+    for method in ("exact", "smc", None):
+        with pytest.raises(ExactInferenceInfeasible, match="exp of a parameter"):
+            prob(through_exp, method=method)
+
+
+@pytest.mark.slow
+def test_sampled_prob_of_a_pp_contains_the_exact_value():
+    exact = float(prob(two_of_three, method="exact"))
+    misses = 0
+    for seed in range(20):
+        p = prob(two_of_three, method="smc", rel_err=0.1, seed=seed)
+        misses += not p.low <= exact <= p.high
+    assert misses <= 3
+
+
+def test_importance_of_a_pp_equals_separate_do_queries():
+    @PP
+    def cooling_fails() -> Bool:
+        q = Probability.beta(2, 198)            # shared by both pumps' motors
+        power = flip(0.001)
+        pump_a = flip(q) | power
+        pump_b = flip(q) | power
+        sensors = [flip(0.02) for _ in range(3)]
+        return (pump_a & pump_b) | (sensors[0] & sensors[1])
+
+    table = importance(cooling_fails)
+    assert list(table) == ["power", "pump_a", "pump_b", "sensors[0]", "sensors[1]",
+                           "sensors[2]"]
+    for name in table:
+        k1 = float(prob(cooling_fails.do({name: True})))
+        k0 = float(prob(cooling_fails.do({name: False})))
+        assert table[name].if_true == pytest.approx(k1, rel=1e-12)
+        assert table[name].if_false == pytest.approx(k0, rel=1e-12)
+    sampled = importance(cooling_fails, "pump_a", method="smc", rel_err=0.2, seed=0)
+    assert sampled["pump_a"].if_true.low <= table["pump_a"].if_true <= \
+        sampled["pump_a"].if_true.high

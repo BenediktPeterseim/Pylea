@@ -42,6 +42,8 @@ is large where a rare large value dominates the mean.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import math
 import numbers
 from dataclasses import replace
@@ -54,8 +56,11 @@ from pylea.syntax.estimate import Estimate
 from pylea.syntax.method import (at_values, query_target, refuse_stray_mass,
                                  refuse_wide_output, resolve, scalar_query)
 
+if TYPE_CHECKING:
+    from pylea.syntax.pp import PP
 
-def expectation(f: DPP, *values, rel_err: float | None = None,
+
+def expectation(f: DPP | PP, *values, rel_err: float | None = None,
                 floor: float | None = None, confidence: float | None = None,
                 max_time: float | None = None, method: str | None = None,
                 seed: int | None = None, strict: bool = False, **kwargs) -> Estimate:
