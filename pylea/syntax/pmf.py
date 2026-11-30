@@ -2,26 +2,43 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 from pylea.semantics.likelihood_table import normalised_distribution
 from pylea.syntax.dpp import DPP
 from pylea.syntax.enum import Enum
 from pylea.syntax.estimate import Estimate
+from pylea.syntax.traced import active_definition
+from pylea.syntax.variable import Continuous, Variable
 from pylea.syntax.method import (ExactTable, MAX_OUTPUT_BITS, at_values, query_target,
                                  refuse_stray_mass, refuse_wide_output,
                                  report_missed_target, resolve,
                                  table_query)
 
 if TYPE_CHECKING:
+    from pylea.syntax.continuous import Probabilities
     from pylea.syntax.pp import PP
 
 
+# A variable among the values makes the call a term of the definition being traced,
+# since a query raises for one; the second overload, a query, takes any values.
+@overload
+def probability_mass_function(  # pyright: ignore[reportOverlappingOverload]
+    f: DPP | PP, first: Variable | Continuous, /, *values: object,
+    rel_err: float | None = None, floor: float | None = None,
+    confidence: float | None = None, max_time: float | None = None,
+    method: str | None = None, seed: int | None = None, strict: bool = False,
+    **kwargs) -> Probabilities: ...
+@overload
+def probability_mass_function(f: DPP | PP, *values: object, rel_err: float | None = None,
+    floor: float | None = None, confidence: float | None = None,
+    max_time: float | None = None, method: str | None = None, seed: int | None = None,
+    strict: bool = False, **kwargs) -> dict[Any, Estimate]: ...
 def probability_mass_function(f: DPP | PP, *values, rel_err: float | None = None,
                               floor: float | None = None, confidence: float | None = None,
                               max_time: float | None = None, method: str | None = None,
                               seed: int | None = None, strict: bool = False,
-                              **kwargs) -> dict[Any, Estimate]:
+                              **kwargs) -> dict[Any, Estimate] | Probabilities:
     """Each element of `f`'s output type mapped to its posterior probability, at the input
     values `values` where `f` has inputs.
 
@@ -59,6 +76,12 @@ def probability_mass_function(f: DPP | PP, *values, rel_err: float | None = None
     entry being certified separately, and under ``"auto"`` the cost comparison between
     the engines prices it so.
     """
+    if active_definition() is not None:
+        from pylea.syntax.continuous import recorded_term
+
+        return recorded_term("probability_mass_function", f, values, dict(
+            rel_err=rel_err, floor=floor, confidence=confidence, max_time=max_time,
+            method=method, seed=seed, strict=strict, **kwargs))
     query_target(f, "probability_mass_function")
     out = f.output_types()
     if len(out) != 1 or not (isinstance(out[0], type) and issubclass(out[0], Enum)):

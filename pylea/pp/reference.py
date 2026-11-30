@@ -4,6 +4,8 @@ Fixing every draw of a PP to a number leaves a DPP: each coin flip and categoric
 reading a parameter becomes one with the probabilities its argument has at those numbers.
 `fixed` builds that DPP as a `pylea.ir.program.Program`, with every call of a PP body
 spliced in, so that each call draws its own parameters, and every call of a DPP body kept;
+a term (`pylea.pp.ir.Term`) becomes its value at the numbers it reads
+(`pylea.pp.terms.exact_value`), its program's own draws being integrated;
 `semantics_at` enumerates it with `pylea.ir.reference.semantics`.  `parameters` lists the
 priors of the draws in the order `fixed` takes their values: the order in which a walk of
 the main body meets them, entering each call of a PP body where it stands.
@@ -37,9 +39,11 @@ from pylea.ir.body import Body, BodyBuilder, Op
 from pylea.ir.prim import Prim
 from pylea.ir.program import Program
 from pylea.ir.reference import semantics
+from pylea.ir.prim import Tag
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
-                         PPBody, PPProgram, Scalar, Simplex, kinds_of)
+                         PPBody, PPProgram, Scalar, Simplex, Term, kinds_of)
 from pylea.pp.priors import Prior
+from pylea.pp.terms import exact_value
 
 
 def parameters(prog: PPProgram) -> list[Prior]:
@@ -82,6 +86,7 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
             for op in b.ops)))
     builder = BodyBuilder(table)
     given: Iterator = iter(values)
+    known: dict[int, int] = {}                  # the wires holding a constant bit
     count = len(parameters(prog))
     if len(values) != count:
         raise ValueError(f"fixed: the PP has {count} draws; got {len(values)} values")
@@ -93,11 +98,35 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
         if isinstance(body, Body):
             outs = builder.emit(dpp_index[i], tuple(env[w] for w in body.inputs))
             return list(outs)
+        kinds = kinds_of(body)
         for op in body.ops:
             args: list[Any] = [env[w] for w in op.args]
             callee = op.callee
             if isinstance(callee, Prim):
                 results: Sequence[Any] = builder.emit(callee, args)
+                if callee.tag is Tag.CONST:
+                    value, n = callee.params
+                    known.update((w, (value >> (n - 1 - i)) & 1)
+                                 for i, w in enumerate(results))
+            elif isinstance(callee, Term):
+                raws = []
+                for w, a in zip(op.args, args):
+                    if isinstance(kinds[w], int):
+                        if a not in known:
+                            raise ValueError("fixed: a term whose discrete argument is not "
+                                             "a constant")
+                        raws.append(known[a])
+                    else:
+                        raws.append(tuple(map(float, a)) if isinstance(a, np.ndarray)
+                                    else float(a))
+                value = exact_value(prog, callee, raws)
+                if value is None:               # the run has weight 0
+                    (one,) = builder.emit(Prim.const(1, 1), ())
+                    builder.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,))
+                    value = (tuple(1.0 / len(callee.patterns) for _ in callee.patterns)
+                             if callee.kind == "probability_mass_function"
+                             else min(callee.values))
+                results = [np.array(value) if isinstance(value, tuple) else value]
             elif isinstance(callee, int):
                 callee_body = prog.bodies[callee]
                 results = run(callee, dict(zip(callee_body.inputs, args)))

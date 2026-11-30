@@ -353,9 +353,12 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
         elif isinstance(op.callee, Prim):
             kind, label = _prim_glyph(op.callee, display_name(op_names.get(j, "")))
         elif not isinstance(op.callee, int):
-            # A continuous operation of a PP, labelled as the listing writes it.
+            # A continuous operation of a PP, labelled as the listing writes it; a term by
+            # its kind and the name of its program.
             kind = GlyphKind.BOX
-            label = display_name(op_names.get(j) or type(op.callee).__name__.lower())
+            label = op_names.get(j) or type(op.callee).__name__.lower()
+            term = getattr(op.callee, "kind", None)
+            label = display_name(f"{term}({label})" if term else label)
         else:
             kind = GlyphKind.CALL
             label = display_name(op_names.get(j)

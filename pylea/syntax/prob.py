@@ -2,23 +2,40 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
 import numpy as np
 
 from pylea.semantics.likelihood_table import normalised_distribution
 from pylea.syntax.dpp import Bool, DPP
 from pylea.syntax.estimate import Estimate
+from pylea.syntax.traced import active_definition
+from pylea.syntax.variable import Continuous, Variable
 from pylea.syntax.method import at_values, query_target, resolve, scalar_query
 
 if TYPE_CHECKING:
+    from pylea.syntax.continuous import Probability
     from pylea.syntax.pp import PP
 
 
+# A variable among the values makes the call a term of the definition being traced,
+# since a query raises for one; the second overload, a query, takes any values.
+@overload
+def prob(  # pyright: ignore[reportOverlappingOverload]
+    e: DPP | PP, first: Variable | Continuous, /, *values: object,
+    rel_err: float | None = None, floor: float | None = None,
+    confidence: float | None = None, max_time: float | None = None,
+    method: str | None = None, seed: int | None = None, strict: bool = False,
+    **kwargs) -> Probability: ...
+@overload
+def prob(e: DPP | PP, *values: object, rel_err: float | None = None,
+    floor: float | None = None, confidence: float | None = None,
+    max_time: float | None = None, method: str | None = None, seed: int | None = None,
+    strict: bool = False, **kwargs) -> Estimate: ...
 def prob(e: DPP | PP, *values, rel_err: float | None = None, floor: float | None = None,
          confidence: float | None = None, max_time: float | None = None,
          method: str | None = None, seed: int | None = None, strict: bool = False,
-         **kwargs) -> Estimate:
+         **kwargs) -> Estimate | Probability:
     """The probability that the event `e` is true, at the input values `values` where `e`
     has inputs.
 
@@ -107,6 +124,12 @@ def prob(e: DPP | PP, *values, rel_err: float | None = None, floor: float | None
     certificate may come from either engine, whichever answered first, which depends on
     timing.
     """
+    if active_definition() is not None:
+        from pylea.syntax.continuous import recorded_term
+
+        return recorded_term("prob", e, values, dict(
+            rel_err=rel_err, floor=floor, confidence=confidence, max_time=max_time,
+            method=method, seed=seed, strict=strict, **kwargs))
     query_target(e, "prob", outputs=(Bool,), output_kind="one Bool output")
     e = at_values(e, values, "prob")
     contract = resolve(method, rel_err, kwargs, floor=floor, confidence=confidence,

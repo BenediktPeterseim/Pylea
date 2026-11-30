@@ -42,7 +42,7 @@ is large where a rare large value dominates the mean.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
 import math
 import numbers
@@ -53,17 +53,34 @@ import numpy as np
 from pylea.semantics.likelihood_table import normalised_distribution
 from pylea.syntax.dpp import DPP
 from pylea.syntax.estimate import Estimate
+from pylea.syntax.traced import active_definition
+from pylea.syntax.variable import Continuous, Variable
 from pylea.syntax.method import (at_values, query_target, refuse_stray_mass,
                                  refuse_wide_output, resolve, scalar_query)
 
 if TYPE_CHECKING:
+    from pylea.syntax.continuous import Real
     from pylea.syntax.pp import PP
 
 
+# A variable among the values makes the call a term of the definition being traced,
+# since a query raises for one; the second overload, a query, takes any values.
+@overload
+def expectation(  # pyright: ignore[reportOverlappingOverload]
+    f: DPP | PP, first: Variable | Continuous, /, *values: object,
+    rel_err: float | None = None, floor: float | None = None,
+    confidence: float | None = None, max_time: float | None = None,
+    method: str | None = None, seed: int | None = None, strict: bool = False,
+    **kwargs) -> Real: ...
+@overload
+def expectation(f: DPP | PP, *values: object, rel_err: float | None = None,
+    floor: float | None = None, confidence: float | None = None,
+    max_time: float | None = None, method: str | None = None, seed: int | None = None,
+    strict: bool = False, **kwargs) -> Estimate: ...
 def expectation(f: DPP | PP, *values, rel_err: float | None = None,
                 floor: float | None = None, confidence: float | None = None,
                 max_time: float | None = None, method: str | None = None,
-                seed: int | None = None, strict: bool = False, **kwargs) -> Estimate:
+                seed: int | None = None, strict: bool = False, **kwargs) -> Estimate | Real:
     """The mean of `f`'s single output, at the input values `values` where `f` has inputs.
 
     `f` must be a DPP, or `TypeError` is raised, with one output whose values are finite
@@ -108,6 +125,12 @@ def expectation(f: DPP | PP, *values, rel_err: float | None = None,
     enough never to be sampled can go undetected there.  Raises `ZeroDivisionError`
     where the acceptance probability is zero.
     """
+    if active_definition() is not None:
+        from pylea.syntax.continuous import recorded_term
+
+        return recorded_term("expectation", f, values, dict(
+            rel_err=rel_err, floor=floor, confidence=confidence, max_time=max_time,
+            method=method, seed=seed, strict=strict, **kwargs))
     query_target(f, "expectation")
     if len(f.output_types()) != 1:
         raise ValueError("expectation needs a DPP with a single output; "

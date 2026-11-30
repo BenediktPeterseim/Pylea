@@ -673,11 +673,12 @@ class Traced(ABC):
                 f, f._flat_arguments(args, _shown(f)), calls_a_definition=True))
         return definition._record(f, args, calls_a_definition=False)
 
-    def _record(self, f, args: tuple, calls_a_definition: bool
+    def _record(self, f, args: tuple, calls_a_definition: bool, ranges_of: Traced | None = None
                 ) -> tuple[Variable, ...] | Variable | None:
         """The output variables of a call of `f`, which is now recorded as a step of this
         definition.  `calls_a_definition` says whether `f` is a definition, as opposed to a
-        primitive or a table.
+        primitive or a table.  `ranges_of` is a definition whose inputs the arguments must
+        lie within, as those of a call of a definition must; a term gives its program.
 
         A single variable where `f` has one output, a tuple where it has several, and
         `None` where it has none.  Each argument goes through
@@ -699,8 +700,8 @@ class Traced(ABC):
             _accepted(arg, t, f"{shown}: argument {i + 1}"
                       + (f" ({names[i]})" if i < len(names) else ""))
             for i, (arg, t) in enumerate(zip(args, declared)))
-        if calls_a_definition:
-            _within_ranges(f, args, shown)
+        if calls_a_definition or ranges_of is not None:
+            _within_ranges(f if ranges_of is None else ranges_of, args, shown)
         for i, arg in enumerate(args):
             owner = arg.to_be_used_within()
             if owner is not self:
@@ -744,6 +745,17 @@ class Traced(ABC):
         elif len(outputs) == 1:
             return outputs[0]
         return None
+
+    def _record_term(self, f: Traced, args: tuple, operation_at: Callable[[int], Any]):
+        """The result of a term of the program `f` at `args`, which is now recorded as a step
+        of this definition: `f` gets a slot of the table of callees, as a call of it does,
+        and ``operation_at(slot)`` is the operation recorded, which names that slot.  The
+        arguments are checked as those of a call of `f` are; names do not enter the step,
+        which is no call."""
+        self._check_callee(f)
+        slot = self._named(self._slot(f), f.name())
+        flat = f._flat_arguments(args, _shown(f))
+        return self._record(operation_at(slot), flat, calls_a_definition=False, ranges_of=f)
 
     def _resolve(self, f, calls_a_definition: bool) -> _Prim | int:
         """`f` as a primitive, or as a slot of this definition's table of callees.

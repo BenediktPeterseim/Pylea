@@ -19,10 +19,16 @@ wires as in a `Body`, another body by index, or one of the continuous operations
     Flip()                          (p,)          -> (b,)        a coin flip of probability p
     Categorical(patterns, out_bits) (w,)          -> (b, ...)    a draw of element i with
                                                                  probability w[i]
+    Term(kind, body, ...)           (x, ...)      -> (y,)        prob, probability mass
+                                                                 function or expectation of
+                                                                 the program `body` at x
 
 `Flip` and `Categorical` are the discrete primitives whose probabilities are continuous
 arguments: they turn a parameter into discrete variables.  `Compare` and a `Map` into
-discrete wires are functions from continuous values to discrete ones.  A `PPProgram` holds PP bodies
+discrete wires are functions from continuous values to discrete ones.  A `Term` names
+the body of its program as a call does, so `PPBody.callees` and `PPBody.with_callees`
+include it, but it is not a call: its value is the normalised semantics of that program,
+a deterministic function of the arguments, and no names enter it.  A `PPProgram` holds PP bodies
 and, for the DPPs a PP calls, their `Body`s unchanged; a `Body` calls only `Body`s.
 Elimination (`pylea.pp.eliminate`) turns a `PPProgram` into a
 `pylea.ir.program.Program`, so that the DPP pipeline never sees a PP body.
@@ -50,7 +56,7 @@ from __future__ import annotations
 import math
 import operator
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from pylea.ir.body import ArityError, Body
@@ -272,8 +278,69 @@ class Categorical:
         return f"{label or 'categorical'}({args[0]})"
 
 
-type Continuous = Draw | Constant | Apply | Component | Compare | Map | Flip | Categorical
-_CONTINUOUS = (Draw, Constant, Apply, Component, Compare, Map, Flip, Categorical)
+@dataclass(frozen=True, slots=True)
+class Term:
+    """The normalised semantics of the program whose main body is `body`, at its arguments:
+    for `kind` ``"prob"`` the probability of the output pattern 1, for
+    ``"probability_mass_function"`` the point of the simplex whose component `i` is the
+    probability of the output pattern ``patterns[i]``, and for ``"expectation"`` the mean
+    of ``values[i]`` over the output patterns ``patterns[i]``.  Probability on a pattern
+    outside `patterns` makes the value undefined.
+
+        >>> import numpy as np
+        >>> Term("expectation", 0, (0, 1, 2), (1.0, 2.0, 4.0)).normalised(
+        ...     np.array([[1.0], [1.0], [2.0], [0.0]]))
+        (array([2.75]), array([False]))
+    """
+
+    kind: str
+    body: int
+    patterns: tuple[int, ...]
+    values: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("prob", "probability_mass_function", "expectation"):
+            raise ValueError(f"Term: unknown kind {self.kind!r}")
+        if self.kind == "expectation" and len(self.values) != len(self.patterns):
+            raise ValueError("Term: an expectation needs one value per pattern")
+
+    @property
+    def gives(self) -> Kind:
+        """The kind of its result."""
+        if self.kind == "probability_mass_function":
+            return Simplex(len(self.patterns))
+        return SCALAR
+
+    def normalised(self, table) -> tuple:
+        """The value of the term for each column of `table`, the program's unnormalised
+        semantics at one argument per column, over its output patterns, and whether the
+        column's total is 0, which leaves the value undefined: values as an array of one
+        entry per column, of one row per element for a probability mass function.  Raises
+        `ValueError` where a column puts probability on a pattern outside `patterns`."""
+        import numpy as np
+
+        table = np.asarray(table, dtype=float)
+        total = table.sum(axis=0)
+        zero = total == 0
+        safe = np.where(zero, 1.0, total)
+        if self.kind == "prob":
+            return table[1] / safe, zero
+        stray = np.delete(table, list(self.patterns), axis=0)
+        if stray.size and (stray > 0).any():
+            raise ValueError(f"{self.kind}: the program puts probability on a bit pattern "
+                             "that encodes no value of its output")
+        rows = table[list(self.patterns)] / safe
+        if self.kind == "probability_mass_function":
+            return rows, zero
+        return np.asarray(self.values) @ rows, zero
+
+    def written(self, args: list[str], label: str | None) -> str:
+        return f"{self.kind}({', '.join([label or f'body#{self.body}'] + args)})"
+
+
+type Continuous = (Draw | Constant | Apply | Component | Compare | Map | Flip | Categorical
+                   | Term)
+_CONTINUOUS = (Draw, Constant, Apply, Component, Compare, Map, Flip, Categorical, Term)
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,15 +374,21 @@ class PPBody:
         return len(self.kinds)
 
     def callees(self) -> tuple[int, ...]:
-        """The body indices this body calls, in order, one entry per call site."""
-        return tuple(op.callee for op in self.ops if isinstance(op.callee, int))
+        """The body indices this body calls, in order, one entry per call site, a `Term`
+        counting as a site of the body of its program."""
+        return tuple(op.callee if isinstance(op.callee, int) else op.callee.body
+                     for op in self.ops if isinstance(op.callee, (int, Term)))
 
     def with_callees(self, f) -> PPBody:
-        """This body with each call of body `c` calling body ``f(c)`` instead, as when a
-        table of bodies is renumbered."""
-        return PPBody(self.kinds, self.inputs, self.outputs, tuple(
-            PPOp(f(op.callee), op.args, op.outs) if isinstance(op.callee, int) else op
-            for op in self.ops))
+        """This body with each call of body `c`, and each `Term` of it, naming body ``f(c)``
+        instead, as when a table of bodies is renumbered."""
+        def moved(op: PPOp) -> PPOp:
+            if isinstance(op.callee, int):
+                return PPOp(f(op.callee), op.args, op.outs)
+            if isinstance(op.callee, Term):
+                return PPOp(replace(op.callee, body=f(op.callee.body)), op.args, op.outs)
+            return op
+        return PPBody(self.kinds, self.inputs, self.outputs, tuple(map(moved, self.ops)))
 
 
 def kinds_of(body: PPBody | Body) -> tuple[Kind, ...]:
@@ -356,6 +429,10 @@ def signature(callee: Prim | int | Continuous,
             return (SCALAR,), (1,)
         case Categorical(patterns, out_bits):
             return (Simplex(len(patterns)),), (1,) * out_bits
+        case Term(_, body, _, _):
+            b = bodies[body]
+            kinds = kinds_of(b)
+            return tuple(kinds[w] for w in b.inputs), (callee.gives,)
     raise ArityError(f"{callee!r} is not a primitive, a body or a continuous operation")
 
 
@@ -394,8 +471,9 @@ class PPBodyBuilder:
         takes.
         """
         args = tuple(args)
-        if isinstance(callee, int) and not 0 <= callee < len(self._bodies):
-            raise ArityError(f"body {callee} does not exist; {len(self._bodies)} are "
+        body = callee.body if isinstance(callee, Term) else callee
+        if isinstance(body, int) and not 0 <= body < len(self._bodies):
+            raise ArityError(f"body {body} does not exist; {len(self._bodies)} are "
                              "recorded")
         takes, gives = signature(callee, self._bodies)
         if len(args) != len(takes):
@@ -492,6 +570,8 @@ def validate(prog: PPProgram) -> None:
             elif not isinstance(callee, Prim) and (
                     isinstance(b, Body) or not isinstance(callee, _CONTINUOUS)):
                 raise ValueError(f"body {i}: {callee!r} is not an operation of this body")
+            elif isinstance(callee, Term) and not 0 <= callee.body < n:
+                raise ValueError(f"body {i}: a term of unknown body {callee.body}")
             takes, gives = signature(callee, prog.bodies)
             if len(op.args) != len(takes) or len(op.outs) != len(gives):
                 raise ValueError(f"body {i}: arity mismatch in {op}")

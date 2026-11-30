@@ -30,7 +30,7 @@ import sys
 from typing import Any, Callable
 
 from pylea.ir.prim import Prim
-from pylea.pp.ir import (Categorical, Draw, Flip, PPBodyBuilder, PPProgram,
+from pylea.pp.ir import (Categorical, Draw, Flip, PPBodyBuilder, PPProgram, Term,
                          intern_with_remap as _intern_with_remap)
 from pylea.syntax.dpp import DPP, Bool, ProbabilisticCallable, _is_variable_type
 from pylea.ir.transform import rewritten as _rewritten
@@ -159,19 +159,39 @@ class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
     @property
     def is_deterministic(self) -> bool:
         """Whether this PP draws no randomness: no parameter, no coin flip, no uniform
-        draw and no table other than a function of its inputs."""
+        draw and no table other than a function of its inputs.  A term is a function of
+        its arguments, whatever its program draws."""
         program = self.program()
         return all(op.callee.is_deterministic if isinstance(op.callee, Prim)
                    else isinstance(op.callee, int) or _is_function(op.callee)
-                   for b in program.bodies for op in b.ops)
+                   for i in _called(program, program.root)
+                   for op in program.bodies[i].ops)
 
     @property
     def is_discardable(self) -> bool:
-        """Whether this PP conditions on nothing: no `observe`, and every table it calls
-        sums to 1 in each column."""
+        """Whether this PP conditions on nothing: no `observe`, every table it calls sums
+        to 1 in each column, and the program of every term conditions on nothing, since a
+        program of total probability 0 at a term's arguments gives the run weight 0."""
         program = self.program()
-        return all(op.callee.is_discardable for b in program.bodies for op in b.ops
-                   if isinstance(op.callee, Prim))
+
+        def discardable(root: int) -> bool:
+            return all(discardable(op.callee.body) if isinstance(op.callee, Term)
+                       else op.callee.is_discardable
+                       for i in _called(program, root) for op in program.bodies[i].ops
+                       if isinstance(op.callee, (Prim, Term)))
+        return discardable(program.root)
+
+
+def _called(program: PPProgram, root: int) -> list[int]:
+    """The bodies the body `root` of `program` reaches through calls, itself included,
+    but not through terms."""
+    found, pending = {root}, [root]
+    while pending:
+        for op in program.bodies[pending.pop()].ops:
+            if isinstance(op.callee, int) and op.callee not in found:
+                found.add(op.callee)
+                pending.append(op.callee)
+    return sorted(found)
 
 
 def _is_function(callee) -> bool:

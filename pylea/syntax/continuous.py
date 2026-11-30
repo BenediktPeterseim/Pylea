@@ -75,7 +75,7 @@ from collections.abc import Callable
 from typing import Any, ClassVar, Self, overload
 
 from pylea.pp.ir import (SCALAR, Apply, Categorical, Compare, Component, Constant, Draw,
-                         Flip, Map, Operation, Simplex, phi)
+                         Flip, Map, Operation, Simplex, Term, phi)
 from pylea.pp.priors import Beta, Dirichlet, Gamma, LogNormal, Normal, Uniform
 from pylea.syntax.dpp import Bool
 from pylea.syntax.traced import Traced, active_definition
@@ -890,6 +890,101 @@ def mapped(f: Callable[..., Any], *args, data_type: type):
     definition = _definition("map")
     operation = _Operation(tuple(type(x) for x in xs), (discrete,), prim, name)
     return _single(definition._record(operation, xs, calls_a_definition=False))
+
+
+class _TermOperation:
+    """A term of the program `f` as the operation `pylea.syntax.traced.Traced` records:
+    the types of `f`'s inputs, one output of `result`, and `prim` the
+    `pylea.pp.ir.Term`; a listing writes it with the name of `f`."""
+
+    def __init__(self, f: Traced, prim: Term, result: type) -> None:
+        self._f = f
+        self.prim = prim
+        self.label = f.name()
+        self._result = result
+
+    def input_types(self) -> tuple:
+        return self._f.input_types()
+
+    def output_types(self) -> tuple:
+        return (self._result,)
+
+    def parameter_names(self) -> tuple[str, ...]:
+        return self._f._input_names()
+
+    def name(self) -> str:
+        return self.label
+
+
+def recorded_term(kind: str, f, args: tuple, options: dict):
+    """The term `kind` of the program `f` at `args`, recorded in the active definition: a
+    `Probability` for ``"prob"``, ``Probabilities[E]`` for ``"probability_mass_function"``
+    of a program with the `Enum` output `E`, and a real variable whose range holds the
+    output's values for ``"expectation"``.  `pylea.syntax.prob.prob`,
+    `pylea.syntax.pmf.probability_mass_function` and
+    `pylea.syntax.expectation.expectation` call this when a definition is being traced.
+
+    `options` holds the query options the call was given; any of them set raises
+    `TypeError`, since a term has no options.  So does a term inside a DPP, and a program
+    that is no DPP or PP, or that has a continuous output; one whose outputs do not suit
+    `kind` raises `ValueError`, as the query does.
+    """
+    from pylea.syntax.method import MAX_OUTPUT_BITS, query_target
+
+    given = sorted(name for name, value in options.items()
+                   if value is not None and value is not False)
+    if given:
+        raise TypeError(f"{kind}: {', '.join(given)} configure(s) a query; inside a "
+                        f"definition, {kind} is a term of the program, which takes only "
+                        "the program and its arguments")
+    definition = active_definition()
+    assert definition is not None
+    if not definition._accepts(Real):
+        raise TypeError(f"{kind}: {definition.name()!r} is a {type(definition).__name__}, and "
+                        f"{kind} inside a definition is a term, a continuous variable, which "
+                        "exists only in a PP; define it with @PP.")
+    query_target(f, kind)
+    outputs = f.output_types()
+    if any(issubclass(t, Continuous) for t in outputs):
+        raise TypeError(f"{kind}: {f.name()!r} has a continuous output; the program of a "
+                        "term has discrete outputs")
+    if kind == "prob":
+        if outputs != (Bool,):
+            raise ValueError(f"prob needs a program with one Bool output; {f.name()!r} "
+                             f"returns {', '.join(t.__name__ for t in outputs) or 'nothing'}")
+        term = lambda slot: Term("prob", slot, (0, 1), (0.0, 1.0))  # noqa: E731
+        result, low, high = Probability, 0.0, 1.0
+    else:
+        if len(outputs) != 1:
+            raise ValueError(f"{kind} needs a program with a single output; {f.name()!r} "
+                             f"returns {len(outputs)}")
+        (output,) = outputs
+        if output.nbits() > MAX_OUTPUT_BITS:
+            raise ValueError(f"{kind} of {f.name()!r}: its output has {output.nbits()} bits, "
+                             f"more than the {MAX_OUTPUT_BITS} a term may have")
+        if kind == "probability_mass_function":
+            elements = getattr(output, "elements", None)
+            if elements is None or len(elements) < 2:
+                raise ValueError(f"probability_mass_function needs a program whose output "
+                                 f"is an Enum of at least two elements; {f.name()!r} returns "
+                                 f"{output.__name__}")
+            patterns = tuple(output._pattern(output.encoding()(e)) for e in elements)
+            term = lambda slot: Term(kind, slot, patterns)  # noqa: E731
+            result, low, high = Probabilities[output], 0.0, 1.0
+        else:
+            from pylea.syntax.expectation import _declared_values
+
+            decoded = output.encoding().decoded()
+            found, declared = _declared_values(decoded, output.__name__)
+            pairs = tuple(sorted(zip((int(p) for p in found), (float(v) for v in declared))))
+            term = lambda slot: Term(kind, slot, tuple(p for p, _ in pairs),  # noqa: E731
+                                     tuple(v for _, v in pairs))
+            low, high = min(v for _, v in pairs), max(v for _, v in pairs)
+            result = _class_of(low, high)
+    out = _single(definition._record_term(f, args, lambda slot: _TermOperation(
+        f, term(slot), result)))
+    out._narrow(low, high)
+    return out
 
 
 def flip_of(p: Real):

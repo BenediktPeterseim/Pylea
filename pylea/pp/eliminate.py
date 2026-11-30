@@ -58,7 +58,7 @@ from pylea.ir.program import Program, intern
 from pylea.ir.reference import semantics
 from pylea.pp import gauss
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
-                         Operation, PPBody, PPProgram, Scalar, Simplex, kinds_of)
+                         Operation, PPBody, PPProgram, Scalar, Simplex, Term, kinds_of)
 from pylea.pp.priors import Beta, Dirichlet, Gamma, Uniform
 
 
@@ -402,7 +402,7 @@ class _Instance:
     categorical draw, and the ops rule 2 removes."""
 
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "removed",
-                 "calls", "log_factors", "lowered", "constants")
+                 "calls", "log_factors", "lowered", "constants", "zero")
 
     def __init__(self, body: int):
         self.body = body
@@ -414,6 +414,9 @@ class _Instance:
         # The bit pattern and width of each comparison and map into discrete wires whose
         # arguments are constants.
         self.constants: dict[int, tuple[int, int]] = {}
+        # Whether a term here has a program of total probability 0 at its arguments, which
+        # gives every run through it weight 0.
+        self.zero = False
         self.removed: set[int] = set()
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
@@ -433,7 +436,7 @@ class _Eliminator:
         self.params: list[Param] = []
         # The analysis of each PP body called with no continuous input and returning no
         # continuous output: it depends on the body alone, so every such call shares it.
-        self._closed: dict[int, tuple[_Instance, list[Value | None]]] = {}
+        self._closed: dict[tuple, tuple[_Instance, list[Value | None]]] = {}
         # The DPP bodies as a table of their own, for the observation cones.
         self.dpp_index = {i: k for k, i in enumerate(
             i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
@@ -441,25 +444,38 @@ class _Eliminator:
                                for b in program.bodies if isinstance(b, Body))
         # Per PP body, the op producing each wire and the ops reading it.
         self._graphs: dict[int, tuple[dict[int, int], dict[int, list[int]]]] = {}
+        # The value of each term at numbers computed so far.
+        self._terms: dict[tuple, float | tuple[float, ...] | None] = {}
 
     # pass 1 -----------------------------------------------------------------------------
 
-    def analyse(self, index: int, inputs: list[Value | None]) -> tuple[_Instance,
-                                                                       list[Value | None]]:
+    def analyse(self, index: int, inputs: list[Value | None],
+                input_bits: list[int | None] | None = None
+                ) -> tuple[_Instance, list[Value | None]]:
         body = self.program.bodies[index]
         assert isinstance(body, PPBody)
         kinds = kinds_of(body)
         closed = all(isinstance(kinds[w], int) for w in body.inputs + body.outputs)
-        if closed and index in self._closed:
-            return self._closed[index]
+        known = tuple(input_bits or [None] * len(body.inputs))
+        if closed and (index, known) in self._closed:
+            return self._closed[(index, known)]
         instance = _Instance(index)
         values: dict[int, Value | None] = dict(zip(body.inputs, inputs))
+        # The wires known to hold a constant bit, as the inputs a caller sets to constants.
+        bits: dict[int, int] = {w: b for w, b in zip(body.inputs, known) if b is not None}
         for j, op in enumerate(body.ops):
             callee = op.callee
-            if isinstance(callee, int):
+            if isinstance(callee, Prim) and callee.tag is Tag.CONST:
+                value, n = callee.params
+                bits.update((w, (value >> (n - 1 - i)) & 1) for i, w in enumerate(op.outs))
+            elif isinstance(callee, Term):
+                values[op.outs[0]] = self._term(callee, op.args, values, bits, index, j,
+                                                instance)
+            elif isinstance(callee, int):
                 callee_body = self.program.bodies[callee]
                 if isinstance(callee_body, PPBody):
-                    inner, outs = self.analyse(callee, [values.get(w) for w in op.args])
+                    inner, outs = self.analyse(callee, [values.get(w) for w in op.args],
+                                               [bits.get(w) for w in op.args])
                     instance.calls[j] = inner
                     values.update(zip(op.outs, outs))
             elif isinstance(callee, Draw):
@@ -483,6 +499,7 @@ class _Eliminator:
                     self._opaque_reader(Opaque("a comparison", [x, y]), index, j)
                 else:
                     instance.constants[j] = (int(callee.evaluate(float(a), float(b))), 1)
+                    bits[op.outs[0]] = instance.constants[j][0]
             elif isinstance(callee, Map):
                 args = [values[w] for w in op.args]
                 raws = [_raw(v) for v in args if v is not None]
@@ -501,6 +518,9 @@ class _Eliminator:
                 if isinstance(kind, int):
                     assert isinstance(result, int)
                     instance.constants[j] = (result, len(callee.gives))
+                    n = len(callee.gives)
+                    bits.update((w, (result >> (n - 1 - i)) & 1)
+                                for i, w in enumerate(op.outs))
                 elif isinstance(kind, Simplex):
                     assert isinstance(result, tuple)
                     values[op.outs[0]] = Point(value=tuple(Fraction(v) for v in result))
@@ -520,8 +540,37 @@ class _Eliminator:
         instance.values = {w: v for w, v in values.items() if v is not None}
         result = instance, [values.get(w) for w in body.outputs]
         if closed:
-            self._closed[index] = result
+            self._closed[(index, known)] = result
         return result
+
+    def _term(self, term: Term, args: tuple[int, ...], values: dict, bits: dict[int, int],
+              body: int, j: int, instance: _Instance) -> Value:
+        """The value of `term`, the step at `j` of `body`, read with the arguments `args`:
+        its value where every argument is a number, computed exactly, and opaque
+        otherwise.  A program of total probability 0 at its arguments sets the instance's
+        `zero`, its value then being any value of its kind."""
+        raws: list = []
+        for w in args:
+            v = values.get(w)
+            raw = _raw(v) if v is not None else bits.get(w)
+            if raw is None:
+                return Opaque(f"a {term.kind} term", [values.get(w) for w in args
+                                                      if values.get(w) is not None])
+            raws.append(raw)
+        key = (term, tuple(raws))
+        if key not in self._terms:
+            from pylea.pp.terms import exact_value
+
+            self._terms[key] = exact_value(self.program, term, raws)
+        value = self._terms[key]
+        if value is None:
+            instance.zero = True
+            value = (tuple(1.0 / len(term.patterns) for _ in term.patterns)
+                     if term.kind == "probability_mass_function"
+                     else min(term.values) if term.values else 0.0)
+        if isinstance(value, tuple):
+            return Point(value=tuple(Fraction(v) for v in value))
+        return Poly.const(Fraction(value))
 
     def _drawn(self, draw: Draw, body: int, j: int, instance: _Instance) -> Value:
         where = self.describe(body, j)
@@ -933,6 +982,9 @@ class _Lowering:
             elif isinstance(callee, Categorical):
                 outs = self._categorical(builder, callee, instance.categoricals[j], index)
                 wires.update(zip(op.outs, outs))
+        if instance.zero:
+            (one,) = builder.emit(Prim.const(1, 1), ())
+            builder.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,))
         outputs = [wires[w] for w in body.outputs if isinstance(kinds[w], int)]
         returned = _wide(_params_of(instance.values.get(w) for w in body.outputs))
         outgoing = [p for p in returned if p not in incoming]
