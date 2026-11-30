@@ -45,6 +45,7 @@ class GlyphKind(Enum):
     BOX = auto()            # anything else: a labelled rectangle
     CALL = auto()           # another body, drawn as a labelled rectangle
     DOT = auto()            # a wire
+    CONTINUOUS = auto()     # a continuous variable of a PP, drawn as an open dot
     BOUNDARY = auto()       # where a dangling wire meets the edge of the picture
     VARIABLE = auto()       # a variable of a DPP, drawn as a rounded rectangle
     PARAMETER = auto()      # a variable a DPP is given, drawn with a doubled outline
@@ -241,11 +242,12 @@ def glyph_of(kind: GlyphKind, label: str, n_in: int, n_out: int, style: Style) -
         return Glyph(style.text_width(label), 2 * (abs(away) + style.font_size / 2), *ports,
                      labels=(Label(0.0, away, label, style.font_size),), flat=False)
 
-    if kind is GlyphKind.DOT:
+    if kind in (GlyphKind.DOT, GlyphKind.CONTINUOUS):
         # A label stands to the right of the dot.  The glyph is as wide on the left, the
         # layout centring every glyph on its node, so that a neighbour keeps clear of it.
+        # A continuous variable is an open dot, which tells parameters from coin flips.
         r = style.dot_radius
-        dot = (Shape(_circle(0.0, 0.0, r), filled=True, solid=True),)
+        dot = (Shape(_circle(0.0, 0.0, r), filled=True, solid=kind is GlyphKind.DOT),)
         if not label:
             return Glyph(2 * r, 2 * r, ((0.0, 0.0),), ((0.0, 0.0),), shapes=dot, flat=False)
         gap, text = style.font_size * 0.3, style.text_width(label)

@@ -60,7 +60,7 @@ from collections.abc import Iterable as _IterableABC
 import numbers
 import sys
 from pylea.syntax.variable import DataType, Variable, as_variable, is_bool
-from pylea.syntax.traced import Traced, _shown
+from pylea.syntax.traced import Traced, _overridden, _shown
 from pylea.syntax.compiled import Compiled, DEFAULT_KAPPA, check_compile_options
 from pylea.syntax.encoding import BitEncoded, Encoding
 from pylea.ir.body import BodyBuilder
@@ -74,21 +74,6 @@ _T = TypeVar('_T', bound=Variable)
 def _is_variable_type(value) -> bool:
     """Whether `value` is a `Variable` subclass."""
     return isinstance(value, type) and issubclass(value, Variable)
-
-
-def _overridden(supplied: dict, given: dict) -> dict:
-    """`supplied` with every argument of `given` taking precedence, the labels by position
-    merged, so that a caller naming one position keeps the labels of the others.
-
-        >>> _overridden({"title": "f", "output_names": {0: "a", 1: "b"}},
-        ...             {"title": "g", "output_names": {1: "c"}})
-        {'title': 'g', 'output_names': {0: 'a', 1: 'c'}}
-    """
-    merged = {**supplied, **given}
-    for key in ("input_names", "output_names"):
-        if key in supplied and key in given:
-            merged[key] = {**supplied[key], **given[key]}
-    return merged
 
 
 def _variable_labels(names, variables) -> dict[int, str]:
@@ -606,59 +591,6 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
                 self.name(), self.parameter_names(), self._output_names(),
                 self._parameter_shapes(), self._output_shapes())
         return self.__simplified
-
-    def diagram(self: DPP, **kwargs):
-        """The diagram of this DPP's main definition, as a `pylea.draw.Diagram`.
-
-        Every variable is a dot and every assignment is a box, read bottom to top from
-        the inputs to the outputs.  A variable of several bits is one dot wherever its
-        bits appear only together, and separate dots where an assignment reads or produces
-        one of them alone, as the selections of a `match` do.  A call is one box carrying
-        the name of the DPP it calls; there is no nesting, so a called DPP is drawn by
-        asking it for its own diagram.  Keyword arguments go to `pylea.draw.diagram_of`.
-
-            >>> from pylea import flip, observe
-            >>> @DPP
-            ... def test(carrier: Bool) -> Bool:
-            ...     return carrier & flip(0.99)
-            >>> @DPP
-            ... def screened() -> Bool:
-            ...     ill = flip(0.01)
-            ...     observe(test(ill))
-            ...     return ill
-            >>> print(screened.diagram())
-            <Diagram screened: 6 nodes, ... x ...>
-
-        The boxes are labelled with what was called, the inputs with the parameters they
-        stand for, and every other variable with a name by the first of its names, beside
-        its dot:
-
-            >>> "test" in screened.diagram().svg()
-            True
-            >>> "carrier" in test.diagram().svg()
-            True
-            >>> @DPP
-            ... def alarm() -> Bool:
-            ...     burglary = flip(0.01)
-            ...     return burglary | flip(0.02)
-            >>> ">burglary<" in alarm.diagram().svg()
-            True
-        """
-        from pylea.draw import diagram_of
-
-        assembly = self._assembled()
-        root = assembly.program.root
-        supplied = dict(body_names=assembly.body_names,
-                        op_names=assembly.op_names.get(root, {}),
-                        input_names=self._input_labels(),
-                        output_names=self._output_labels(),
-                        input_widths=tuple(t.nbits() for t in self.input_types()),
-                        output_widths=tuple(t.nbits() for t in self.output_types()),
-                        wire_groups=assembly.wire_groups.get(root, ()),
-                        op_groups=assembly.op_groups.get(root, ()),
-                        wire_names=self._labels(),
-                        title=self.name())
-        return diagram_of(assembly.program, **_overridden(supplied, kwargs))
 
     def dependency_graph(self: DPP, **kwargs):
         """This DPP as a `pylea.draw.Diagram` of the dependencies between its variables.

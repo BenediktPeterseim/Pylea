@@ -228,7 +228,7 @@ def _accepted_groups(b, candidates: Iterable[tuple[int, ...]],
         g = tuple(g)
         if len(g) < 2 or len(set(g)) != len(g):
             continue
-        if any(w in taken for w in g) or not all(0 <= w < len(b.bits) for w in g):
+        if any(w in taken for w in g) or not all(0 <= w < len(_kinds(b)) for w in g):
             continue
         groups.append(g)
         taken.update(g)
@@ -279,6 +279,13 @@ def _runs(ws, group_of) -> list[int]:
     return runs
 
 
+def _kinds(body) -> tuple:
+    """The kind of each wire of `body`: its width in bits, or for a body of a PP
+    (`pylea.pp.ir.PPBody`) the kind of a continuous wire."""
+    kinds = getattr(body, "kinds", None)
+    return body.bits if kinds is None else kinds
+
+
 def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=None,
               input_names=None, output_names=None, title: str = "",
               wire_groups: Iterable[tuple[int, ...]] = (),
@@ -324,13 +331,15 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
     nodes: list[Node] = []
     edges: list[Edge] = []
     node_of: dict[int, int] = {}
-    for w in range(len(b.bits)):
+    kinds = _kinds(b)
+    for w in range(len(kinds)):
         if w in node_of:
             continue
         run = group_of.get(w, (w,))
         for u in run:
             node_of[u] = len(nodes)
-        nodes.append(Node(GlyphKind.DOT, dot_label.get(run, ""), wire=run[0]))
+        dot = GlyphKind.DOT if isinstance(kinds[w], int) else GlyphKind.CONTINUOUS
+        nodes.append(Node(dot, dot_label.get(run, ""), wire=run[0]))
 
     later = {j for ops in per_bit for j in ops[1:]}
     joined = {ops[0]: ops for ops in per_bit}
@@ -343,6 +352,10 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
             outs = tuple(w for k in joined[j] for w in b.ops[k].outs)
         elif isinstance(op.callee, Prim):
             kind, label = _prim_glyph(op.callee, display_name(op_names.get(j, "")))
+        elif not isinstance(op.callee, int):
+            # A continuous operation of a PP, labelled as the listing writes it.
+            kind = GlyphKind.BOX
+            label = display_name(op_names.get(j) or type(op.callee).__name__.lower())
         else:
             kind = GlyphKind.CALL
             label = display_name(op_names.get(j)

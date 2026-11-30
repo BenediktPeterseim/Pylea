@@ -168,6 +168,21 @@ class UnconvertibleCallee(TypeError):
     """Raised for a callee that is neither a definition nor carries `prim` or `source`."""
 
 
+def _overridden(supplied: dict, given: dict) -> dict:
+    """`supplied` with every argument of `given` taking precedence, the labels by position
+    merged, so that a caller naming one position keeps the labels of the others.
+
+        >>> _overridden({"title": "f", "output_names": {0: "a", 1: "b"}},
+        ...             {"title": "g", "output_names": {1: "c"}})
+        {'title': 'g', 'output_names': {0: 'a', 1: 'c'}}
+    """
+    merged = {**supplied, **given}
+    for key in ("input_names", "output_names"):
+        if key in supplied and key in given:
+            merged[key] = {**supplied[key], **given[key]}
+    return merged
+
+
 def _value_key(t, value) -> object:
     """What tells `value`, given for an input of type `t`, from other values: the bit
     pattern it encodes to for a discrete type, the number or the point for a continuous
@@ -838,6 +853,59 @@ class Traced(ABC):
             if key is not None:
                 self.__at[key] = hit
         return hit
+
+    def diagram(self, **kwargs):
+        """The diagram of the main definition, as a `pylea.draw.Diagram`.
+
+        Every variable is a dot and every assignment is a box, read bottom to top from
+        the inputs to the outputs.  A variable of several bits is one dot wherever its
+        bits appear only together, and separate dots where an assignment reads or produces
+        one of them alone, as the selections of a `match` do.  A call is one box carrying
+        the name of the definition it calls; there is no nesting, so a called one is drawn
+        by asking it for its own diagram.  In a PP, a continuous variable is an open dot.  Keyword arguments go to `pylea.draw.diagram_of`.
+
+            >>> from pylea import DPP, Bool, flip, observe
+            >>> @DPP
+            ... def test(carrier: Bool) -> Bool:
+            ...     return carrier & flip(0.99)
+            >>> @DPP
+            ... def screened() -> Bool:
+            ...     ill = flip(0.01)
+            ...     observe(test(ill))
+            ...     return ill
+            >>> print(screened.diagram())
+            <Diagram screened: 6 nodes, ... x ...>
+
+        The boxes are labelled with what was called, the inputs with the parameters they
+        stand for, and every other variable with a name by the first of its names, beside
+        its dot:
+
+            >>> "test" in screened.diagram().svg()
+            True
+            >>> "carrier" in test.diagram().svg()
+            True
+            >>> @DPP
+            ... def alarm() -> Bool:
+            ...     burglary = flip(0.01)
+            ...     return burglary | flip(0.02)
+            >>> ">burglary<" in alarm.diagram().svg()
+            True
+        """
+        from pylea.draw import diagram_of
+
+        assembly = self._assembled()
+        root = assembly.program.root
+        supplied = dict(body_names=assembly.body_names,
+                        op_names=assembly.op_names.get(root, {}),
+                        input_names=self._input_labels(),
+                        output_names=self._output_labels(),
+                        input_widths=tuple(t._n_wires() for t in self.input_types()),
+                        output_widths=tuple(t._n_wires() for t in self.output_types()),
+                        wire_groups=assembly.wire_groups.get(root, ()),
+                        op_groups=assembly.op_groups.get(root, ()),
+                        wire_names=self._labels(),
+                        title=self.name())
+        return diagram_of(assembly.program, **_overridden(supplied, kwargs))
 
     def _is_traced(self) -> bool:
         """Whether this definition was traced from a function, rather than made from a
