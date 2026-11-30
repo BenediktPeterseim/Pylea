@@ -439,6 +439,8 @@ conditioning is not drawn at all.
   * `pylea.utility`, converters from `.bif` Bayesian networks and `.dft` fault trees.
   * `pylea.examples`, example DPPs.
 """
+from typing import TYPE_CHECKING
+
 from pylea.compile.lower import (
     ExactInferenceInfeasible, ExactInferenceTooLarge, ExactInferenceTooSlow,
 )
@@ -457,7 +459,23 @@ from pylea.syntax.prob import prob
 from pylea.syntax.tuple import Tuple
 from pylea.syntax.variable import Variable
 
-__all__ = ["DPP", "Bool", "Enum", "Tuple", "UInt", "Variable", "flip", "observe",
+__all__ = ["DPP", "PP", "Bool", "Enum", "Tuple", "UInt", "Variable", "flip", "observe",
            "at_least", "count", "pick", "prob", "probability_mass_function",
            "expectation", "importance", "Estimate", "LikelihoodTable", "ExactInferenceInfeasible",
            "ExactInferenceTooLarge", "ExactInferenceTooSlow"]
+
+if TYPE_CHECKING:
+    from pylea.syntax.pp import PP
+
+# What only PPs use, loaded on first use, so that a program using DPPs alone does not load
+# the machinery of PPs.
+_FOR_PPS = {"PP": "pylea.syntax.pp"}
+
+
+def __getattr__(name: str):
+    if name in _FOR_PPS:
+        import importlib
+        value = getattr(importlib.import_module(_FOR_PPS[name]), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module 'pylea' has no attribute {name!r}")

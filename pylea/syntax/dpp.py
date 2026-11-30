@@ -178,7 +178,7 @@ class ProbabilisticCallable[**P, Q: tuple[Variable, ...] | Variable | None](ABC)
 
         Raises `TypeError` for a wrong number of arguments, a keyword that names no
         parameter, a keyword given to a callable without parameter names, and a variable
-        of another type; `RuntimeError` outside a DPP definition.
+        of another type; `RuntimeError` outside a definition.
         """
         bound = self._bound(args, kwargs) if kwargs else args
         return Traced._record_call(self, *bound)  # type: ignore
@@ -319,6 +319,26 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
     def _variable(self, t: DataType, wires: tuple[int, ...]) -> Variable:
         """A variable of type `t` of this DPP, one `Bool` per wire."""
         return t.make(*(Bool(self, wire=w) for w in wires))
+
+    def _check_callee(self, g: Traced) -> None:
+        """Nothing, where `g` is a DPP; `TypeError` otherwise, since a DPP calls only DPPs.
+
+            >>> from pylea import PP, flip
+            >>> @PP
+            ... def coin() -> Bool:
+            ...     return flip(0.5)
+            >>> @DPP
+            ... def both() -> Bool:
+            ...     return coin() & coin()
+            Traceback (most recent call last):
+              ...
+            TypeError: 'both' is a DPP and calls the PP 'coin'; a DPP calls only DPPs.  Call coin.eliminated(), the DPP with the same semantics, or define 'both' with @PP.
+        """
+        if not isinstance(g, DPP):
+            raise TypeError(
+                f"{self.name()!r} is a DPP and calls the {type(g).__name__} {g.name()!r}; "
+                f"a DPP calls only DPPs.  Call {g.name()}.eliminated(), the DPP with the "
+                f"same semantics, or define {self.name()!r} with @PP.")
 
     def _visits(self, g: Traced) -> bool:
         """Whether `g` is a DPP traced from a function, whose bodies assembly takes in one
@@ -585,7 +605,8 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
 
             self.__simplified = DPP._from_program(
                 simplify(self.program()), self.input_types(), self.output_types(),
-                self.name(), self.parameter_names(), self._output_names())
+                self.name(), self.parameter_names(), self._output_names(),
+                self._parameter_shapes(), self._output_shapes())
         return self.__simplified
 
     def _at(self: DPP, values: tuple) -> DPP:
@@ -597,8 +618,9 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         `ValueError` or `TypeError` as an argument of a call does.
         """
         try:
+            flat = self._flat_arguments(values, self.name())
             key: tuple | None = tuple(t.encoding()(v).to_bits()
-                                      for t, v in zip(self.input_types(), values))
+                                      for t, v in zip(self.input_types(), flat))
         except (TypeError, ValueError):
             key = None                          # refused below, by the call
         hit = None if key is None else self.__at.get(key)
@@ -692,7 +714,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         from pylea.draw import dependency_graph_of
 
         supplied = dict(
-            input_names=_variable_labels(self.parameter_names(), self.input_variables()),
+            input_names=_variable_labels(self._input_names(), self.input_variables()),
             output_names=_variable_labels(self._output_names(), self.output_variables()),
             input_widths=tuple(t.nbits() for t in self.input_types()),
             output_widths=tuple(t.nbits() for t in self.output_types()),

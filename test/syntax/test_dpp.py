@@ -102,12 +102,12 @@ class TestDPPConstruction:
 class TestDPPCall:
 
     def test_calling_a_primitive_outside_any_definition_is_refused(self):
-        """Calling any ProbabilisticCallable outside a DPP definition raises RuntimeError."""
-        with pytest.raises(RuntimeError, match="outside a DPP definition"):
+        """Calling any ProbabilisticCallable outside a definition raises RuntimeError."""
+        with pytest.raises(RuntimeError, match="outside a definition"):
             _ZERO_INPUT_FLIP()
 
     def test_flip_called_outside_a_definition_is_named_as_written(self):
-        with pytest.raises(RuntimeError, match=r"^flip\(0\.5\) was called outside a DPP"):
+        with pytest.raises(RuntimeError, match=r"^flip\(0\.5\) was called outside a definition"):
             flip(0.5)
 
     def test_calling_with_the_wrong_number_of_arguments_is_refused(self):

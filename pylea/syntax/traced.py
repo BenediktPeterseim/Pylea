@@ -30,11 +30,12 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from inspect import Parameter
-from typing import (Any, Callable, ClassVar, Literal, NamedTuple, Self, get_args,
-                    get_origin)
+from typing import (Any, Callable, ClassVar, ForwardRef, Literal, NamedTuple, Self,
+                    get_args, get_origin)
 import contextvars
 import inspect
 import sys
+import weakref
 
 from pylea.ir.prim import Prim as _Prim, Tag as _Tag
 from pylea.ir.transform import Target as _Target
@@ -53,6 +54,10 @@ if sys.version_info >= (3, 14):
         return (inspect.signature(function, annotation_format=form),
                 _annotationlib.get_annotations(function, format=form))
 
+    def _class_annotations(cls: type) -> dict:
+        """The annotations of `cls`, a name that is not defined left unevaluated."""
+        return _annotationlib.get_annotations(cls, format=_annotationlib.Format.FORWARDREF)
+
     def _annotation_text(annotation) -> str | None:
         """The source text of an annotation left unevaluated, or `None` for a value."""
         if isinstance(annotation, str):
@@ -66,9 +71,19 @@ else:
         ``from __future__ import annotations`` left as strings."""
         return inspect.signature(function), inspect.get_annotations(function)
 
+    def _class_annotations(cls: type) -> dict:
+        """The annotations of `cls`, those written under ``from __future__ import
+        annotations`` left as strings."""
+        return inspect.get_annotations(cls)
+
     def _annotation_text(annotation) -> str | None:
-        """The source text of an annotation left unevaluated, or `None` for a value."""
-        return annotation if isinstance(annotation, str) else None
+        """The source text of an annotation left unevaluated, or `None` for a value.  A
+        `typing.NamedTuple` keeps such an annotation of a field as a `typing.ForwardRef`."""
+        if isinstance(annotation, str):
+            return annotation
+        if isinstance(annotation, ForwardRef):
+            return annotation.__forward_arg__
+        return None
 
 
 class _Unresolved:
@@ -86,11 +101,17 @@ def _resolved(annotation, function, scope) -> object:
     variables `scope` of the place the decorator was applied, which is where a type
     defined inside a function, under ``from __future__ import annotations``, is visible.
     """
+    return _resolved_in(annotation, function.__globals__, scope)
+
+
+def _resolved_in(annotation, globals_: dict, scope) -> object:
+    """`annotation` evaluated in `globals_` and `scope`, or an `_Unresolved` where it names
+    something not visible there."""
     text = _annotation_text(annotation)
     if text is None:
         return annotation
     try:
-        return eval(text, function.__globals__, scope)
+        return eval(text, globals_, scope)
     except Exception as exc:                    # noqa: BLE001, reported to the caller
         return _Unresolved(text, exc)
 
@@ -239,6 +260,100 @@ def _interface_labels(names, variables) -> dict[int, str]:
     return {i: name for i, (name, _) in enumerate(zip(names, variables)) if name}
 
 
+# The fields of each record class met, with their types, once looked up.
+_RECORDS: weakref.WeakKeyDictionary[type, tuple[tuple[str, Any], ...]] = (
+    weakref.WeakKeyDictionary())
+
+
+def _is_record_class(t) -> bool:
+    """Whether `t` is a `typing.NamedTuple` class, the form of a record class."""
+    return isinstance(t, type) and issubclass(t, tuple) and hasattr(t, "_fields")
+
+
+def _record_fields(t, scope=None) -> tuple[tuple[str, Any], ...] | None:
+    """The fields of the record class `t`, each with its type, or `None` where `t` is not a
+    record class.
+
+    A record class is a `typing.NamedTuple` class; a parameter or a return annotation
+    naming one stands for one input or output per field, in the order of the fields.  A
+    field's annotation left as text is looked up in the module of `t` and in `scope`, the
+    local variables of the place a definition using `t` is made, as the annotation of a
+    parameter is; the result is kept per class.  Raises `TypeError` for an annotation that
+    cannot be looked up.
+    """
+    if not _is_record_class(t):
+        return None
+    fields = _RECORDS.get(t)
+    if fields is None:
+        module = sys.modules.get(t.__module__)
+        globals_ = vars(module) if module is not None else {}
+        annotations = _class_annotations(t)
+        found = []
+        for field in getattr(t, "_fields"):
+            resolved = _resolved_in(annotations.get(field), globals_, scope)
+            if isinstance(resolved, _Unresolved):
+                raise TypeError(
+                    f"the annotation {resolved.text!r} of field {field!r} of the record "
+                    f"{t.__name__} cannot be looked up ({resolved.error}); define the "
+                    "type in the module of the record or where the definition is made")
+            found.append((field, resolved))
+        fields = _RECORDS[t] = tuple(found)
+        for _, field_type in fields:
+            _record_fields(field_type, scope)
+    return fields
+
+
+def _records_in(value, scope) -> None:
+    """Nothing, having looked up the fields of every record class among `value`, a value a
+    function returned, and the tuples and records it holds, in `scope`."""
+    if _is_record_class(type(value)):
+        _record_fields(type(value), scope)
+    if isinstance(value, tuple):
+        for x in value:
+            _records_in(x, scope)
+
+
+def _flat_types(shape) -> tuple:
+    """The types of the inputs or outputs `shape` stands for: `shape` itself, or the fields
+    of a record class, in order, records within it flattened in turn."""
+    fields = _record_fields(shape)
+    if fields is None:
+        return (shape,)
+    return tuple(t for _, t in fields for t in _flat_types(t))
+
+
+def _flat_names(name: str, shape) -> tuple[str, ...]:
+    """The name of each input or output `shape` stands for, under the parameter `name`:
+    ``name.field`` for a field of a record."""
+    fields = _record_fields(shape)
+    if fields is None:
+        return (name,)
+    return tuple(n for field, t in fields for n in _flat_names(f"{name}.{field}", t))
+
+
+def _flat_values(value, shape, what: str) -> tuple:
+    """The values of the inputs `value`, given where `shape` is expected, stands for: the
+    fields of an instance of a record class, in order; `value` itself otherwise.  Raises
+    `TypeError`, starting with `what`, for a value of a record parameter that is not an
+    instance of the record class."""
+    fields = _record_fields(shape)
+    if fields is None:
+        return (value,)
+    if not isinstance(value, shape):
+        raise TypeError(f"{what} must be a {shape.__name__}, the record of its fields; "
+                        f"got {type(value).__name__}")
+    return tuple(v for (field, t), x in zip(fields, value)
+                 for v in _flat_values(x, t, f"{what}, field {field!r}"))
+
+
+def _shaped(values, shape):
+    """The value `shape` stands for, made of the next values of the iterator `values`."""
+    fields = _record_fields(shape)
+    if fields is None:
+        return next(values)
+    return shape(*(_shaped(values, t) for _, t in fields))
+
+
 # The definition being traced in the current thread or task.  A `ContextVar` keeps
 # definitions in separate threads, and in separate asyncio tasks, apart, and `reset`
 # restores the outer definition exactly for nested ones.  The class-level caches of types
@@ -306,6 +421,10 @@ class Traced(ABC):
         """`program` rewritten by `kind` at `targets`, and how it moved its variables, as
         `pylea.ir.transform.rewritten` gives for a DPP."""
 
+    def _check_callee(self, g: Traced) -> None:
+        """Nothing, where this definition may call `g`; a subclass raises `TypeError`
+        where it may not."""
+
     def _new_caches(self) -> None:
         """Nothing, having set what a subclass keeps of a new definition; nothing here."""
 
@@ -369,21 +488,32 @@ class Traced(ABC):
         try:
             sig, annotations = _signature_and_annotations(function)
             params = sig.parameters
+            for annotation in annotations.values():
+                _record_fields(_resolved(annotation, function, scope), scope)
             if "types" in params:
-                input_types, unpacked = self._types_form(params)
+                for t in params["types"].default if isinstance(params["types"].default,
+                                                               tuple) else ():
+                    _record_fields(t, scope)
+                shapes, unpacked = self._types_form(params)
             else:
-                input_types = self._annotated_form(params, annotations, function, scope)
+                shapes = self._annotated_form(params, annotations, function, scope)
                 unpacked = True
             returned = _resolved(annotations.get("return", Parameter.empty), function,
                                  scope)
             self.__parameter_names = () if "types" in params else tuple(params)
+            self.__parameter_shapes = shapes
+            input_types = tuple(t for shape in shapes for t in _flat_types(shape))
             # Set before the function runs: a call of this definition inside its own body
             # reads its input types before the call is refused.
             inputs = self.__input_variables = self._begin_tracing(input_types)
-            result, values = _names.call_reading(function, inputs if unpacked else (inputs,))
+            flat = iter(inputs)
+            arguments = tuple(_shaped(flat, shape) for shape in shapes)
+            result, values = _names.call_reading(function,
+                                                 arguments if unpacked else (arguments,))
             self.__names = {} if values is None else _names.table(values, self._owns)
+            _records_in(result, scope)
             outputs = self._outputs_of(result)
-            self._check_returned(outputs, returned)
+            self._check_returned(self.__output_shapes, returned)
             self.__output_variables = outputs
             self._end_tracing()
         finally:
@@ -394,6 +524,14 @@ class Traced(ABC):
         variables yet."""
         self.__name = name
         self.__parameter_names = parameter_names
+        # The type or record class of each parameter and of each output, where they were
+        # read from a function; `None` stands for the types of the inputs and outputs.
+        self.__parameter_shapes: tuple | None = None
+        self.__output_shapes: tuple | None = None
+        # Whether a parameter is a record, and whether an output is, each made when first
+        # asked for.
+        self.__record_parameters: bool | None = None
+        self.__record_outputs: bool | None = None
         self.__input_variables: tuple[Variable, ...] = ()
         self.__output_variables: tuple[Variable, ...] | None = None
         # Every name of a variable of this definition, read when its function returned;
@@ -474,14 +612,19 @@ class Traced(ABC):
         definition = active_definition()
         if definition is None:
             raise RuntimeError(
-                f"{_shown(f)} was called outside a DPP definition: flip, observe, "
-                "operations on variables and calls of DPPs work only inside a function "
-                "decorated with @DPP.")
-        return definition._record(f, args)
+                f"{_shown(f)} was called outside a definition: flip, observe, operations "
+                "on variables and calls of DPPs work only inside a function decorated "
+                "with @DPP or @PP.")
+        if isinstance(f, Traced):
+            return f._shaped_outputs(definition._record(
+                f, f._flat_arguments(args, _shown(f)), calls_a_definition=True))
+        return definition._record(f, args, calls_a_definition=False)
 
-    def _record(self, f, args: tuple) -> tuple[Variable, ...] | Variable | None:
+    def _record(self, f, args: tuple, calls_a_definition: bool
+                ) -> tuple[Variable, ...] | Variable | None:
         """The output variables of a call of `f`, which is now recorded as a step of this
-        definition.
+        definition.  `calls_a_definition` says whether `f` is a definition, as opposed to a
+        primitive or a table.
 
         A single variable where `f` has one output, a tuple where it has several, and
         `None` where it has none.  Each argument goes through
@@ -498,7 +641,7 @@ class Traced(ABC):
         if len(args) != len(declared):
             raise TypeError(f"{shown} takes {len(declared)} "
                             f"argument{'' if len(declared) == 1 else 's'}; got {len(args)}")
-        names = f.parameter_names()
+        names = f._input_names() if calls_a_definition else f.parameter_names()
         args = tuple(
             as_variable(arg, t, f"{shown}: argument {i + 1}"
                         + (f" ({names[i]})" if i < len(names) else ""))
@@ -512,11 +655,11 @@ class Traced(ABC):
                     f"{self.name()!r}; a variable can be used only in the definition that "
                     "made it.")
 
-        callee = self._resolve(f)
+        callee = self._resolve(f, calls_a_definition)
         ops = recorder.builder.ops
         first = len(ops)
         wires = self._emit(callee, tuple(b.wire for x in args for b in x.bits()))
-        if isinstance(f, Traced):
+        if calls_a_definition:
             recorder.program_calls.add(first)
         if not isinstance(callee, _Prim) or callee.tag in (_Tag.MATRIX, _Tag.CONST):
             # A matrix is opaque, and a constant holds the bit pattern rather than the value
@@ -546,7 +689,7 @@ class Traced(ABC):
             return outputs[0]
         return None
 
-    def _resolve(self, f) -> _Prim | int:
+    def _resolve(self, f, calls_a_definition: bool) -> _Prim | int:
         """`f` as a primitive, or as a slot of this definition's table of callees.
 
         The name of `f` is recorded against the slot it resolves to, so that a diagram can
@@ -556,7 +699,8 @@ class Traced(ABC):
 
         Raises `UnconvertibleCallee` for a callee with neither form.
         """
-        if isinstance(f, Traced):
+        if calls_a_definition:
+            self._check_callee(f)
             return self._named(self._slot(f), f.name())
         prim = getattr(f, "prim", None)
         if prim is not None:
@@ -650,9 +794,15 @@ class Traced(ABC):
     def _from_program(cls, program, input_types: tuple[DataType, ...],
                       output_types: tuple[DataType, ...], name: str,
                       parameter_names: tuple[str, ...] = (),
-                      output_names: tuple[str | None, ...] = ()) -> Self:
+                      output_names: tuple[str | None, ...] = (),
+                      parameter_shapes: tuple | None = None,
+                      output_shapes: tuple | None = None) -> Self:
         """A definition of this kind standing for `program`, with the given interface and
         name.
+
+        `parameter_shapes` and `output_shapes` give the type or record class of each
+        parameter and of each value returned, where records group the inputs or outputs;
+        by default each input and output stands alone.
 
         For a program that was not traced from a function, which is what
         `pylea.syntax.dpp.DPP.simplified` and the transformations return.  The root body
@@ -676,6 +826,8 @@ class Traced(ABC):
 
         self = cls.__new__(cls)
         self._declare(name, parameter_names)
+        self.__parameter_shapes = parameter_shapes
+        self.__output_shapes = output_shapes
 
         def variables(types, wires):
             at, made = 0, []
@@ -780,11 +932,12 @@ class Traced(ABC):
         return f"<{type(self).__name__} {self.name()}{self._signature()}>"
 
     def _signature(self) -> str:
-        """``(parameters) -> outputs``, each parameter with its type."""
-        labels = self._input_labels()
-        parameters = ", ".join(f"{labels[i]}: {t.__name__}" if i in labels else t.__name__
-                               for i, t in enumerate(self.input_types()))
-        outputs = [t.__name__ for t in self.output_types()]
+        """``(parameters) -> outputs``, each parameter with its type or record class."""
+        names = self.parameter_names()
+        parameters = ", ".join(f"{names[i]}: {t.__name__}" if i < len(names) and names[i]
+                               else t.__name__
+                               for i, t in enumerate(self._parameter_shapes()))
+        outputs = [t.__name__ for t in self._output_shapes()]
         returned = ("None" if not outputs else outputs[0] if len(outputs) == 1
                     else f"tuple[{', '.join(outputs)}]")
         return f"({parameters}) -> {returned}"
@@ -882,16 +1035,20 @@ class Traced(ABC):
                                          kind, values or ())
         added = tuple(type(f.variable) for f in found)
         input_types, output_types = self.input_types(), self.output_types()
+        shapes, output_shapes = self._parameter_shapes(), self._output_shapes()
         parameter_names, output_names = self.parameter_names(), self._output_names()
         if kind == "open":
             input_types += added
+            shapes += added
             if parameter_names or not self.input_types():
                 parameter_names += names
         elif kind == "expose":
             output_types += added
+            output_shapes += added
             output_names += names
         made = type(self)._from_program(program, input_types, output_types, self.name(),
-                                        parameter_names, output_names)
+                                        parameter_names, output_names, shapes,
+                                        output_shapes)
         made.__moves = self.__moves + (moved,)
         made._carry_names_of(self)
         made.__labels = None
@@ -974,7 +1131,7 @@ class Traced(ABC):
         position.  A definition declaring its input types through the `types` argument has no
         parameter names to take, so it labels nothing.
         """
-        return _interface_labels(self.parameter_names(), self.input_variables())
+        return _interface_labels(self._input_names(), self.input_variables())
 
     def _types_form(self, params) -> tuple[tuple[DataType, ...], bool]:
         """The input types a `types` keyword argument declares, and whether the other
@@ -999,7 +1156,7 @@ class Traced(ABC):
                 "receiving them one by one; got "
                 f"{', '.join(repr(str(p)) for p in others) or 'none'}")
         for i, t in enumerate(types):
-            if not self._accepts(t):
+            if not self._accepts_shape(t):
                 raise TypeError(f"{self.__name}: input type {i + 1} in 'types' is "
                                 f"{_written(t)}, which is not {self._accepted_types}")
         return types, others[0].kind is Parameter.VAR_POSITIONAL
@@ -1030,7 +1187,7 @@ class Traced(ABC):
                     "looked up in the module and where the decorator is applied; define "
                     "the type there, or declare the input types with a 'types' keyword "
                     "argument.")
-            if not self._accepts(t):
+            if not self._accepts_shape(t):
                 hint = ("; a parameter stands for one variable, and a number of inputs "
                         "fixed at definition time is declared with a 'types' keyword "
                         "argument" if get_origin(t) is not None else "")
@@ -1039,6 +1196,15 @@ class Traced(ABC):
                                 f"{self._accepted_types}{hint}")
             types.append(t)
         return tuple(types)
+
+    @classmethod
+    def _accepts_shape(cls, t: object) -> bool:
+        """Whether `t` is a type `_accepts` accepts, or a record class whose fields are
+        such types or records."""
+        fields = _record_fields(t)
+        if fields is None:
+            return cls._accepts(t)
+        return all(cls._accepts_shape(field) for _, field in fields)
 
     def _owns(self, x) -> bool:
         """Whether `x` is a variable of this definition."""
@@ -1052,22 +1218,30 @@ class Traced(ABC):
         definition, such as one enclosing this one.
         """
         kind = type(self).__name__
-        if isinstance(result, tuple):
-            for i, x in enumerate(result):
-                if not self._accepts(type(x)):
-                    raise TypeError(
-                        f"{self.__name} returned a {type(x).__name__} at position "
-                        f"{i + 1}; a {kind} returns variables, one variable or None.")
-            outputs: tuple[Variable, ...] = result
-        elif self._accepts(type(result)):
-            outputs = (result,)
+        if _record_fields(type(result)) is not None or self._accepts(type(result)):
+            parts: tuple = (result,)
+        elif isinstance(result, tuple):
+            parts = result
         elif result is None:
-            outputs = ()
+            parts = ()
         else:
             raise TypeError(
                 f"{self.__name} returned a {type(result).__name__}; a {kind} returns a "
                 "tuple of variables, one variable or None.")
+        for i, x in enumerate(parts):
+            if not self._accepts_shape(type(x)):
+                raise TypeError(
+                    f"{self.__name} returned a {type(x).__name__} at position "
+                    f"{i + 1}; a {kind} returns variables, one variable or None.")
+        self.__output_shapes = tuple(type(x) for x in parts)
+        outputs: tuple[Variable, ...] = tuple(
+            v for x in parts
+            for v in _flat_values(x, type(x), f"{self.__name}: the returned record"))
         for i, x in enumerate(outputs):
+            if not self._accepts(type(x)):
+                raise TypeError(
+                    f"{self.__name} returned a record holding a {type(x).__name__}; a "
+                    f"{kind} returns variables, one variable or None.")
             owner = x.to_be_used_within()
             if owner is not self:
                 raise ValueError(
@@ -1094,28 +1268,34 @@ class Traced(ABC):
         """
         if annotation is None or annotation is type(None):
             return ()
-        if cls._accepts(annotation):
+        if cls._accepts_shape(annotation):
             return (annotation,)
         if get_origin(annotation) is tuple:
             args = get_args(annotation)
             if len(args) == 2 and args[1] is Ellipsis:
-                return (args[0], Ellipsis) if cls._accepts(args[0]) else None
-            if all(cls._accepts(t) for t in args):
+                return (args[0], Ellipsis) if cls._accepts_shape(args[0]) else None
+            if all(cls._accepts_shape(t) for t in args):
                 return args
         return None
 
-    def _check_returned(self, outputs: tuple[Variable, ...], annotation) -> None:
-        """Nothing, where `outputs` agree with the return annotation `annotation` or it
-        names no types `_accepts` accepts; `TypeError` otherwise."""
+    def _check_returned(self, found: tuple | None, annotation) -> None:
+        """Nothing, where `found`, the type or record class of each value returned, agrees
+        with the return annotation `annotation` or it names no types `_accepts_shape`
+        accepts; `TypeError` otherwise."""
         declared = self._declared_outputs(annotation)
-        if declared is None:
+        if declared is None or found is None:
             return
-        found = tuple(type(x) for x in outputs)
+
+        def agree(t, d) -> bool:
+            if _record_fields(t) is not None or _record_fields(d) is not None:
+                return t is d
+            return reads_as(t, d)
+
         if len(declared) == 2 and declared[1] is Ellipsis:
-            agrees = all(reads_as(t, declared[0]) for t in found)
+            agrees = all(agree(t, declared[0]) for t in found)
         else:
             agrees = (len(found) == len(declared)
-                      and all(reads_as(t, d) for t, d in zip(found, declared)))
+                      and all(agree(t, d) for t, d in zip(found, declared)))
         if not agrees:
             raise TypeError(f"{self.__name} returns {_described(found)}, but its return "
                             f"annotation says {_described(declared)}")
@@ -1140,9 +1320,70 @@ class Traced(ABC):
         return self.__name
 
     def parameter_names(self) -> tuple[str, ...]:
-        """The name of each input, in order; `()` for a definition declaring its inputs
-        through the `types` argument."""
+        """The name of each parameter, in order; `()` for a definition declaring its inputs
+        through the `types` argument.  A parameter is one input, or one per field where it
+        is a record."""
         return self.__parameter_names
+
+    def _parameter_shapes(self) -> tuple:
+        """The type or record class of each parameter, in order."""
+        if self.__parameter_shapes is None:
+            return self.input_types()
+        return self.__parameter_shapes
+
+    def _output_shapes(self) -> tuple:
+        """The type or record class of each value returned, in order."""
+        if self.__output_shapes is None:
+            return self.output_types()
+        return self.__output_shapes
+
+    def _input_names(self) -> tuple[str, ...]:
+        """The name of each input, in order: its parameter's, or ``parameter.field`` for a
+        field of a record; `()` where the parameters have no names."""
+        if not self._has_record_parameters():
+            return self.parameter_names()
+        return tuple(n for name, shape in zip(self.parameter_names(),
+                                              self._parameter_shapes())
+                     for n in _flat_names(name, shape))
+
+    def _flat_arguments(self, args: tuple, what: str) -> tuple:
+        """`args`, one value per parameter, as one value per input: each record given for
+        a record parameter replaced by its fields.  Raises `TypeError`, starting with
+        `what`, for a wrong number of values or a record parameter given anything but an
+        instance of its class."""
+        if not self._has_record_parameters():
+            return args                         # `_record` checks the number of values
+        shapes = self._parameter_shapes()
+        if len(args) != len(shapes):
+            raise TypeError(f"{what} takes {len(shapes)} "
+                            f"argument{'' if len(shapes) == 1 else 's'}; got {len(args)}")
+        names = self.parameter_names()
+        return tuple(v for i, (arg, shape) in enumerate(zip(args, shapes))
+                     for v in _flat_values(arg, shape, f"{what}: argument {i + 1}"
+                                           + (f" ({names[i]})" if i < len(names) else "")))
+
+    def _has_record_parameters(self) -> bool:
+        """Whether a parameter is a record."""
+        if self.__record_parameters is None:
+            self.__record_parameters = any(_is_record_class(t)
+                                           for t in self._parameter_shapes())
+        return self.__record_parameters
+
+    def _has_record_outputs(self) -> bool:
+        """Whether a value returned is a record."""
+        if self.__record_outputs is None:
+            self.__record_outputs = any(_is_record_class(t) for t in self._output_shapes())
+        return self.__record_outputs
+
+    def _shaped_outputs(self, outputs):
+        """`outputs`, the result of a call recorded input by input, with each record this
+        definition returns put together again."""
+        if not self._has_record_outputs():
+            return outputs
+        shapes = self._output_shapes()
+        flat = iter(outputs if isinstance(outputs, tuple) else (outputs,))
+        shaped = tuple(_shaped(flat, shape) for shape in shapes)
+        return shaped[0] if len(shaped) == 1 else shaped
 
     def input_variables(self) -> tuple[Variable, ...]:
         """The variables the definition was traced with, one per input.

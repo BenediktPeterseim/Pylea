@@ -1,0 +1,125 @@
+"""Probabilistic programs with continuous parameters.
+
+The `@PP` decorator traces a function as `@DPP` does, into the intermediate representation
+of `pylea.pp.ir`, which adds continuous variables to that of a DPP.  Every discrete step is
+recorded as in a DPP, and a PP calls DPPs and other PPs; a DPP cannot call a PP.
+
+    >>> from pylea import DPP, Bool, flip
+    >>> @DPP
+    ... def pump(power: Bool) -> Bool:
+    ...     return flip(0.01) | power
+    >>> @PP
+    ... def cooling_fails() -> Bool:
+    ...     power = flip(0.001)
+    ...     return pump(power) & pump(power)
+    >>> print(cooling_fails)
+    @PP
+    def cooling_fails() -> Bool:
+        power = flip(0.001)
+        w1 = pump(power)
+        w2 = pump(power)
+        w3 = w1 & w2
+        return w3
+
+A PP's program holds its own definition and that of every PP and DPP it calls, equal ones
+merged, as a DPP's does.
+"""
+from __future__ import annotations
+
+import sys
+from typing import Any, Callable
+
+from pylea.ir.prim import Prim
+from pylea.pp.ir import (Categorical, Draw, Flip, PPBodyBuilder, PPProgram,
+                         intern_with_remap as _intern_with_remap)
+from pylea.syntax.dpp import Bool, ProbabilisticCallable, _is_variable_type
+from pylea.syntax.traced import Traced
+from pylea.syntax.variable import DataType, Variable
+
+
+class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
+                                                         ProbabilisticCallable[P, Q]):
+    """A probabilistic program, possibly with continuous parameters.
+
+    Built by applying the `@PP` decorator to a Python function, as `@DPP` is applied; see
+    `pylea.syntax.dpp.DPP` for how parameters, return annotations and calls are written.
+    """
+
+    def __init__(self, defining_function: Callable[..., Any], name: str | None = None):
+        """The PP traced from `defining_function`, called `name`, which defaults to the
+        function's own; the arguments are those of `pylea.syntax.dpp.DPP`."""
+        caller = sys._getframe(1)
+        try:
+            self._trace(defining_function, name, caller.f_locals)
+        finally:
+            del caller
+        self._new_caches()
+
+    _accepted_types = "a subclass of Variable"
+
+    @classmethod
+    def _accepts(cls, t: object) -> bool:
+        """Whether `t` is a type a variable of a PP may have."""
+        return _is_variable_type(t)
+
+    def _builder(self, slot_bodies: list) -> PPBodyBuilder:
+        """An empty `pylea.pp.ir.PPBodyBuilder`."""
+        return PPBodyBuilder(slot_bodies)
+
+    def _variable(self, t: DataType, wires: tuple[int, ...]) -> Variable:
+        """A variable of type `t` of this PP, one `Bool` per wire."""
+        return t.make(*(Bool(self, wire=w) for w in wires))
+
+    def _visits(self, g: Traced) -> bool:
+        """Whether `g` is a PP traced from a function, whose bodies assembly takes in one by
+        one; a DPP, and a PP made from a program, contribute their whole programs."""
+        return isinstance(g, PP) and g._is_traced()
+
+    def _interned(self, bodies: list, root: int) -> tuple[PPProgram, dict[int, int]]:
+        """The `pylea.pp.ir.PPProgram` of `bodies` with root `root`, interned."""
+        return _intern_with_remap(PPProgram(tuple(bodies), root))
+
+    def _rewritten(self, program, targets, kind, values):
+        raise NotImplementedError("transformations of a PP")
+
+    def program(self) -> PPProgram:
+        """The `pylea.pp.ir.PPProgram` of this PP: its definition and those of every PP
+        and DPP it calls, equal ones merged.
+
+            >>> from pylea import DPP, Bool, flip
+            >>> @DPP
+            ... def coin() -> Bool:
+            ...     return flip(0.5)
+            >>> @PP
+            ... def both() -> Bool:
+            ...     return coin() & coin()
+            >>> [type(b).__name__ for b in both.program().bodies]
+            ['Body', 'PPBody']
+        """
+        return self._assembled().program
+
+    def compiled(self, **kwargs):
+        raise NotImplementedError("compiling a PP")
+
+    @property
+    def is_deterministic(self) -> bool:
+        """Whether this PP draws no randomness: no parameter, no coin flip, no uniform
+        draw and no table other than a function of its inputs."""
+        program = self.program()
+        return all(op.callee.is_deterministic if isinstance(op.callee, Prim)
+                   else isinstance(op.callee, int) or _is_function(op.callee)
+                   for b in program.bodies for op in b.ops)
+
+    @property
+    def is_discardable(self) -> bool:
+        """Whether this PP conditions on nothing: no `observe`, and every table it calls
+        sums to 1 in each column."""
+        program = self.program()
+        return all(op.callee.is_discardable for b in program.bodies for op in b.ops
+                   if isinstance(op.callee, Prim))
+
+
+def _is_function(callee) -> bool:
+    """Whether the continuous operation `callee` is a function of its arguments, which a
+    draw, a coin flip and a categorical draw are not."""
+    return not isinstance(callee, (Draw, Flip, Categorical))

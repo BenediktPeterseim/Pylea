@@ -144,8 +144,9 @@ def require_definition(what: str) -> None:
     from pylea.syntax.traced import active_definition
     if active_definition() is None:
         raise RuntimeError(
-            f"{what} was called outside a DPP definition: flip, observe, operations on "
-            "variables and calls of DPPs work only inside a function decorated with @DPP.")
+            f"{what} was called outside a definition: flip, observe, operations on "
+            "variables and calls of DPPs work only inside a function decorated with @DPP "
+            "or @PP.")
 
 
 def _prefixed(exc: Exception, prefix: str) -> Exception:

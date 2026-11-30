@@ -132,7 +132,7 @@ def at_values(f, values: tuple, what: str):
     """
     from pylea.syntax.variable import Variable
 
-    declared = f.input_types()
+    declared = f._parameter_shapes()
     if len(values) != len(declared):
         names = f.parameter_names()
         inputs = ", ".join(f"{names[i]}: {t.__name__}" if i < len(names) else t.__name__
@@ -142,7 +142,7 @@ def at_values(f, values: tuple, what: str):
             f"input{'' if len(declared) == 1 else 's'}"
             f"{f' ({inputs})' if inputs else ''}, so the query needs {len(declared)} "
             f"value{'' if len(declared) == 1 else 's'} after the DPP; got {len(values)}")
-    for i, value in enumerate(values):
+    for i, value in enumerate(f._flat_arguments(values, what)):
         if isinstance(value, Variable):
             raise TypeError(
                 f"{what}: value {i + 1} for {f.name()!r} is a variable of the DPP "
