@@ -43,7 +43,6 @@ Computation* 23(106), 1969.
 [2] W. Gautschi.  *Orthogonal Polynomials: Computation and Approximation*.  Oxford
 University Press, 2004.
 """
-from __future__ import annotations
 
 import math
 from functools import lru_cache

@@ -59,6 +59,40 @@ print(importance(cooling_fails))
 prob(cooling_fails.do(pump_a=True))
 
 # %% [markdown]
+# ## Failure probabilities with uncertainty
+#
+# The probability of a basic event is estimated from data, so it is uncertain.  In a PP,
+# written with `@PP`, it is a parameter drawn from a prior distribution, and identical
+# components share one parameter.  Here the three sensors share one failure probability,
+# with a prior of mean 0.02.  The result is the posterior predictive probability, larger
+# than with the probability fixed at 0.02, since a high failure probability fails the
+# sensors together.
+
+# %%
+from pylea import PP, Probability
+
+
+@PP
+def cooling_fails_uncertain() -> Bool:
+    power = flip(0.001)
+    motor_a, motor_b = flip(0.01), flip(0.01)
+    sensor = Probability.beta(2, 98)
+    sensors = [flip(sensor) for _ in range(3)]
+    pump_a = motor_a | power
+    pump_b = motor_b | power
+    controller = at_least(2, *sensors)
+    return (pump_a & pump_b) | controller
+
+
+prob(cooling_fails_uncertain), prob(cooling_fails)
+
+# %% [markdown]
+# In the diagram the parameter is an open dot, read by the three sensors' coin flips.
+
+# %%
+cooling_fails_uncertain.diagram()
+
+# %% [markdown]
 # ## The Radio Block Centre
 #
 # The Radio Block Centre (RBC) of the European Train Control System computes the movement

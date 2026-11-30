@@ -7,18 +7,18 @@ and `Real` are real numbers within ``[0, 1]``, ``[0, inf)`` and the real line, a
 
     >>> from pylea import PP, Bool, Enum, flip, prob
     >>> @PP
-    ... def pump_fails() -> Bool:
-    ...     fails_to_start = Probability.beta(2.48, 7220)
-    ...     fails_to_run = Rate.gamma(1.26, 7.17e6)        # per hour
-    ...     return flip(fails_to_start) | flip(1 - exp(-24 * fails_to_run))
-    >>> print(pump_fails)
+    ... def line_fails() -> Bool:
+    ...     fails_to_open = Probability.beta(2.48, 7220)
+    ...     per_hour = Rate.gamma(1.26, 7.17e6)
+    ...     return flip(fails_to_open) | flip(1 - exp(-24 * per_hour))
+    >>> print(line_fails)
     @PP
-    def pump_fails() -> Bool:
-        fails_to_start = Probability.beta(2.48, 7220)
-        fails_to_run = Rate.gamma(1.26, 7170000)
-        w2 = flip(fails_to_start)
+    def line_fails() -> Bool:
+        fails_to_open = Probability.beta(2.48, 7220)
+        per_hour = Rate.gamma(1.26, 7170000)
+        w2 = flip(fails_to_open)
         w3 = -24
-        w4 = w3 * fails_to_run
+        w4 = w3 * per_hour
         w5 = exp(w4)
         w6 = 1
         w7 = w6 - w5
@@ -31,7 +31,7 @@ that of its prior, or one computed from the ranges of the operands by interval
 arithmetic, rounded outwards where a bound is not exact.  The class of a result is the
 narrowest of `Probability`, `Rate` and `Real` containing its range, and a variable is
 accepted where a type is declared, as by `flip` or by a parameter, if its range lies
-within the declared one.  So ``1 - exp(-24 * fails_to_run)`` is a `Probability`:
+within the declared one.  So ``1 - exp(-24 * per_hour)`` is a `Probability`:
 
     >>> @PP
     ... def ranges() -> Bool:

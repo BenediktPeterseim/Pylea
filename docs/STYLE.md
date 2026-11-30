@@ -65,6 +65,23 @@ the paper's title anywhere in the repository.
   listing writes, the first name of a variable.
 * **setting a variable**: replacing it by a value, `do`; the intervention of causal
   inference, as opposed to conditioning on it, `observe`.
+* **PP**, probabilistic program: a program whose variables may also be continuous: real
+  numbers and points of a probability simplex.  In Pylea, a function decorated with `@PP`,
+  together with every PP and DPP it calls.  A PP is not a DPP, and a DPP does not call a
+  PP; its eliminated DPP has the same semantics.
+* **continuous variable**: a variable of a PP of type `Real`, `Probability`, `Rate` or
+  ``Probabilities[E]``.  Its **range** is an interval holding every value it can take,
+  computed by interval arithmetic.
+* **parameter**: a continuous variable drawn from a **prior**, a distribution with
+  numbers for its arguments, such as ``Beta(2, 98)``, and read as the probability of coin
+  flips or categorical draws.  Write "parameter", not "random probability" or
+  "hyperparameter".
+* **posterior predictive probability**: the probability a PP gives an event, its
+  parameters integrated out against their priors updated by the PP's observations.
+* **Gauss rule**: the discrete distribution with the fewest points whose moments up to a
+  degree equal those of a parameter's basis function.  **Elimination** replaces each
+  parameter by its Gauss rule, which leaves the semantics unchanged; the result is the
+  **eliminated DPP** of a PP.
 * **primitive**: an assignment's function that is not a name, such as a gate, a flip, an
   observation or a matrix; in the IR, a `Prim`.
 * **coin flip**: the random choice of one bit, `flip(p)`, true with probability `p`. Never shorten to "flip" unless you refer to the Pylea function `flip`. Correct where you see it used shortened.

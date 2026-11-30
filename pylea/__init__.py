@@ -35,7 +35,9 @@ one negative test result:
 
 A DPP calls other DPPs as ordinary functions, as `has_disease` calls `test` twice.  The same
 DPP is `pylea.examples.disease`.  The language has more constructions, shown in the
-examples and the guide below.
+examples and the guide below.  A *probabilistic program (PP)*, a function decorated with
+`@PP`, may also draw the probabilities of its coin flips from prior distributions
+(*Parameters with prior distributions* below).
 
 
 ## Examples
@@ -381,6 +383,50 @@ power supply failed, given that the system failed.
 `pylea.syntax.names` says what has a name, and `pylea.syntax.importance` what each measure
 is.
 
+## Parameters with prior distributions
+
+**A PP may draw the probabilities of its coin flips from prior distributions.**  `@PP`
+traces a function as `@DPP` does.  Inside it, `Probability.beta(a, b)`,
+`Rate.gamma(shape, rate)` and `Probabilities.dirichlet(E, concentrations)` draw a
+parameter, `flip` and ``E.random`` read one, and ``+``, ``-``, ``*``, division by a number
+and `exp` combine them (`pylea.syntax.continuous`).  The three sensors of a controller
+share one failure probability, with prior mean 0.02:
+
+    >>> from pylea import PP, Probability, at_least
+    >>> @PP
+    ... def controller_fails() -> Bool:
+    ...     theta = Probability.beta(2, 98)
+    ...     return at_least(2, [flip(theta) for _ in range(3)])
+    >>> round(prob(controller_fails), 7)
+    0.0017356
+
+This is the posterior predictive probability: the parameter integrated out against its
+prior, updated by the observations of the PP where it has any.  It is larger than
+0.001184, the probability with each sensor failing independently with probability 0.02,
+since a high failure probability fails all three sensors at once.  Each call of a PP draws
+its own parameters; a parameter is shared by passing it, and many parameters are passed
+as one record, a `typing.NamedTuple` (`pylea.syntax.pp`).  A failure rate per hour enters
+as the probability of a failure within a mission time.  With the priors of the industry
+data [1] for a motor-operated valve failing to open on demand (`MOV-FTO`) and for an
+air-operated valve, failure mode `FC`, per hour (`AOV-FC`), one of each in series over 24
+hours:
+
+    >>> from pylea import Rate, exp
+    >>> @PP
+    ... def line_fails() -> Bool:
+    ...     fails_to_open = Probability.beta(2.48, 7220)
+    ...     per_hour = Rate.gamma(1.26, 7.17e6)
+    ...     return flip(fails_to_open) | flip(1 - exp(-24 * per_hour))
+    >>> round(prob(line_fails), 10)
+    0.0003475885
+
+Queries of a PP are exact or certified, as for a DPP.  A parameter read by coin flips of
+total degree `m` is replaced by its Gauss rule, a discrete variable of ``ceil((m + 1) /
+2)`` values with the same first `m` moments, which leaves the semantics unchanged
+(`pylea.pp.eliminate`); `pylea.syntax.pp.PP.eliminated` returns the DPP this gives, and
+a DPP calls a PP only through it.  Names, `do`, `make_output`, `make_input`, `importance`
+and diagrams work on a PP as on a DPP; in a diagram a parameter is an open dot.
+
 ## Drawing a DPP
 
 `pylea.syntax.dpp.DPP.diagram` draws a DPP as a diagram: one dot per variable, one box per
@@ -427,9 +473,11 @@ conditioning is not drawn at all.
 
 ## Modules
 
-  * `pylea.syntax`, the language: `@DPP`, variables, and the primitives beneath.
+  * `pylea.syntax`, the language: `@DPP`, `@PP`, variables, and the primitives beneath.
   * `pylea.semantics`, the matrices of the primitives and the semantics of a DPP.
   * `pylea.ir`, the intermediate representation in which a DPP is recorded.
+  * `pylea.pp`, the intermediate representation of PPs, priors, Gauss rules and the
+    elimination of parameters.
   * `pylea.simplify`, the rewrite rules applied to a DPP before compilation.
   * `pylea.compile`, compilation: the tensor network and its contraction tree.
   * `pylea.eval`, the exact engine's contraction of a compiled DPP with numpy or torch.
@@ -438,6 +486,12 @@ conditioning is not drawn at all.
   * `pylea.draw`, drawing a DPP as a diagram.
   * `pylea.utility`, converters from `.bif` Bayesian networks and `.dft` fault trees.
   * `pylea.examples`, example DPPs.
+
+## References
+
+[1] Industry-average performance for components and initiating events at U.S. commercial
+nuclear power plants: 2020 update.  Idaho National Laboratory, INL/EXT-21-65055, 2021.
+https://nrcoe.inl.gov/publicdocs/AvgPerf/AvgPara2020.pdf
 """
 from typing import TYPE_CHECKING
 
