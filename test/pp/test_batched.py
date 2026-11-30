@@ -1,0 +1,215 @@
+"""The batched evaluation of one part: at each sample, the table is the semantics of the PP
+with the sampled parameters at the sample's values and the others integrated."""
+import math
+
+import mpmath
+import numpy as np
+import pytest
+
+from pylea import (DPP, PP, Bool, Enum, Phi, Probabilities, Probability, Rate, Real, exp,
+                   expectation, flip, maximum, minimum, observe, prob)
+from pylea.pp.batched import Batched, Real as PerSample
+from pylea.pp.reference import semantics_at
+
+
+class Party(Enum):
+    elements = ("con", "lab", "lib")
+
+
+class Count(Enum):
+    elements = (0, 1, 2)
+
+
+@PP
+def both_given_either(p: Probability) -> Bool:
+    a, b = flip(p), flip(p)
+    observe(a | b)
+    return a & b
+
+
+@PP
+def train(lam: Rate, q: Probability) -> Bool:
+    return flip(1 - exp(-24 * lam)) | flip(minimum(q, 0.5))
+
+
+@DPP
+def two_coins() -> Count:
+    a, b = flip(0.3), flip(0.6)
+    return a.match({True: b.match({True: Count.const(2), False: Count.const(1)}),
+                    False: b.match({True: Count.const(1), False: Count.const(0)})})
+
+
+def logistic(x: float) -> float:
+    return 1 / (1 + math.exp(-x))
+
+
+def model(seed: int) -> PP:
+    """A PP with draws of every prior, comparisons, functions, `map`, terms, a categorical
+    draw, observations and a PP called twice with continuous arguments; `seed` chooses its
+    numbers and which of its parts it has."""
+    rng = np.random.default_rng(seed)
+    a, b = rng.uniform(0.5, 4, size=2)
+    shape, rate = rng.uniform(0.5, 3), rng.uniform(10, 100)
+    mean, sd = rng.uniform(-1, 1), rng.uniform(0.5, 2)
+    threshold = rng.uniform(0.1, 0.6)
+    parts = rng.random(4) < 0.5
+    concentrations = list(rng.uniform(0.5, 3, size=3))
+
+    @PP
+    def random_model() -> tuple[Bool, Bool]:
+        theta = Probability.beta(a, b)
+        lam = Rate.gamma(shape, rate)
+        z = Real.normal(mean, sd)
+        u = Real.uniform(-2, 2)
+        w = Probabilities.dirichlet(Party, concentrations)
+        q = prob(both_given_either, theta)
+        x = train(lam, Phi(z)) & (theta <= threshold)
+        y = train(lam, q) | flip(u.map(logistic, data_type=Probability))
+        if parts[0]:
+            observe(flip(theta) | x)
+        if parts[1]:
+            y = y & (Party.random(w) == "lab")
+        if parts[2]:
+            y = y | flip(maximum(q, w["con"]) * theta)
+        if parts[3]:
+            observe(flip(expectation(two_coins) / 2) | y)
+        return x, y
+
+    return random_model
+
+
+def per_sample(part, i: int) -> list:
+    """The values the part drew at sample `i`, as the oracle takes them."""
+    return [d.value[i] if isinstance(d, PerSample) else d[i] for d in part.draws]
+
+
+def everything_sampled(f: PP, index_bits: int = 3) -> Batched:
+    """`f` prepared with every parameter sampled, Gauss rules for none."""
+    probe = Batched(f.program(), f._describe, index_bits)
+    eligible = [p.index for p in probe.eliminator.params if not p.sampled]
+    return Batched(f.program(), f._describe, index_bits, sampled=eligible)
+
+
+def test_each_batched_value_equals_the_oracle_at_that_samples_values():
+    for seed in range(4):
+        f = model(seed)
+        part = everything_sampled(f).part(np.random.default_rng(seed))
+        table = part.table * math.exp(part.log_scale)
+        for i in range(table.shape[1]):
+            np.testing.assert_allclose(table[:, i],
+                                       semantics_at(f.program(), per_sample(part, i)).ravel(),
+                                       rtol=1e-12, atol=1e-300)
+
+
+def test_parameters_with_gauss_rules_give_the_values_of_elimination():
+    @PP
+    def mixed() -> Bool:
+        theta = Probability.beta(2, 8)
+        rho = Probability.beta(3, 1)
+        lam = Rate.gamma(1.26, 50)
+        return (theta <= 0.4) & (flip(rho) & flip(rho) | flip(1 - exp(-2 * lam)))
+
+    batched = Batched(mixed.program(), mixed._describe, index_bits=3)
+    assert [p.sampled for p in batched.eliminator.params] == [True, False, False]
+    part = batched.part(np.random.default_rng(0))
+    table = part.table * math.exp(part.log_scale)
+    for i in range(table.shape[1]):
+        (theta,) = per_sample(part, i)
+        fixed = mixed.do(theta=float(theta))
+        expected = np.asarray(fixed.eliminated().distribution()).ravel()
+        np.testing.assert_allclose(table[:, i] / table[:, i].sum(), expected, rtol=1e-12)
+
+
+def test_complements_of_small_failure_probabilities_keep_their_relative_precision():
+    @PP
+    def valve() -> Bool:
+        aov_fc = Rate.gamma(1.26, 7.17e6)        # per hour, the AOV-FC row of the 2020 data
+        return flip(1 - exp(-24 * aov_fc)) | (aov_fc <= 0.0)
+
+    batched = Batched(valve.program(), valve._describe, index_bits=4)
+    rng = np.random.default_rng(5)
+    matrices, _ = batched._program.data(rng, {})
+    (drawn,) = batched._program._draws
+    assert isinstance(drawn, PerSample)
+    rates = drawn.value
+    (flip_table,) = [m for m in matrices.values() if m.shape == (2, 16)
+                     and not set(np.unique(m)) <= {0.0, 1.0}]
+    for lam, survives, fails in zip(rates, flip_table[0], flip_table[1]):
+        exact_fails = -mpmath.expm1(-24 * mpmath.mpf(float(lam)))
+        assert abs(fails / float(exact_fails) - 1) < 1e-15
+        assert abs(survives / float(1 - exact_fails) - 1) < 1e-15
+
+
+def test_a_term_of_terms_is_computed_after_its_arguments():
+    @PP
+    def nested() -> Bool:
+        theta = Probability.beta(2, 8)
+        inner = prob(both_given_either, theta)
+        return flip(prob(both_given_either, inner))
+
+    part = everything_sampled(nested).part(np.random.default_rng(2))
+    table = part.table * math.exp(part.log_scale)
+    for i in range(table.shape[1]):
+        (theta,) = per_sample(part, i)
+        q = theta * theta / (1 - (1 - theta) ** 2)
+        r = q * q / (1 - (1 - q) ** 2)
+        np.testing.assert_allclose(table[:, i], [1 - r, r], rtol=1e-12)
+
+
+def test_a_sample_whose_mass_underflows_the_common_scale_keeps_its_table():
+    @PP
+    def seen_often(p: Probability) -> Bool:
+        for _ in range(400):
+            observe(flip(p))
+        return flip(p)
+
+    @PP
+    def outer() -> Bool:
+        p = Real.uniform(0.05, 0.95)
+        return flip(prob(seen_often, p))
+
+    part = Batched(outer.program(), outer._describe, index_bits=4).part(
+        np.random.default_rng(3))
+    (p,) = part.draws
+    assert isinstance(p, PerSample)
+    assert p.value.min() ** 400 < 1e-308 * p.value.max() ** 400     # beyond one scale
+    table = part.table * math.exp(part.log_scale)
+    np.testing.assert_allclose(table[1], p.value, rtol=1e-12)
+
+
+def test_continuous_outputs_have_their_values_per_sample():
+    @PP
+    def doubled() -> Real:
+        return 2 * Probability.beta(2, 8)
+
+    part = Batched(doubled.program(), doubled._describe, index_bits=3).part(
+        np.random.default_rng(4))
+    (theta,) = part.draws
+    (output,) = part.outputs
+    assert isinstance(theta, PerSample) and isinstance(output, PerSample)
+    np.testing.assert_allclose(output.value, 2 * theta.value, rtol=1e-15)
+
+
+def test_a_seeded_part_is_reproducible():
+    f = model(1)
+    batched = Batched(f.program(), f._describe, index_bits=3)
+    first, second = (batched.part(np.random.default_rng(7)) for _ in range(2))
+    assert np.array_equal(first.table, second.table)
+
+
+def test_a_value_that_is_not_a_real_number_raises_naming_the_step():
+    @PP
+    def doubled() -> Bool:
+        p = Probability.beta(1, 1)
+        return flip(p.map(lambda x: 2 * x, data_type=Probability))
+
+    @PP
+    def divided() -> Bool:
+        z = Real.uniform(-1, 1)
+        return 1 / (z - z) > 0
+
+    with pytest.raises(ValueError, match="<lambda> at step 2 of 'doubled': map: <lambda> "
+                                         "returned"):
+        Batched(doubled.program(), doubled._describe, 3).part(np.random.default_rng(0))
+    with pytest.raises(ValueError, match="a division by 0"):
+        Batched(divided.program(), divided._describe, 3).part(np.random.default_rng(0))

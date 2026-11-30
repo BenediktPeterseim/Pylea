@@ -128,3 +128,17 @@ def test_rule_two_updates_a_parameter_before_it_is_sampled():
     (theta,) = eliminator.params
     assert theta.sampled and (theta.observed_true, theta.observed_false) == (2, 1)
     assert not top.data or all(j not in top.removed for j in top.data)
+
+
+def test_a_dirichlet_draw_is_sampled_as_a_whole():
+    from pylea import Enum, Probabilities
+
+    class Party(Enum):
+        elements = ("con", "lab", "lib")
+
+    @PP
+    def first() -> Bool:
+        w = Probabilities.dirichlet(Party, [1, 2, 3])
+        return (w["con"] <= 0.5) & (Party.random(w) == "lab")
+
+    assert list(sampled(first).values()) == [True, True]

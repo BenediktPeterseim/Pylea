@@ -1,0 +1,496 @@
+"""The batched evaluation of a PP: the parameters elimination cannot remove are sampled,
+and everything else is computed exactly at each sample.
+
+The analysis of `pylea.pp.fragment` sorts the parameters into sampled ones and ones
+eligible for a Gauss rule.  `Batched` prepares a PP for parts of ``N = 2**k`` samples:
+
+1. Rule 2 has updated the priors; the eligible parameters get Gauss rules, those the
+   caller asks to sample excepted; the others are sampled from their updated priors.
+2. The PP is lowered to a DPP program with a hidden input, the sample index of `k`
+   one-bit wires.  Each op that turns sampled values into discrete ones (a coin flip, a
+   categorical draw, a comparison, a `map` into a discrete type) becomes a `DATA` table
+   over the index (`pylea.ir.prim`), and each term computed per sample a table of the
+   weight its run has; a parameter with a Gauss rule is an index wire, as in elimination.
+3. Each part draws `N` samples of every sampled parameter, in every call that draws it,
+   computes the continuous values from them, and from these the matrix of every `DATA`
+   table.  A term is computed by the batched evaluation of its program, whose continuous
+   inputs are its arguments' values, and normalised per sample.
+4. Contracting the program gives, per sample, the table over the discrete outputs, whose
+   total is the weight of the sample; the continuous outputs' values come from step 3.
+
+A value in ``[0, 1]`` is carried with its complement where an operation gives one without
+cancellation: a Beta draw as ``X / (X + Y)`` and ``Y / (X + Y)`` from two Gamma draws,
+``1 - x`` by exchanging the two, a product ``x y`` with ``(1 - x) + x (1 - y)``,
+``exp(z)`` with ``-expm1(z)``, ``Phi(z)`` with ``Phi(-z)``, the smaller and the larger of
+two values with the larger and the smaller complement.  So a coin flip of a small failure
+probability keeps its relative precision in both of its rows.
+
+    >>> import numpy as np
+    >>> from pylea import PP, Bool, Probability, flip
+    >>> @PP
+    ... def checked() -> Bool:
+    ...     theta = Probability.beta(2, 8)
+    ...     return (theta <= 0.5) & flip(theta)
+    >>> batched = Batched(checked.program(), checked._describe, index_bits=3)
+    >>> part = batched.part(np.random.default_rng(0))
+    >>> part.table.shape, bool(np.allclose(part.table.sum(axis=0), 1.0))
+    ((2, 8), True)
+
+At each sample the table is that of the DPP with the sampled value in place of the
+parameter: ``P(true) = theta`` where ``theta <= 0.5``, and 0 otherwise.
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+from pylea.compile.planner import plan_compilation
+from pylea.eval.interp import evaluate_by_column, evaluate_certified
+from pylea.ir.body import Body, BodyBuilder
+from pylea.ir.prim import Prim, Tag
+from pylea.ir.program import Program, intern
+from pylea.pp.eliminate import (Linear, Opaque, Param, Point, Poly, _Eliminator, _Instance,
+                                _Lowering, _Site, _number_of)
+from pylea.pp.fragment import analysis
+from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
+                         Operation, PPBody, PPProgram, Scalar, Simplex, Term, kinds_of)
+from pylea.pp.priors import Beta, Dirichlet, Gamma, LogNormal, Normal, Uniform
+
+# A sample's mass may lie at most this far below the largest of its part, as a factor, for
+# the common scale of the evaluated array to keep its relative precision; a term whose
+# program has a sample beyond it is evaluated with a scale per sample.
+_COMMON_SCALE_RANGE = 1e-280
+
+
+@dataclass
+class Real:
+    """A real number per sample, with its complement where an operation gives it without
+    cancellation."""
+
+    value: np.ndarray
+    complement: np.ndarray | None = None
+
+
+type Numeric = Real | np.ndarray        # a real per sample, or a point per sample (N, k)
+
+
+@dataclass
+class Part:
+    """One part of the batched evaluation: `table`, of shape ``(2**out_bits, N)``, the
+    semantics over the discrete outputs per sample divided by ``exp(log_scale)``;
+    `outputs`, the value per sample of each continuous output, `None` for a discrete one;
+    and `draws`, the values of the sampled draws, in the order in which a walk of the main
+    body meets them, entering each call where it stands."""
+
+    table: np.ndarray
+    log_scale: float
+    outputs: list[Numeric | None]
+    draws: list[Numeric]
+
+
+class Batched:
+    """`program`, a PP without inputs, prepared for the batched evaluation in parts of
+    ``2**index_bits`` samples; `describe` says what a message calls a step.  The eligible
+    parameters get Gauss rules but for those whose indices are in `sampled`, which are
+    sampled too.
+
+    Raises `pylea.pp.fragment.BatchedEvaluationInfeasible` for a PP outside the parameter
+    fragment.
+    """
+
+    def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
+                 index_bits: int, sampled: Sequence[int] = ()):
+        eliminator, top, outputs = analysis(program, describe)
+        _prepare(eliminator, top, sampled)
+        self._program = _Lowered(eliminator, top, index_bits, None)
+        self.eliminator = eliminator
+        self.index_bits = index_bits
+        self._output_kinds = [kinds_of(program.main)[w] for w in program.main.outputs]
+
+    def part(self, rng: np.random.Generator) -> Part:
+        """One part of samples, drawn from `rng`."""
+        return self._program.evaluate(rng, {})
+
+    def program(self, rng: np.random.Generator) -> Program:
+        """The lowered DPP program with the `DATA` tables of one part filled in."""
+        return self._program.filled(self._program.data(rng, {})[0])
+
+
+def _prepare(eliminator: _Eliminator, top: _Instance, sampled: Sequence[int]) -> None:
+    """Nothing, having marked the eligible parameters in `sampled` as sampled, sorted again,
+    and given every other parameter its Gauss rule."""
+    chosen = [p for p in eliminator.params if p.index in set(sampled)]
+    if chosen:
+        eliminator._sample(chosen)
+        eliminator.classify(top, [])
+    eliminator.rules()
+    for instance in eliminator._instances(top):
+        for _term, sub, _top in instance.terms.values():
+            sub.rules()
+
+
+class _Lowered:
+    """A PP program, or the program of a term, lowered for the batched evaluation: the DPP
+    program with `DATA` tables, and how a part computes the tables' matrices.  `known`
+    holds the constant bits of the main body's discrete inputs, which a term's program has
+    and a queried PP does not."""
+
+    def __init__(self, eliminator: _Eliminator, top: _Instance, index_bits: int,
+                 known: tuple[int | None, ...] | None):
+        self.e = eliminator
+        self.top = top
+        self.index_bits = index_bits
+        self.N = 1 << index_bits
+        lowering = _Lowering(eliminator, index_bits)
+        self.site = _Site(top) if lowering.reads_index(top) else None
+        body, _ = lowering.lower(top, [], self.site)
+        table = list(lowering.table)
+        lowered = table[body]
+        # The main body: the sample index, then the constant inputs a term's program has.
+        builder = BodyBuilder(table)
+        index = tuple(builder.fresh(1) for _ in range(index_bits if self.site else 0))
+        args = list(index)
+        main = eliminator.program.bodies[top.body]
+        kinds = kinds_of(main)
+        for w, bit in zip(main.inputs, known or ()):
+            if isinstance(kinds[w], int):
+                assert bit is not None
+                args.extend(builder.emit(Prim.const(bit, 1), ()))
+        outputs = builder.emit(body, tuple(args))
+        assert len(outputs) == len(lowered.outputs)
+        table.append(builder.finish(index, outputs))
+        self.structure = intern(Program(tuple(table), len(table) - 1))
+        self.slots = lowering.slots
+        # The analysis of each term computed per sample, lowered in turn, by site and op.
+        self.terms: dict[tuple[int, int], _Lowered] = {}
+        self._numeric: dict[int, bool] = {}
+
+    # -- one part ---------------------------------------------------------------------
+
+    def data(self, rng: np.random.Generator, arguments: dict[Param, Numeric]
+             ) -> tuple[dict[int, np.ndarray], list[Numeric | None]]:
+        """The matrix of every `DATA` table for one part, by slot, and the values of the
+        main body's continuous outputs: samples drawn from `rng`, the parameters of kind
+        ``"argument"`` given by `arguments`."""
+        matrices: dict[int, np.ndarray] = {}
+        self._draws: list[Numeric] = []
+        top = self.top
+        body = self.e.program.bodies[top.body]
+        inputs: dict[int, Numeric | None] = {}
+        for w, v in zip(body.inputs, (top.values.get(w) for w in body.inputs)):
+            if isinstance(v, Opaque) and len(v.params) == 1 and v.params[0] in arguments:
+                inputs[w] = arguments[v.params[0]]
+        outputs = self._run(top, self.site, inputs, rng, matrices)
+        return matrices, [outputs.get(w) for w in body.outputs]
+
+    def evaluate(self, rng: np.random.Generator, arguments: dict[Param, Numeric]) -> Part:
+        """One part: the table over the discrete outputs per sample and the continuous
+        outputs' values."""
+        matrices, outputs = self.data(rng, arguments)
+        plans, root = self._plans(matrices)
+        result = evaluate_certified(plans, root)
+        table = result.array
+        if self.site is None:
+            table = np.repeat(table, self.N, axis=1)
+        return Part(table, result.log_scale, outputs, self._draws)
+
+    def by_column(self, rng: np.random.Generator, arguments: dict[Param, Numeric]
+                  ) -> np.ndarray:
+        """The table over the outputs per sample, each column to a scale of its own where
+        the common scale would lose a column, for a term to be normalised per sample."""
+        matrices, _ = self.data(rng, arguments)
+        plans, root = self._plans(matrices)
+        array = evaluate_certified(plans, root).array
+        totals = array.sum(axis=0)
+        if totals.min() <= _COMMON_SCALE_RANGE * totals.max():
+            array, _ = evaluate_by_column(plans, root)
+        if self.site is None:
+            array = np.repeat(array, self.N, axis=1)
+        return array
+
+    def filled(self, matrices: dict[int, np.ndarray]) -> Program:
+        """The lowered program with each `DATA` table holding its matrix."""
+        def fill(callee):
+            if isinstance(callee, Prim) and callee.tag is Tag.DATA:
+                slot, discardable = callee.params
+                return Prim.data_table(slot, callee.in_bits, callee.out_bits, discardable,
+                                       matrices[slot])
+            return callee
+        bodies = tuple(Body(b.bits, b.inputs, b.outputs, tuple(
+            type(op)(fill(op.callee), op.args, op.outs) for op in b.ops))
+            for b in self.structure.bodies)
+        return Program(bodies, self.structure.root)
+
+    def _plans(self, matrices: dict[int, np.ndarray]):
+        """The plans of the program filled with `matrices`, compiled anew."""
+        compiled = plan_compilation(self.filled(matrices), kappa=28, simplify=True)
+        return compiled.plans, compiled.root
+
+    # -- the values per sample ----------------------------------------------------------
+
+    def _run(self, instance: _Instance, site: _Site | None, inputs: dict,
+             rng: np.random.Generator, matrices: dict[int, np.ndarray]) -> dict:
+        """The value per sample of every continuous wire of `instance` that has one, given
+        those of its inputs, filling the matrix of each data table of `site`."""
+        program = self.e.program
+        body = program.bodies[instance.body]
+        assert isinstance(body, PPBody)
+        values: dict[int, Numeric | None] = dict(inputs)
+        for w, v in instance.values.items():
+            constant = _constant(v, self.N)
+            if constant is not None:
+                values[w] = constant
+        for j, op in enumerate(body.ops):
+            if j in instance.removed:
+                continue
+            callee = op.callee
+            args = [values.get(w) for w in op.args]
+            where = lambda: self.e.describe(instance.body, j)  # noqa: E731
+            if isinstance(callee, int):
+                inner = instance.calls.get(j)
+                if inner is not None and self.numeric(inner):
+                    below = site.children.get(j) if site is not None else None
+                    inner_body = program.bodies[callee]
+                    given = {w: a for w, a in zip(inner_body.inputs, args) if a is not None}
+                    found = self._run(inner, below, given, rng, matrices)
+                    for w, v in zip(op.outs, (found.get(w) for w in inner_body.outputs)):
+                        if v is not None and w not in values:
+                            values[w] = v
+                continue
+            if any(w in values for w in op.outs) and not (
+                    j in instance.data or j in instance.terms):
+                continue                        # a constant, from the analysis
+            if isinstance(callee, Draw):
+                drawn = self._drawn(callee, instance.draws[j], rng)
+                if drawn is not None:
+                    values[op.outs[0]] = drawn
+                    self._draws.append(drawn)
+            elif isinstance(callee, Apply):
+                if all(a is not None for a in args):
+                    values[op.outs[0]] = _applied(callee.operation, args, where)
+            elif isinstance(callee, Component):
+                if args[0] is not None:
+                    point = np.asarray(args[0])
+                    others = np.delete(point, callee.index, axis=1).sum(axis=1)
+                    values[op.outs[0]] = Real(point[:, callee.index], others)
+            elif isinstance(callee, Map) and all(a is not None for a in args):
+                result = _mapped(callee, args, self.N, where)
+                if not isinstance(callee.gives[0], int):
+                    values[op.outs[0]] = result
+                elif j in instance.data:
+                    assert site is not None
+                    matrices[site.slots[j]] = _one_hot(np.asarray(result), len(op.outs))
+            elif isinstance(callee, Term):
+                assert site is not None
+                values[op.outs[0]], weight = self._term(instance, site, j, args, rng)
+                matrices[site.slots[j]] = weight[None, :]
+            elif j in instance.data:
+                assert site is not None
+                matrices[site.slots[j]] = _data_matrix(callee, op, args, self.N, where)
+        return values
+
+    def numeric(self, instance: _Instance) -> bool:
+        """Whether a call needs its values per sample: something in it, or below it, is
+        sampled or computed per sample."""
+        found = self._numeric.get(id(instance))
+        if found is None:
+            found = bool(instance.data or instance.terms) or any(
+                p.sampled for params in instance.draws.values() for p in params) or any(
+                self.numeric(inner) for inner in instance.calls.values())
+            self._numeric[id(instance)] = found
+        return found
+
+    def _drawn(self, draw: Draw, params: tuple[Param, ...], rng: np.random.Generator
+               ) -> Numeric | None:
+        """The values per sample of a draw whose parameters are sampled, from their priors
+        as rule 2 updated them; `None` where they have Gauss rules."""
+        if not all(p.sampled for p in params):
+            return None
+        prior = draw.prior
+        if isinstance(prior, (Beta, Uniform)):
+            (p,) = params
+            v, c = _beta(p, rng, self.N)
+            if isinstance(prior, Beta):
+                return Real(v, c)
+            span = prior.high - prior.low
+            inside = 0.0 <= prior.low and prior.high <= 1.0
+            return Real(prior.low + span * v,
+                        (1.0 - prior.high) + span * c if inside else None)
+        if isinstance(prior, Gamma):
+            (p,) = params
+            shape, rate = p.prior
+            return Real(rng.standard_gamma(shape, self.N) / (rate + float(p.survived)))
+        if isinstance(prior, Dirichlet):
+            rest = np.ones(self.N)
+            columns = []
+            for p in params:
+                v, c = _beta(p, rng, self.N)
+                columns.append(rest * v)
+                rest = rest * c
+            columns.append(rest)
+            return np.stack(columns, axis=1)
+        if isinstance(prior, Normal):
+            return Real(prior.mean + prior.sd * rng.standard_normal(self.N))
+        assert isinstance(prior, LogNormal)
+        return Real(np.exp(prior.mu + prior.sigma * rng.standard_normal(self.N)))
+
+    def _term(self, instance: _Instance, site: _Site, j: int, args: list,
+              rng: np.random.Generator) -> tuple[Numeric, np.ndarray]:
+        """The value per sample of the term at op `j`, and the weight its run has: 0 where
+        the term's program has total probability 0."""
+        term, sub, sub_top = instance.terms[j][:3]
+        key = (id(site), j)
+        lowered = self.terms.get(key)
+        if lowered is None:
+            lowered = self.terms[key] = _Lowered(sub, sub_top, self.index_bits,
+                                                 sub_top.known)
+        program = self.e.program.bodies[term.body]
+        arguments: dict[Param, Numeric] = {}
+        for w, a in zip(program.inputs, args):
+            v = sub_top.values.get(w)
+            if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
+                assert a is not None
+                arguments[v.params[0]] = a
+        values, zero = term.normalised(lowered.by_column(rng, arguments))
+        weight = np.where(zero, 0.0, 1.0)
+        if term.kind == "probability_mass_function":
+            return np.asarray(values).T, weight
+        values = np.asarray(values)
+        if term.kind == "prob":
+            return Real(values, 1.0 - values), weight
+        return Real(values), weight
+
+
+def _constant(v, n: int) -> Numeric | None:
+    """The value per sample of `v` where it is a constant."""
+    if isinstance(v, Point):
+        if v.sticks:
+            return None
+        return np.tile(np.array([float(x) for x in v.value]), (n, 1))
+    number = _number_of(v) if isinstance(v, (Poly, Linear)) else None
+    if number is None:
+        return None
+    x = float(number)
+    return Real(np.full(n, x), np.full(n, float(1 - number)))
+
+
+def _beta(p: Param, rng: np.random.Generator, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """`n` draws of the Beta parameter `p` from its prior as rule 2 updated it, and their
+    complements, each to relative precision: ``X / (X + Y)`` and ``Y / (X + Y)`` for Gamma
+    draws `X` and `Y`, in logarithms, so that a small shape does not underflow."""
+    a, b = p.prior
+    a, b = a + p.observed_true, b + p.observed_false
+    log_x, log_y = _log_gamma(a, rng, n), _log_gamma(b, rng, n)
+    return _expit(log_x - log_y), _expit(log_y - log_x)
+
+
+def _log_gamma(shape: float, rng: np.random.Generator, n: int) -> np.ndarray:
+    """The logarithms of `n` draws from ``Gamma(shape, 1)``: for a shape below 1 as those of
+    ``G U**(1 / shape)`` with ``G ~ Gamma(shape + 1)``, which keeps them finite."""
+    if shape >= 1:
+        return np.log(rng.standard_gamma(shape, n))
+    return np.log(rng.standard_gamma(shape + 1, n)) + np.log(rng.random(n)) / shape
+
+
+def _expit(x: np.ndarray) -> np.ndarray:
+    """``1 / (1 + exp(-x))``, to relative precision."""
+    from scipy.special import expit
+    return expit(x)
+
+
+def _applied(operation: Operation, args: list, where: Callable[[], str]) -> Real:
+    """`operation` of the values per sample `args`, with the complement where it has one
+    without cancellation."""
+    from scipy.special import ndtr
+
+    xs = [a.value for a in args]
+    cs = [a.complement for a in args]
+    match operation:
+        case Operation.ADD:
+            return Real(xs[0] + xs[1])
+        case Operation.SUB:
+            if cs[1] is not None and np.all(xs[0] == 1.0):
+                return Real(cs[1], xs[1])
+            return Real(xs[0] - xs[1])
+        case Operation.MUL:
+            product = xs[0] * xs[1]
+            if cs[0] is not None and cs[1] is not None:
+                return Real(product, cs[0] + xs[0] * cs[1])
+            return Real(product)
+        case Operation.DIV:
+            if np.any(xs[1] == 0):
+                raise ValueError(f"{where()}: a division by 0")
+            return Real(xs[0] / xs[1])
+        case Operation.NEG:
+            return Real(-xs[0])
+        case Operation.EXP:
+            return Real(np.exp(xs[0]), -np.expm1(xs[0]))
+        case Operation.LOG:
+            if np.any(xs[0] <= 0):
+                raise ValueError(f"{where()}: the logarithm of 0")
+            return Real(np.log(xs[0]))
+        case Operation.PHI:
+            return Real(ndtr(xs[0]), ndtr(-xs[0]))
+        case Operation.MIN:
+            c0, c1 = cs
+            return Real(np.minimum(xs[0], xs[1]),
+                        np.maximum(c0, c1) if c0 is not None and c1 is not None else None)
+        case Operation.MAX:
+            c0, c1 = cs
+            return Real(np.maximum(xs[0], xs[1]),
+                        np.minimum(c0, c1) if c0 is not None and c1 is not None else None)
+    raise AssertionError(operation)
+
+
+def _raw(a: Numeric, i: int):
+    """The value of `a` at sample `i`, as `pylea.pp.ir.Map` takes it."""
+    if isinstance(a, Real):
+        return float(a.value[i])
+    return tuple(float(x) for x in a[i])
+
+
+def _mapped(callee: Map, args: list, n: int, where: Callable[[], str]):
+    """`callee` at every sample: a `Real` for a real result, an array of points or of bit
+    patterns otherwise.  Raises `ValueError` naming the step for a value its type cannot
+    hold."""
+    try:
+        results = [callee.function(*(_raw(a, i) for a in args)) for i in range(n)]
+    except ValueError as exc:
+        raise ValueError(f"{where()}: {exc}") from None
+    kind = callee.gives[0]
+    if isinstance(kind, Scalar):
+        return Real(np.array(results, dtype=float))
+    if isinstance(kind, Simplex):
+        return np.array(results, dtype=float)
+    return np.array(results, dtype=np.int64)
+
+
+def _one_hot(patterns: np.ndarray, bits: int) -> np.ndarray:
+    """The table over `bits` one-bit outputs with a 1 at each sample's pattern."""
+    matrix = np.zeros((1 << bits, patterns.size))
+    matrix[patterns, np.arange(patterns.size)] = 1.0
+    return matrix
+
+
+def _data_matrix(callee, op, args: list, n: int, where: Callable[[], str]) -> np.ndarray:
+    """The matrix of the data table of a coin flip, a categorical draw or a comparison,
+    over the samples."""
+    if isinstance(callee, Flip):
+        (p,) = args
+        assert isinstance(p, Real)
+        value = np.clip(p.value, 0.0, 1.0)
+        complement = np.clip(p.complement if p.complement is not None else 1.0 - p.value,
+                             0.0, 1.0)
+        return np.stack([complement, value])
+    if isinstance(callee, Categorical):
+        (point,) = args
+        matrix = np.zeros((1 << callee.out_bits, n))
+        matrix[list(callee.patterns), :] = np.clip(np.asarray(point), 0.0, 1.0).T
+        return matrix
+    assert isinstance(callee, Compare)
+    x, y = args
+    holds = callee.evaluate(x.value, y.value)
+    return np.stack([~holds, holds]).astype(float)

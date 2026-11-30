@@ -53,7 +53,8 @@ from pylea.compile.plan import (
     Contract, Diagonal, Load, Plan, Reduce, Select, Spread, Transpose, operands,
 )
 from pylea.eval import kernels as K
-from pylea.eval.backend import LO, HI, Backend, ExtendedRangeBackend, NumpyBackend
+from pylea.eval.backend import (LO, HI, Backend, ExtendedRangeBackend, NumpyBackend, _parts,
+                                 _shifted)
 
 # The relative error underflow may add to a certified result: ``2**-40``, about 1e-12, far
 # below what any query reports and far above float64 rounding.  One value for every dtype,
@@ -137,6 +138,51 @@ def evaluate_certified(plans: dict[int, Plan], root: int, backend=None) -> Evalu
             return Evaluation(array, scale, "float64")
     array, scale, _ = _run_all(plans, root, ExtendedRangeBackend())
     return Evaluation(array, scale, "extended")
+
+
+def evaluate_by_column(plans: dict[int, Plan], root: int) -> tuple[np.ndarray, np.ndarray]:
+    """The semantics of body `root` with an exponent per entry, as the third evaluation of
+    `evaluate_certified`, each column with a scale of its own: an array whose column `i` is
+    column `i` of the semantics divided by ``exp(log_scales[i])``, and `log_scales`, minus
+    infinity for a column of zeros.  The columns are the values of the body's inputs, so
+    a column far below the others keeps its relative precision, which one scale for the
+    whole array would lose.
+
+        >>> from pylea.compile.lower import compile_program
+        >>> from pylea.ir.body import BodyBuilder
+        >>> from pylea.ir.prim import Prim
+        >>> from pylea.ir.program import Program
+        >>> b = BodyBuilder()
+        >>> x = b.fresh(1)
+        >>> (y,) = b.emit(Prim.from_matrix([[1e-200, 1.0], [3e-200, 1.0]]), (x,))
+        >>> (z,) = b.emit(Prim.from_matrix([[1e-200, 1.0], [1e-200, 1.0]]), (x,))
+        >>> both = b.emit(Prim.and_(), (y, z))
+        >>> plans, root = compile_program(Program((b.finish((x,), both),), 0))
+        >>> evaluate_certified(plans, root).array[:, 0].tolist()      # about 1e-400
+        [0.0, 0.0]
+        >>> array, scales = evaluate_by_column(plans, root)
+        >>> (array[:, 0] / array[:, 0].sum()).round(12).tolist()
+        [0.625, 0.375]
+    """
+    B = ExtendedRangeBackend()
+    memo: dict[int, tuple] = {}
+    for i in _callees_first(plans, root):
+        memo[i] = run(plans[i], memo.__getitem__, B)
+    t, scale, _record = memo[root]
+    plan = plans[root]
+    shape = (1 << plan.out_bits, 1 << plan.in_bits)
+    mantissa, exponent = _parts(t)
+    mantissa, exponent = mantissa.reshape(shape), exponent.reshape(shape)
+    top = exponent.max(axis=0)
+    zero = ~np.isfinite(top)
+    top = np.where(zero, 0.0, top)
+    array = _shifted(mantissa, exponent - top)
+    peak = array.max(axis=0)
+    array = array / np.where(peak > 0, peak, 1.0)
+    log_scales = np.where(zero, -math.inf,
+                          float(scale) + top * math.log(2.0) + np.log(np.where(peak > 0, peak,
+                                                                               1.0)))
+    return array, log_scales
 
 
 def _run_all(plans: dict[int, Plan], root: int, B) -> tuple[np.ndarray, float, bool]:

@@ -338,4 +338,4 @@ def test_a_pp_declared_to_return_a_real_may_return_a_variable_of_a_narrower_clas
                                         "Probability"):
         @PP
         def narrower() -> Probability:
-            return 2 * Probability.beta(2, 8)
+            return 2 * Probability.beta(2, 8)  # pyright: ignore[reportReturnType]

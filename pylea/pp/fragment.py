@@ -17,7 +17,8 @@ the parameters drawn outside every term.  A parameter is *sampled* where a reade
 do not cover reads it (a comparison, `map`, `log`, `Phi`, `minimum`, `maximum`, a division
 by a parameter, a coin flip of a polynomial whose Bernstein coefficients leave ``[0, 1]``),
 where its prior has no Gauss rule, where it reaches a continuous output or the argument of
-a term, or where a coin flip or categorical draw reading it also reads a sampled value.
+a term, where a coin flip or categorical draw reading it also reads a sampled value, or
+where another stick of its Dirichlet draw is sampled, a draw being sampled as a whole.
 Rule 2 of elimination is decided first, so a conjugate observation updates the prior a
 parameter is sampled from.  Every other parameter is *eligible* for a Gauss rule.
 

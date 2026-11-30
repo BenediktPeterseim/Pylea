@@ -408,7 +408,8 @@ class _Instance:
     categorical draw, and the ops rule 2 removes."""
 
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "removed",
-                 "calls", "log_factors", "lowered", "constants", "zero", "data", "terms")
+                 "calls", "log_factors", "lowered", "constants", "zero", "data", "terms",
+                 "known")
 
     def __init__(self, body: int):
         self.body = body
@@ -428,7 +429,9 @@ class _Instance:
         # the value it reads; and the terms whose arguments are not numbers, each with
         # the analysis of its program.
         self.data: dict[int, Value] = {}
-        self.terms: dict[int, tuple[Term, _Eliminator | None, _Instance | None]] = {}
+        # The constant bit each discrete input is known to hold, or None.
+        self.known: tuple[int | None, ...] = ()
+        self.terms: dict[int, tuple[Term, _Eliminator, _Instance]] = {}
         self.removed: set[int] = set()
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
@@ -477,6 +480,7 @@ class _Eliminator:
         if closed and (index, known) in self._closed:
             return self._closed[(index, known)]
         instance = _Instance(index)
+        instance.known = known
         values: dict[int, Value | None] = dict(zip(body.inputs, inputs))
         # The wires known to hold a constant bit, as the inputs a caller sets to constants.
         bits: dict[int, int] = {w: b for w, b in zip(body.inputs, known) if b is not None}
@@ -617,9 +621,8 @@ class _Eliminator:
                     "so its value is a continuous variable computed from a discrete one, "
                     "which the batched evaluation does not compute")
         self._sample(opaque.params)
-        if isinstance(program, Body):
-            instance.terms[j] = (term, None, None)
-            return opaque
+        # A DPP has discrete inputs only, which are constants here, so its term is a number.
+        assert isinstance(program, PPBody)
         sub = _Eliminator(self.program, self.describe, sampling=True)
         inputs: list[Value | None] = []
         for w in program.inputs:
@@ -800,9 +803,9 @@ class _Eliminator:
         """For the batched evaluation: every parameter marked as sampled or not, after rule
         2 has been decided.  A parameter is sampled where a reader the rules do not cover
         reads it, where its prior has no Gauss rule, where it reaches `outputs`, the values
-        of the continuous outputs, or the argument of a term, or where a coin flip or a
-        categorical draw reading it reads a sampled parameter too; such a reader becomes a
-        data op.  The other parameters, and the forms and degrees of the coin flips
+        of the continuous outputs, or the argument of a term, where a coin flip or a
+        categorical draw reading it reads a sampled parameter too, or where another stick
+        of its Dirichlet draw is sampled; such a reader becomes a data op.  The other parameters, and the forms and degrees of the coin flips
         reading them, are those of elimination."""
         assert self.sampling
         self._sample([p for v in outputs if v is not None for p in _read_params(v)])
@@ -810,6 +813,9 @@ class _Eliminator:
         while self._changed:
             self._changed = False
             for instance in self._instances(top):
+                for params in instance.draws.values():
+                    if any(p.sampled for p in params):
+                        self._sample(params)    # a Dirichlet draw is sampled as a whole
                 for j, poly in list(instance.flips.items()):
                     if j not in instance.removed and any(p.sampled for p in poly.params()):
                         self._sample(poly.params())
@@ -981,17 +987,19 @@ class _Eliminator:
     # pass 3 -----------------------------------------------------------------------------
 
     def rules(self) -> None:
-        """Every parameter's Gauss rule for its remaining degree, and the logarithms of the
-        constants of its updates."""
+        """Every parameter's Gauss rule for its remaining degree, but for a sampled one, and
+        the logarithms of the constants of the updates of every parameter."""
         for p in self.params:
-            if p.sampled:
-                continue                    # sampled, or in elimination read by nothing
+            if p.kind not in ("beta", "gamma"):
+                continue                    # drawn from a prior rule 2 does not update
             degree = max(p.degree, 1)
             if p.kind == "beta":
                 a, b = p.prior
                 if p.observed_true or p.observed_false:
                     p.log_factor = _beta_log_moment(a, b, p.observed_true, p.observed_false)
                     a, b = a + p.observed_true, b + p.observed_false
+                if p.sampled:
+                    continue
                 try:
                     p.rule = gauss.beta_rule(a, b, degree)
                 except gauss.RuleNotCertified as exc:
@@ -1001,6 +1009,8 @@ class _Eliminator:
                 if p.survived:
                     p.log_factor = -shape * math.log1p(float(p.survived) / rate)
                     rate = rate + float(p.survived)
+                if p.sampled:
+                    continue
                 try:
                     p.rule = gauss.gamma_rule(shape, rate, float(p.base), degree)
                 except gauss.RuleNotCertified as exc:
@@ -1030,21 +1040,59 @@ def _beta_log_moment(a: float, b: float, k: int, l: int) -> float:
 
 # -- lowering ----------------------------------------------------------------------------
 
-class _Lowering:
-    """Pass 3's construction of the DPP program, one body per call of a PP body."""
+class _Site:
+    """For the batched evaluation: one call of a PP body whose lowering reads the sample
+    index, with the slot of each of its data tables by op position, and the site of each
+    call below it that reads the sample index too."""
 
-    def __init__(self, eliminator: _Eliminator):
+    __slots__ = ("instance", "slots", "children")
+
+    def __init__(self, instance: _Instance):
+        self.instance = instance
+        self.slots: dict[int, int] = {}
+        self.children: dict[int, _Site] = {}
+
+
+class _Lowering:
+    """Pass 3's construction of the DPP program, one body per call of a PP body.
+
+    With `index_bits` above 0 it lowers for the batched evaluation: a body whose lowering
+    reads the sample index, of `index_bits` one-bit wires, takes it as its first inputs and
+    is lowered once per call, each data op becoming a `DATA` table over the index with a
+    slot of its own, and each term computed per sample a table of the weight its run has,
+    0 where the term's program has total probability 0.  `slots` holds the site and op
+    position of each slot, and `site` that of the main body.
+    """
+
+    def __init__(self, eliminator: _Eliminator, index_bits: int = 0):
         self.e = eliminator
         program = eliminator.program
         self.dpp_index = {i: k for k, i in enumerate(
             i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
         self.table: list[Body] = [b.with_callees(self.dpp_index.__getitem__)
                                   for b in program.bodies if isinstance(b, Body)]
+        self.index_bits = index_bits
+        self.slots: list[tuple[_Site, int]] = []
+        self._reads_index: dict[int, bool] = {}
 
-    def lower(self, instance: _Instance, incoming: list[Param]) -> tuple[int, list[Param]]:
+    def reads_index(self, instance: _Instance) -> bool:
+        """Whether the lowering of `instance` reads the sample index: it has a data op or a
+        term computed per sample, or a call below it has."""
+        if not self.index_bits:
+            return False
+        found = self._reads_index.get(id(instance))
+        if found is None:
+            found = bool(instance.data or instance.terms) or any(
+                self.reads_index(inner) for inner in instance.calls.values())
+            self._reads_index[id(instance)] = found
+        return found
+
+    def lower(self, instance: _Instance, incoming: list[Param],
+              site: _Site | None = None) -> tuple[int, list[Param]]:
         """The index of the DPP body for `instance`, whose continuous inputs depend on the
         parameters `incoming`, and the parameters its index outputs carry.  A call with a
-        discrete interface is lowered once for every call of its body."""
+        discrete interface is lowered once for every call of its body, unless it reads the
+        sample index; `site` is then the site of this call, which the lowering fills."""
         if instance.lowered is not None:
             return instance.lowered
         program = self.e.program
@@ -1055,6 +1103,11 @@ class _Lowering:
         wires: dict[int, int] = {}
         index: dict[Param, tuple[int, ...]] = {}
         inputs: list[int] = []
+        sample: tuple[int, ...] = ()
+        if self.reads_index(instance):
+            assert site is not None
+            sample = tuple(builder.fresh(1) for _ in range(self.index_bits))
+            inputs.extend(sample)
         for w in body.inputs:
             kind = kinds[w]
             if isinstance(kind, int):
@@ -1078,8 +1131,13 @@ class _Lowering:
                 inner_body = program.bodies[callee]
                 assert isinstance(inner_body, PPBody)
                 passed = _wide(_params_of(instance.values.get(w) for w in op.args))
-                child, outgoing = self.lower(inner, passed)
-                args = [wires[w] for w in op.args if isinstance(kinds[w], int)]
+                below = None
+                if self.reads_index(inner):
+                    assert site is not None
+                    below = site.children[j] = _Site(inner)
+                child, outgoing = self.lower(inner, passed, below)
+                args = list(sample) if below is not None else []
+                args.extend(wires[w] for w in op.args if isinstance(kinds[w], int))
                 for p in passed:
                     args.extend(index[p])
                 outs = builder.emit(child, tuple(args))
@@ -1093,14 +1151,20 @@ class _Lowering:
                     at += p.index_bits
             elif isinstance(callee, Draw):
                 for p in instance.draws[j]:
-                    if p.rule is None:
-                        continue                    # a draw nothing reads
-                    if p.index_bits:
-                        index[p] = self._drawn(builder, p)
                     _emit_factor(builder, p.log_factor)
+                    if p.rule is not None and p.index_bits:
+                        index[p] = self._drawn(builder, p)
             elif j in instance.constants:
                 pattern, bits = instance.constants[j]
                 outs = builder.emit(Prim.const(pattern, bits), ())
+                wires.update(zip(op.outs, outs))
+            elif j in instance.data or j in instance.terms:
+                assert site is not None
+                site.slots[j] = len(self.slots)
+                self.slots.append((site, j))
+                outs = builder.emit(Prim.data_table(
+                    site.slots[j], self.index_bits, len(op.outs) if j in instance.data else 0,
+                    discardable=j in instance.data), sample)
                 wires.update(zip(op.outs, outs))
             elif isinstance(callee, Flip):
                 (wires[op.outs[0]],) = self._flip(builder, instance.forms[j], index)
@@ -1118,7 +1182,7 @@ class _Lowering:
         _emit_factor(builder, math.fsum(instance.log_factors))
         self.table.append(builder.finish(inputs, outputs))
         result = len(self.table) - 1, outgoing
-        if all(isinstance(kinds[w], int) for w in body.inputs + body.outputs):
+        if all(isinstance(kinds[w], int) for w in body.inputs + body.outputs) and not sample:
             instance.lowered = result
         return result
 
@@ -1202,8 +1266,9 @@ def _params_of(values) -> list[Param]:
 
 
 def _wide(params: list[Param]) -> list[Param]:
-    """Those of `params` whose rule has more than one point, so an index of wires."""
-    return [p for p in params if p.index_bits]
+    """Those of `params` whose rule has more than one point, so an index of wires; a
+    sampled parameter has no rule and no index."""
+    return [p for p in params if p.rule is not None and p.index_bits]
 
 
 def eliminated_program(program: PPProgram,

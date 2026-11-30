@@ -9,9 +9,13 @@ given input pattern `i`.  Build one with a classmethod rather than with the cons
     >>> Prim.and_().matrix.tolist()
     [[1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
 
-Every tag but `MATRIX` derives its matrix from the tag and `params`, and shares one array
-between equal primitives.  `MATRIX` carries its own, and is identified by a hash of the
-bytes, so two equal arrays are interchangeable.
+Every tag but `MATRIX` and `DATA` derives its matrix from the tag and `params`, and shares
+one array between equal primitives.  `MATRIX` carries its own, and is identified by a hash
+of the bytes, so two equal arrays are interchangeable.  `DATA` is a table the batched
+evaluation of a PP (`pylea.pp.batched`) supplies anew for each part of its samples: it is
+identified by its slot, not by its matrix, which it carries only once a part has supplied
+it, so that a program compiled once serves every part, and two tables equal in one part are
+never taken for one.
 
 Two properties of the matrix decide what `pylea.simplify` may do with an op.  Both are read
 off the array for `MATRIX` and taken from the tag otherwise:
@@ -53,6 +57,7 @@ class Tag(Enum):
     FLIP = auto()           # 0 -> 1, Bernoulli(p)
     UNIFORM = auto()        # 0 -> k, uniform
     MATRIX = auto()         # an opaque matrix: a CPT, or a table a caller supplied
+    DATA = auto()           # a table supplied per part of the batched evaluation
     OBSERVE = auto()        # 1 -> 0, conditioning
     EQUATE = auto()         # 2k -> k, conditioning on equality
     ITE = auto()            # (1 + 2k) -> k
@@ -87,20 +92,25 @@ class Prim:
     in_bits: int
     out_bits: int
     params: tuple = ()
-    # Set only for MATRIX; other tags derive their matrix from `tag` and `params`.
+    # Set only for MATRIX and DATA; other tags derive their matrix from `tag` and `params`.
     data: np.ndarray | None = field(default=None, repr=False)
 
     @property
     def matrix(self) -> np.ndarray:
-        """The ``(2**out_bits, 2**in_bits)`` matrix this primitive stands for."""
+        """The ``(2**out_bits, 2**in_bits)`` matrix this primitive stands for.  Raises
+        `ValueError` for a `DATA` table no part has supplied."""
         if self.data is not None:
             return self.data
+        if self.tag is Tag.DATA:
+            raise ValueError(f"the data table of slot {self.params[0]} has no matrix until "
+                             "a part supplies one")
         return _DERIVED[self.tag](self)
 
     def _key(self) -> tuple:
         """The value this primitive is equal and hashed by."""
-        # A derived primitive is determined by its tag and params; MATRIX needs its content.
-        # The digest is computed on demand, since hashing a large CPT is not free.
+        # A derived primitive is determined by its tag and params, and a DATA table by its
+        # slot; MATRIX needs its content.  The digest is computed on demand, since hashing a
+        # large CPT is not free.
         if self.tag is not Tag.MATRIX:
             return (self.tag, self.in_bits, self.out_bits, self.params)
         assert self.data is not None            # MATRIX always carries its array
@@ -121,8 +131,8 @@ class Prim:
         """Whether every column of the matrix is 0/1 with at most one 1."""
         # Every built-in but FLIP and UNIFORM is a function or a constraint, both of
         # which have 0/1 columns.
-        if self.tag in STOCHASTIC:
-            return False
+        if self.tag in STOCHASTIC or self.tag is Tag.DATA:
+            return False                    # a DATA table is a function in some parts only
         if self.tag is Tag.MATRIX:
             return self._array_property("_det_cache", is_indicator)
         return True
@@ -130,9 +140,12 @@ class Prim:
     @property
     def is_discardable(self) -> bool:
         """Whether every column of the matrix sums to 1."""
-        # Every built-in but OBSERVE and EQUATE has columns summing to 1.
+        # Every built-in but OBSERVE and EQUATE has columns summing to 1; a DATA table says
+        # whether it does in every part.
         if self.tag is Tag.MATRIX:
             return self._array_property("_disc_cache", is_stochastic)
+        if self.tag is Tag.DATA:
+            return self.params[1]
         return self.tag not in CONDITIONING
 
     def _array_property(self, slot: str, test) -> bool:
@@ -212,6 +225,29 @@ class Prim:
             raise ValueError("a matrix must be non-negative")
         a.flags.writeable = False
         return cls(Tag.MATRIX, in_bits, out_bits, (), a)
+
+    @classmethod
+    def data_table(cls, slot: int, in_bits: int, out_bits: int, discardable: bool,
+                   arr=None) -> Prim:
+        """The `DATA` table of `slot`, of the given arity, whose every column sums to 1 in
+        every part where `discardable`, holding the matrix `arr` where it is given.
+
+            >>> table = Prim.data_table(3, 1, 1, True)
+            >>> table == Prim.data_table(3, 1, 1, True, [[0.5, 0.25], [0.5, 0.75]])
+            True
+            >>> table.is_deterministic, table.is_discardable
+            (False, True)
+
+        Raises `ValueError` for a matrix of another shape, or one `from_matrix` refuses.
+        """
+        matrix = None
+        if arr is not None:
+            matrix = cls.from_matrix(arr).data
+            assert matrix is not None
+            if matrix.shape != (1 << out_bits, 1 << in_bits):
+                raise ValueError(f"the data table of slot {slot} is "
+                                 f"{1 << out_bits} x {1 << in_bits}; got {matrix.shape}")
+        return cls(Tag.DATA, in_bits, out_bits, (slot, bool(discardable)), matrix)
 
     def __post_init__(self) -> None:
         if self.in_bits < 0 or self.out_bits < 0:
