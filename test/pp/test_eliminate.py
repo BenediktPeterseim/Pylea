@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
-                   Rate, UInt, count, exp, flip, observe)
+                   Rate, UInt, count, exp, flip, observe, prob)
 from pylea.ir.prim import Prim
 from pylea.ir.reference import semantics
 from pylea.pp.eliminate import eliminated_program
@@ -298,8 +298,10 @@ def test_an_uncovered_reader_raises_naming_the_parameter():
     def through_exp() -> Bool:
         return flip(exp(-Probability.beta(2, 3)))
 
-    with pytest.raises(ExactInferenceInfeasible, match=r"reads exp of a parameter that is "
-                                                       r"not a rate"):
+    with pytest.raises(ExactInferenceInfeasible,
+                       match=r"flip at step 4 of 'through_exp' reads Probability.beta\(2, 3\) "
+                             r"at step 1 of 'through_exp' through exp of a parameter that is "
+                             r"not a rate"):
         through_exp.eliminated()
 
     # (2 p - 1)**2, whose Bernstein coefficients are 1, -1, 1; the syntax refuses it
@@ -334,3 +336,76 @@ def test_a_pp_with_a_continuous_input_has_no_eliminated_dpp():
 
     with pytest.raises(TypeError, match="continuous input or output"):
         train.eliminated()
+
+
+def test_a_rate_read_at_times_of_no_small_integer_ratio_is_refused():
+    @PP
+    def missions() -> Bool:
+        lam = Rate.gamma(1.26, 7.17e3)
+        return flip(1 - exp(-24 * lam)) & flip(1 - exp(-0.1 * lam))
+
+    with pytest.raises(ExactInferenceInfeasible, match=r"is read at the times 0.1, 24.0"):
+        missions.eliminated()
+
+
+def test_an_observed_survival_leaves_the_base_time_alone():
+    @PP
+    def after_test() -> Bool:
+        lam = Rate.gamma(1.26, 7.17e3)
+        observe(~flip(1 - exp(-1000.3 * lam)))          # absorbed by rule 2
+        return flip(1 - exp(-24 * lam))
+
+    np.testing.assert_allclose(eliminated_semantics(after_test).ravel(),
+                               [math.exp(-1.26 * math.log1p(24 / (7.17e3 + 1000.3))) *
+                                math.exp(-1.26 * math.log1p(1000.3 / 7.17e3)),
+                                (1 - math.exp(-1.26 * math.log1p(24 / (7.17e3 + 1000.3))))
+                                * math.exp(-1.26 * math.log1p(1000.3 / 7.17e3))],
+                               rtol=1e-12)
+
+
+def test_a_factor_above_the_largest_float_is_kept():
+    @PP
+    def weighed() -> Bool:
+        p = Probability.beta(2, 5)
+        for _ in range(3):
+            observe(flip(p), if_true=1e300)
+        return flip(p)
+
+    matrix, log_scale = weighed.eliminated().matrix()
+    total = math.log(float(np.sum(matrix))) + log_scale
+    expected = 3 * math.log(1e300) + math.log(2 * 3 * 4 / (7 * 8 * 9))
+    assert total == pytest.approx(expected, rel=1e-13)
+    assert float(prob(weighed)) == pytest.approx(5 / 10, rel=1e-13)
+
+
+def test_a_call_with_a_discrete_interface_is_analysed_once_and_keeps_its_factor():
+    @PP
+    def seen() -> Bool:
+        theta = Probability.beta(2, 3)
+        observe(flip(theta))
+        return flip(theta)
+
+    @PP
+    def level0() -> Bool:
+        return seen() & seen()
+
+    layers = [level0]
+    for depth in range(14):
+        below = layers[-1]
+
+        @PP
+        def above() -> Bool:
+            return below() | below()
+
+        layers.append(above)
+    top = layers[-1]
+    program = top.eliminated().program()
+    assert len(program.bodies) <= 20                    # one body per level, not per call
+
+    @PP
+    def twice() -> Bool:
+        return seen() | seen()
+
+    matrix, log_scale = twice.eliminated().matrix()
+    total = float(np.sum(matrix)) * math.exp(log_scale)
+    assert total == pytest.approx((2 / 5) ** 2, rel=1e-13)      # one factor per call

@@ -148,9 +148,9 @@ class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         """What a message of elimination calls the step at `op` of `body` of this PP's
         program: the name it was recorded under, and the definition it is in."""
         assembly = self._assembled()
-        written = assembly.op_names.get(body, {}).get(op, f"step {op + 1}")
+        written = assembly.op_names.get(body, {}).get(op, "the step")
         where = assembly.body_names.get(body, self.name())
-        return f"{written} in {where!r}"
+        return f"{written} at step {op + 1} of {where!r}"
 
     def compiled(self, **kwargs):
         """`compiled` of the eliminated DPP (`eliminated`)."""

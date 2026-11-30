@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import sys
 from fractions import Fraction
 from typing import Any, ClassVar, Self, overload
 
@@ -109,11 +110,7 @@ def _range_of(operation: Operation, ranges: list[tuple[float, float]]
         return -high, -low
     if operation is Operation.EXP:
         (low, high), = ranges
-        exact = {-math.inf: 0.0, 0.0: 1.0, math.inf: math.inf}
-        lower = exact.get(low, math.nextafter(math.exp(low), -math.inf))
-        upper = exact.get(high, math.nextafter(math.exp(high), math.inf)
-                          if high < 710 else math.inf)
-        return max(lower, 0.0), upper
+        return max(_exp_bound(low, -math.inf), 0.0), _exp_bound(high, math.inf)
     (a, b), (c, d) = ranges
     if operation is Operation.ADD:
         return _down(_exact(a) + _exact(c)), _up(_exact(b) + _exact(d))
@@ -125,6 +122,19 @@ def _range_of(operation: Operation, ranges: list[tuple[float, float]]
     assert operation is Operation.DIV and c == d and c != 0 and math.isfinite(c)
     bounds = [_exact(x) / Fraction(c) if math.isfinite(x) else x / c for x in (a, b)]
     return _down(min(bounds)), _up(max(bounds))
+
+
+def _exp_bound(x: float, outwards: float) -> float:
+    """``exp(x)`` rounded towards `outwards`: exact at minus infinity, 0 and infinity, the
+    largest float or infinity beyond the float range, and one step out otherwise, since
+    `math.exp` is within a step of the true value."""
+    exact = {-math.inf: 0.0, 0.0: 1.0, math.inf: math.inf}
+    if x in exact:
+        return exact[x]
+    try:
+        return math.nextafter(math.exp(x), outwards)
+    except OverflowError:
+        return math.inf if outwards > 0 else sys.float_info.max
 
 
 def _class_of(low: float, high: float) -> type[Real]:
@@ -443,12 +453,28 @@ class Probabilities(Continuous):
 
     @classmethod
     def _accepted(cls, value, what: str) -> Probabilities:
-        """`value` where a `cls` is expected: a variable of `cls`.  Raises `TypeError`
-        otherwise; a point of a simplex has no constants here."""
+        """`value` where a `cls` is expected: a variable of `cls`, or a point of the
+        simplex given as a list of probabilities in the order of the elements or as a
+        mapping from element to probability, which becomes a constant.  Raises `TypeError`
+        for any other variable and `ValueError` for a point that is not one."""
         if isinstance(value, Probabilities) and type(value).over is cls.over:
             return value
-        raise TypeError(f"{what} must be a {cls.__name__}; got "
-                        f"{type(value).__name__}")
+        if isinstance(value, (Variable, Continuous)) or not isinstance(value, (
+                list, tuple, dict)):
+            raise TypeError(f"{what} must be a {cls.__name__}; got "
+                            f"{type(value).__name__}")
+        return cls.const(value, what)
+
+    @classmethod
+    def const(cls, value, what: str = "Probabilities.const") -> Probabilities:
+        """The point `value` of the simplex as a constant of a PP: a list of probabilities
+        in the order of the elements, or a mapping from element to probability.  Raises
+        `ValueError` for a negative probability, probabilities not summing to 1, or a list
+        or mapping that does not match the elements."""
+        (constant,) = cls._point(value, what)
+        point = constant.value
+        assert isinstance(point, tuple)
+        return _recorded(constant, (), cls, f"{cls.__name__}({list(point)})", 0.0, 1.0)
 
     @staticmethod
     def dirichlet(element_type, concentrations) -> Probabilities:
@@ -500,7 +526,12 @@ class Probabilities(Continuous):
         the order of the elements or as a mapping from element to probability.  Raises
         `ValueError` for a negative probability, probabilities not summing to 1, or a
         mapping or list that does not match the elements."""
-        over = type(self).over
+        return type(self)._point(value, what)
+
+    @classmethod
+    def _point(cls, value, what: str) -> tuple[Constant]:
+        """The constant op of the point `value`, checked as `_constants` says."""
+        over = cls.over
         assert over is not None
         elements = list(over.elements)
         if isinstance(value, dict):

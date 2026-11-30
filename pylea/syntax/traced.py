@@ -196,6 +196,20 @@ def _value_key(t, value) -> object:
     return t.encoding()(value).to_bits()
 
 
+def _within_ranges(f, args: tuple, shown: str) -> None:
+    """Nothing, or `ValueError` where a real argument's range does not lie within the range
+    of the input of `f` it is given for, which may be narrower than its type's, as for an
+    input `Traced.make_input` made of a variable."""
+    for i, (arg, x) in enumerate(zip(args, f.input_variables())):
+        bounds = getattr(x, "range", None)
+        given = getattr(arg, "range", None)
+        if bounds is not None and given is not None and not (
+                bounds[0] <= given[0] <= given[1] <= bounds[1]):
+            raise ValueError(f"{shown}: argument {i + 1} must lie within "
+                             f"[{bounds[0]}, {bounds[1]}], the range of the input; got "
+                             f"[{given[0]}, {given[1]}]")
+
+
 def _accepted(value, t, what: str):
     """`value` where a variable of type `t` is expected: by `as_variable` for a discrete
     type, by the type itself for a continuous one."""
@@ -685,6 +699,8 @@ class Traced(ABC):
             _accepted(arg, t, f"{shown}: argument {i + 1}"
                       + (f" ({names[i]})" if i < len(names) else ""))
             for i, (arg, t) in enumerate(zip(args, declared)))
+        if calls_a_definition:
+            _within_ranges(f, args, shown)
         for i, arg in enumerate(args):
             owner = arg.to_be_used_within()
             if owner is not self:
@@ -1171,6 +1187,14 @@ class Traced(ABC):
         made = type(self)._from_program(program, input_types, output_types, self.name(),
                                         parameter_names, output_names, shapes,
                                         output_shapes)
+        if kind == "open":
+            # A new input keeps the range of the variable it stands for, which the
+            # steps reading it rely on.
+            for f, x in zip(found, made.input_variables()[-len(found):]):
+                bounds = getattr(f.variable, "range", None)
+                narrow = getattr(x, "_narrow", None)
+                if bounds is not None and narrow is not None:
+                    narrow(*bounds)
         made.__moves = self.__moves + (moved,)
         made._carry_names_of(self)
         made.__labels = None

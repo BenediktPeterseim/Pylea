@@ -116,3 +116,49 @@ def test_importance_of_a_pp_equals_separate_do_queries():
     sampled = importance(cooling_fails, "pump_a", method="smc", rel_err=0.2, seed=0)
     assert sampled["pump_a"].if_true.low <= table["pump_a"].if_true <= \
         sampled["pump_a"].if_true.high
+
+
+def test_a_probabilities_input_takes_a_point_of_the_simplex():
+    @PP
+    def takes(w: Probabilities[Party]) -> Party:
+        return Party.random(w)
+
+    pmf = probability_mass_function(takes, [0.2, 0.3, 0.5])
+    assert [pmf[e] for e in ("con", "lab", "lib")] == pytest.approx([0.2, 0.3, 0.5])
+    pmf = probability_mass_function(takes, {"lab": 1.0})
+    assert pmf["lab"] == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="sum to 1"):
+        probability_mass_function(takes, [0.5, 0.5, 0.5])
+
+
+def test_an_opened_variable_keeps_its_range():
+    @PP
+    def narrow() -> Bool:
+        p = Probability.beta(2, 3)
+        r = 0.5 * p
+        return flip(2 * r)
+
+    opened = narrow.make_input("r")
+    assert float(prob(opened, 0.25)) == pytest.approx(0.5)
+    with pytest.raises(ValueError, match=r"must lie within \[0.0, 0.5\], the range of the "
+                                         r"input; got \[0.9, 0.9\]"):
+        prob(opened, 0.9)
+
+
+def test_equality_of_a_continuous_variable_raises_inside_a_definition():
+    with pytest.raises(TypeError, match="== and != do not apply to a continuous variable"):
+        @PP
+        def compared() -> Bool:
+            p = Probability.beta(2, 3)
+            return flip(0.9) if p == 0.5 else flip(0.1)
+
+
+def test_exp_beyond_the_float_range_has_an_infinite_range():
+    @PP
+    def large() -> Bool:
+        lam = Rate.gamma(1, 1)
+        big = exp(lam + 710.0)
+        assert big.range == (math.inf, math.inf) or big.range[1] == math.inf
+        return flip(0.5)
+
+    assert float(prob(large)) == 0.5

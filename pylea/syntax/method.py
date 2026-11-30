@@ -102,7 +102,7 @@ def query_target(f, what: str, *, outputs: tuple | None = None, output_kind: str
     takes, gives = f.input_types(), f.output_types()
     if outputs is not None and gives != outputs:
         raise ValueError(
-            f"{what} needs a DPP with {output_kind}; {f.name()!r} takes "
+            f"{what} needs a {type(f).__name__} with {output_kind}; {f.name()!r} takes "
             f"{_types_in_words(takes)} and returns {_types_in_words(gives)}.")
     return f
 

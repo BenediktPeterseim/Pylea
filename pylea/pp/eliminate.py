@@ -65,7 +65,7 @@ class Param:
     rule 2."""
 
     __slots__ = ("index", "kind", "prior", "where", "degree", "times", "observed_true",
-                 "observed_false", "survived", "rule", "base")
+                 "observed_false", "survived", "rule", "base", "log_factor")
 
     def __init__(self, index: int, kind: str, prior: tuple[float, float], where: str):
         self.index = index
@@ -79,6 +79,8 @@ class Param:
         self.survived = Fraction(0)
         self.rule: gauss.Rule | None = None
         self.base = Fraction(1)
+        # The logarithm of the probability of its observations absorbed by rule 2.
+        self.log_factor = 0.0
 
     @property
     def points(self) -> int:
@@ -171,12 +173,13 @@ class Point:
 
 
 class Opaque:
-    """A value the rules do not see through, with the reason."""
+    """A value the rules do not see through, with the reason and the parameters it read."""
 
-    __slots__ = ("reason",)
+    __slots__ = ("reason", "params")
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, read=()):
         self.reason = reason
+        self.params: list[Param] = _params_of(read)
 
 
 type Value = Poly | Linear | Point | Opaque
@@ -189,7 +192,7 @@ def _as_poly(v: Value) -> Poly | Opaque:
         return Poly.const(v.constant)
     if isinstance(v, Opaque):
         return v
-    return Opaque("a rate itself, rather than exp of a negative multiple of it")
+    return Opaque("a rate itself, rather than exp of a negative multiple of it", [v])
 
 
 def _as_linear(v: Value) -> Linear | None:
@@ -209,9 +212,9 @@ def _applied(operation: Operation, args: list[Value]) -> Value:
         (x,) = args
         linear = _as_linear(x)
         if linear is None:
-            return Opaque("exp of a parameter that is not a rate")
+            return Opaque("exp of a parameter that is not a rate", [x])
         if any(c > 0 for c in linear.coefficients.values()):
-            return Opaque("exp of a positive multiple of a rate")
+            return Opaque("exp of a positive multiple of a rate", [x])
         result = Poly.const(1)
         for p, c in linear.coefficients.items():
             result = result * Poly.atom((p, -c))
@@ -231,7 +234,7 @@ def _applied(operation: Operation, args: list[Value]) -> Value:
         if isinstance(a, Linear) or isinstance(b, Linear):
             la, lb = _as_linear(a), _as_linear(b)
             if la is None or lb is None:
-                return Opaque("a rate added to a parameter that is not a rate")
+                return Opaque("a rate added to a parameter that is not a rate", [a, b])
             coefficients = dict(la.coefficients)
             for p, c in lb.coefficients.items():
                 coefficients[p] = coefficients.get(p, Fraction(0)) + sign * c
@@ -246,7 +249,7 @@ def _applied(operation: Operation, args: list[Value]) -> Value:
             factor = _as_poly(other)
             c = factor.constant() if isinstance(factor, Poly) else None
             if c is None:
-                return Opaque("a rate times a parameter")
+                return Opaque("a rate times a parameter", [a, b])
             return Linear(linear.constant * c, {p: k * c for p, k in
                                                   linear.coefficients.items()})
         pa, pb = _as_poly(a), _as_poly(b)
@@ -256,7 +259,7 @@ def _applied(operation: Operation, args: list[Value]) -> Value:
     divisor = _as_poly(b)
     c = divisor.constant() if isinstance(divisor, Poly) else None
     if c is None or c == 0:
-        return Opaque("division by a parameter")
+        return Opaque("division by a parameter", [a, b])
     return _applied(Operation.MUL, [a, Poly.const(1 / c)])
 
 
@@ -363,7 +366,7 @@ class _Instance:
     categorical draw, and the ops rule 2 removes."""
 
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "removed",
-                 "calls")
+                 "calls", "log_factors", "lowered")
 
     def __init__(self, body: int):
         self.body = body
@@ -374,6 +377,11 @@ class _Instance:
         self.categoricals: dict[int, Point] = {}
         self.removed: set[int] = set()
         self.calls: dict[int, _Instance] = {}
+        # The logarithms of the constants of the observations rule 2 removed here.
+        self.log_factors: list[float] = []
+        # The index of its DPP body, once lowered: kept for a call with a discrete
+        # interface, which every call of its body shares.
+        self.lowered: tuple[int, list[Param]] | None = None
 
 
 class _Eliminator:
@@ -384,7 +392,9 @@ class _Eliminator:
         self.program = program
         self.describe = describe
         self.params: list[Param] = []
-        self.factors: list[float] = []         # logarithms of the constants of rule 2
+        # The analysis of each PP body called with no continuous input and returning no
+        # continuous output: it depends on the body alone, so every such call shares it.
+        self._closed: dict[int, tuple[_Instance, list[Value | None]]] = {}
         # The DPP bodies as a table of their own, for the observation cones.
         self.dpp_index = {i: k for k, i in enumerate(
             i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
@@ -399,6 +409,10 @@ class _Eliminator:
                                                                        list[Value | None]]:
         body = self.program.bodies[index]
         assert isinstance(body, PPBody)
+        kinds = kinds_of(body)
+        closed = all(isinstance(kinds[w], int) for w in body.inputs + body.outputs)
+        if closed and index in self._closed:
+            return self._closed[index]
         instance = _Instance(index)
         values: dict[int, Value | None] = dict(zip(body.inputs, inputs))
         for j, op in enumerate(body.ops):
@@ -430,7 +444,10 @@ class _Eliminator:
                 assert isinstance(point, Point)
                 instance.categoricals[j] = point
         instance.values = {w: v for w, v in values.items() if v is not None}
-        return instance, [values.get(w) for w in body.outputs]
+        result = instance, [values.get(w) for w in body.outputs]
+        if closed:
+            self._closed[index] = result
+        return result
 
     def _drawn(self, draw: Draw, body: int, j: int, instance: _Instance) -> Value:
         where = self.describe(body, j)
@@ -458,20 +475,48 @@ class _Eliminator:
     def _covered(self, value: Value | None, body: int, j: int) -> Poly:
         poly = _as_poly(value) if value is not None else Opaque("no value")
         if isinstance(poly, Opaque):
+            read = " and ".join(p.where for p in poly.params) or "a parameter"
             raise ExactInferenceInfeasible(
-                f"elimination of parameters: the coin flip at {self.describe(body, j)} "
-                f"reads {poly.reason}, which the Gauss rules do not cover")
-        for monomial in poly.terms:
-            for (param, t), _ in monomial:
-                if t is not None:
-                    param.times.add(t)
+                f"elimination of parameters: {self.describe(body, j)} reads {read} through "
+                f"{poly.reason}, which the Gauss rules do not cover")
         return poly
 
     # pass 2 -----------------------------------------------------------------------------
 
-    def bases(self) -> None:
-        """The base time of every Gamma rate: the largest of which each time it is read
-        with is an integer multiple."""
+    def _instances(self, top: _Instance) -> list[_Instance]:
+        """`top` and every call below it, each distinct one once, callers first."""
+        found: dict[int, _Instance] = {}
+        pending = [top]
+        while pending:
+            instance = pending.pop()
+            if id(instance) in found:
+                continue
+            found[id(instance)] = instance
+            pending.extend(instance.calls.values())
+        return list(found.values())
+
+    def decide(self, top: _Instance) -> None:
+        """Rule 2 for every coin flip and categorical draw it applies to."""
+        for instance in self._instances(top):
+            body = self.program.bodies[instance.body]
+            assert isinstance(body, PPBody)
+            for j, poly in instance.flips.items():
+                self._observed_flip(instance, body, j, poly)
+            for j, point in instance.categoricals.items():
+                if point.sticks:
+                    self._observed_categorical(instance, body, j, point)
+
+    def bases(self, top: _Instance) -> None:
+        """The base time of every Gamma rate: the largest of which each time a remaining
+        coin flip reads it at is an integer multiple."""
+        for instance in self._instances(top):
+            for j, poly in instance.flips.items():
+                if j in instance.removed:
+                    continue
+                for monomial in poly.terms:
+                    for (param, t), _ in monomial:
+                        if t is not None:
+                            param.times.add(t)
         for p in self.params:
             if p.kind == "gamma" and p.times:
                 numerators = [t.numerator for t in p.times]
@@ -479,34 +524,43 @@ class _Eliminator:
                 lcm_den = math.lcm(*denominators)
                 scaled = [n * (lcm_den // d) for n, d in zip(numerators, denominators)]
                 p.base = Fraction(math.gcd(*scaled), lcm_den)
+                degree = sum(t / p.base for t in p.times)
+                if degree > _MAX_GAMMA_DEGREE:
+                    times = ", ".join(str(float(t)) for t in sorted(p.times))
+                    raise ExactInferenceInfeasible(
+                        f"elimination of parameters: the rate {p.where} is read at the "
+                        f"times {times}, which are integer multiples of no time larger than "
+                        f"{float(p.base)!r}; its Gauss rule would have degree at least "
+                        f"{degree}, and at most {_MAX_GAMMA_DEGREE} is computed")
 
-    def forms(self, instance: _Instance) -> None:
-        """Every coin flip's polynomial as a Bernstein form, checked to be covered, its
-        degrees added to its parameters; rule 2 where it applies."""
-        body = self.program.bodies[instance.body]
-        assert isinstance(body, PPBody)
-        for j, poly in instance.flips.items():
-            form = _form(poly)
-            if not form.covered():
-                name = form.params[0].where if form.params else self.describe(
-                    instance.body, j)
-                raise ExactInferenceInfeasible(
-                    f"elimination of parameters: the coin flip at "
-                    f"{self.describe(instance.body, j)} reads the parameter {name} through "
-                    "a polynomial whose Bernstein coefficients do not all lie in [0, 1], "
-                    "which the Gauss rules do not cover")
-            instance.forms[j] = form
-            if not self._observed_flip(instance, body, j, poly):
+    def forms(self, top: _Instance) -> None:
+        """Every remaining coin flip's polynomial as a Bernstein form, checked to be
+        covered, its degrees added to its parameters, and likewise for categorical
+        draws."""
+        for instance in self._instances(top):
+            for j, poly in instance.flips.items():
+                if j in instance.removed:
+                    continue
+                form = _form(poly)
+                if not form.covered():
+                    read = " and ".join(p.where for p in form.params)
+                    raise ExactInferenceInfeasible(
+                        f"elimination of parameters: "
+                        f"{self.describe(instance.body, j)} reads {read} through a "
+                        "polynomial whose Bernstein coefficients do not all lie in [0, 1], "
+                        "which the Gauss rules do not cover")
+                instance.forms[j] = form
                 for p, d in zip(form.params, form.degrees):
                     p.degree += d
-        for j, point in instance.categoricals.items():
-            if not point.sticks:
-                continue
-            if not self._observed_categorical(instance, body, j, point):
-                for p in point.sticks:
-                    p.degree += 1
-        for inner in instance.calls.values():
-            self.forms(inner)
+            for j, point in instance.categoricals.items():
+                if j not in instance.removed:
+                    for p in point.sticks:
+                        p.degree += 1
+        for p in self.params:
+            if p.kind == "gamma" and p.degree > _MAX_GAMMA_DEGREE:
+                raise ExactInferenceInfeasible(
+                    f"elimination of parameters: the rate {p.where} is read by coin flips "
+                    f"of total degree {p.degree}; at most {_MAX_GAMMA_DEGREE} is computed")
 
     def _observed_flip(self, instance: _Instance, body: PPBody, j: int, poly: Poly) -> bool:
         """Whether rule 2 removes the coin flip at `j`, having made its update."""
@@ -548,7 +602,7 @@ class _Eliminator:
                 return False
         instance.removed.add(j)
         instance.removed.update(self._cone(body, j))
-        self.factors.append(math.log(weight))
+        instance.log_factors.append(math.log(weight))
         return True
 
     def _observed_categorical(self, instance: _Instance, body: PPBody, j: int,
@@ -570,7 +624,7 @@ class _Eliminator:
                 stick.observed_true += 1
         instance.removed.add(j)
         instance.removed.update(self._cone(body, j))
-        self.factors.append(math.log(weights[observed[0]]))
+        instance.log_factors.append(math.log(weights[observed[0]]))
         return True
 
     def _graph(self, body: PPBody) -> tuple[dict[int, int], dict[int, list[int]]]:
@@ -669,8 +723,7 @@ class _Eliminator:
             if p.kind == "beta":
                 a, b = p.prior
                 if p.observed_true or p.observed_false:
-                    self.factors.append(_beta_log_moment(a, b, p.observed_true,
-                                                         p.observed_false))
+                    p.log_factor = _beta_log_moment(a, b, p.observed_true, p.observed_false)
                     a, b = a + p.observed_true, b + p.observed_false
                 try:
                     p.rule = gauss.beta_rule(a, b, degree)
@@ -679,7 +732,7 @@ class _Eliminator:
             else:
                 shape, rate = p.prior
                 if p.survived:
-                    self.factors.append(-shape * math.log1p(float(p.survived) / rate))
+                    p.log_factor = -shape * math.log1p(float(p.survived) / rate)
                     rate = rate + float(p.survived)
                 try:
                     p.rule = gauss.gamma_rule(shape, rate, float(p.base), degree)
@@ -723,7 +776,10 @@ class _Lowering:
 
     def lower(self, instance: _Instance, incoming: list[Param]) -> tuple[int, list[Param]]:
         """The index of the DPP body for `instance`, whose continuous inputs depend on the
-        parameters `incoming`, and the parameters its index outputs carry."""
+        parameters `incoming`, and the parameters its index outputs carry.  A call with a
+        discrete interface is lowered once for every call of its body."""
+        if instance.lowered is not None:
+            return instance.lowered
         program = self.e.program
         body = program.bodies[instance.body]
         assert isinstance(body, PPBody)
@@ -772,6 +828,7 @@ class _Lowering:
                 for p in instance.draws[j]:
                     if p.index_bits:
                         index[p] = self._drawn(builder, p)
+                    _emit_factor(builder, p.log_factor)
             elif isinstance(callee, Flip):
                 (wires[op.outs[0]],) = self._flip(builder, instance.forms[j], index)
             elif isinstance(callee, Categorical):
@@ -782,8 +839,12 @@ class _Lowering:
         outgoing = [p for p in returned if p not in incoming]
         for p in outgoing:
             outputs.extend(index[p])
+        _emit_factor(builder, math.fsum(instance.log_factors))
         self.table.append(builder.finish(inputs, outputs))
-        return len(self.table) - 1, outgoing
+        result = len(self.table) - 1, outgoing
+        if all(isinstance(kinds[w], int) for w in body.inputs + body.outputs):
+            instance.lowered = result
+        return result
 
     @staticmethod
     def _drawn(builder: BodyBuilder, p: Param) -> tuple[int, ...]:
@@ -865,7 +926,8 @@ def _wide(params: list[Param]) -> list[Param]:
 
 
 def eliminated_program(program: PPProgram,
-                       describe: Callable[[int, int], str] = lambda b, j: f"body {b}, op {j}"
+                       describe: Callable[[int, int], str] = (
+                           lambda b, j: f"the step at position {j} of body {b}")
                        ) -> Program:
     """The DPP program with the semantics of `program`, a PP whose main body has a
     discrete interface, by rules 1 to 3.  `describe` says what a message calls the draw or
@@ -881,33 +943,32 @@ def eliminated_program(program: PPProgram,
         raise ValueError("elimination needs a PP whose inputs and outputs are discrete")
     eliminator = _Eliminator(program, describe)
     instance, _ = eliminator.analyse(program.root, [None] * len(root.inputs))
-    eliminator.bases()
+    eliminator.decide(instance)
+    eliminator.bases(instance)
     eliminator.forms(instance)
     eliminator.rules()
     lowering = _Lowering(eliminator)
     top, _ = lowering.lower(instance, [])
-    lowering.table[top] = _with_factor(lowering.table[top], math.fsum(eliminator.factors))
     return intern(Program(tuple(lowering.table), top))
 
 
-# The smallest weight one observed coin flip carries; a smaller factor is split.
-_SMALLEST = 1e-300
+# The largest magnitude of the logarithm of the weight one observation of a constant carries;
+# a factor beyond it, as many observations of rare events give, is split into several.
+_LARGEST_LOG = 690.0
+
+# The largest degree of a Gamma rate's Gauss rule elimination computes: the rule of degree
+# 120, 61 points, took 16 s for Gamma(1.26, 7.17e6 per hour) read within 24 hours, and that
+# of degree 200 took 213 s; times whose ratio is not a small integer give degrees beyond.
+_MAX_GAMMA_DEGREE = 120
 
 
-def _with_factor(body: Body, log_factor: float) -> Body:
-    """`body` with its semantics multiplied by ``exp(log_factor)``, as observations of a
-    constant with that weight, split where it is below the smallest float."""
+def _emit_factor(builder: BodyBuilder, log_factor: float) -> None:
+    """Nothing, having recorded observations of a constant whose weights multiply to
+    ``exp(log_factor)``, split so that each weight is a float."""
     if log_factor == 0:
-        return body
-    parts = max(1, math.ceil(abs(log_factor) / -math.log(_SMALLEST))) if log_factor < 0 \
-        else 1
+        return
+    parts = max(1, math.ceil(abs(log_factor) / _LARGEST_LOG))
     each = math.exp(log_factor / parts)
-    bits = list(body.bits)
-    ops = list(body.ops)
     for _ in range(parts):
-        bits.append(1)
-        one = len(bits) - 1
-        ops.append(Op(Prim.const(1, 1), (), (one,)))
-        ops.append(Op(Prim.from_matrix(np.array([[0.0, each]])), (one,), ()))
-    return Body(tuple(bits), body.inputs, body.outputs, tuple(ops))
-
+        (one,) = builder.emit(Prim.const(1, 1), ())
+        builder.emit(Prim.from_matrix(np.array([[0.0, each]])), (one,))

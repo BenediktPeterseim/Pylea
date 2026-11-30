@@ -203,6 +203,21 @@ class Continuous(ABC):
     def _accepted(cls, value, what: str) -> Continuous:
         """`value` where a variable of this type is expected, as `as_variable` says."""
 
+    def __eq__(self, other) -> bool:
+        """Identity outside a definition, so that a variable can be put in a set or a
+        dict; inside one, `TypeError`, since equality of continuous values is no event a
+        PP can observe or a coin flip read."""
+        from pylea.syntax.traced import active_definition
+        if active_definition() is None:
+            return self is other
+        raise TypeError("== and != do not apply to a continuous variable; an event about "
+                        "a parameter is a coin flip reading it")
+
+    def __ne__(self, other) -> bool:
+        return not self.__eq__(other)
+
+    __hash__ = object.__hash__
+
 
 class Variable(ABC):
     """A random variable of some `DataType`, held as a fixed-width tuple of `Bool`s."""
