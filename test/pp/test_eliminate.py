@@ -9,14 +9,15 @@ import math
 import numpy as np
 import pytest
 
-from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
-                   Rate, UInt, count, exp, flip, observe, prob)
+from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Phi, Probabilities,
+                   Probability, Rate, Real, UInt, count, exp, flip, log, maximum, minimum,
+                   observe, prob)
 from pylea.ir.prim import Prim
 from pylea.ir.reference import semantics
 from pylea.pp.eliminate import eliminated_program
 from pylea.pp.ir import (Apply, Constant, Draw, Flip, Operation, PPBodyBuilder,
                          PPProgram)
-from pylea.pp.priors import Beta, Dirichlet, Gamma
+from pylea.pp.priors import Beta, Dirichlet, Gamma, Uniform
 from pylea.pp.reference import fixed, parameters
 
 
@@ -31,6 +32,8 @@ def _variables(prior, time: float) -> list[tuple[str, tuple]]:
     a Dirichlet prior, each with what its moments need."""
     if isinstance(prior, Beta):
         return [("beta", (prior.a, prior.b))]
+    if isinstance(prior, Uniform):
+        return [("beta", (1.0, 1.0))]
     if isinstance(prior, Gamma):
         return [("gamma", (prior.shape, prior.rate, time))]
     c = prior.concentrations
@@ -50,6 +53,8 @@ def _value(prior, us: list[float], time: float):
     """The draw's value at the basis values `us`."""
     if isinstance(prior, Beta):
         return us[0]
+    if isinstance(prior, Uniform):
+        return prior.low + (prior.high - prior.low) * us[0]
     if isinstance(prior, Gamma):
         return -math.log1p(-us[0]) / time
     w, rest = [], 1.0
@@ -317,6 +322,61 @@ def test_an_uncovered_reader_raises_naming_the_parameter():
     program = PPProgram((b.finish((), (x,)),), 0)
     with pytest.raises(ExactInferenceInfeasible, match="Bernstein coefficients"):
         eliminated_program(program)
+
+
+def test_a_uniform_prior_within_zero_to_one_is_eliminated():
+    @PP
+    def shared() -> tuple[Bool, Bool, Bool]:
+        p = Real.uniform(0.25, 0.75)
+        return flip(p), flip(p), flip(1 - p)
+
+    np.testing.assert_allclose(eliminated_semantics(shared), integrated(shared, 3),
+                               rtol=1e-12)
+    # P(all three true) = E[p**2 (1 - p)], p uniform on [0.25, 0.75]
+    exact = (0.75**3 / 3 - 0.75**4 / 4 - 0.25**3 / 3 + 0.25**4 / 4) / 0.5
+    assert math.isclose(eliminated_semantics(shared).ravel()[0b111], exact, rel_tol=1e-12)
+
+
+def test_a_parameter_read_through_a_comparison_makes_elimination_raise_naming_it():
+    @PP
+    def compared() -> Bool:
+        p = Probability.beta(2, 3)
+        return (p < 0.5) & flip(p)
+
+    with pytest.raises(ExactInferenceInfeasible,
+                       match=r"< at step 3 of 'compared' reads Probability.beta\(2, 3\) at "
+                             r"step 1 of 'compared' through a comparison"):
+        compared.eliminated()
+
+
+def test_a_normal_prior_has_no_gauss_rule():
+    @PP
+    def probit() -> Bool:
+        return flip(Phi(Real.normal(0, 1)))
+
+    with pytest.raises(ExactInferenceInfeasible,
+                       match=r"reads Real.normal\(0, 1\) at step 1 of 'probit' through a "
+                             r"draw from Normal, which has no Gauss rule"):
+        probit.eliminated()
+
+
+def test_comparisons_maps_and_functions_of_numbers_are_computed_by_elimination():
+    @PP
+    def numbers() -> tuple[Bool, Bool, Bool]:
+        quarter = Real.const(0.25)
+        root = quarter.map(math.sqrt, data_type=Probability)       # 0.5
+        tail = Phi(Real.const(-1.0))
+        clipped = minimum(maximum(log(Real.const(2.0)), 0.0), 1.0)  # log 2
+        return quarter < root, flip(root), flip(tail * clipped)
+
+    table = eliminated_semantics(numbers).ravel()
+    tail = 0.5 * math.erfc(1 / math.sqrt(2))
+    p = tail * math.log(2)
+    expected = np.zeros(8)
+    for second in (0, 1):
+        for third in (0, 1):
+            expected[0b100 | second << 1 | third] = (0.5 * (p if third else 1 - p))
+    np.testing.assert_allclose(table, expected, rtol=1e-14)
 
 
 def test_a_rate_read_with_commensurable_times_is_covered():

@@ -42,9 +42,28 @@ within the declared one.  So ``1 - exp(-24 * per_hour)`` is a `Probability`:
     ...     return flip(p)
 
 A value that is not a parameter is a constant; arithmetic with numbers makes constants
-of them.  The operations are ``+``, ``-``, ``*``, division by a number, negation and
-`exp`, the components ``w[e]`` of a `Probabilities`, and `flip` and `E.random`, whose
-probabilities may be continuous variables.
+of them.  The operations are ``+``, ``-``, ``*``, ``/``, negation, `exp`, `log`, `Phi`,
+`minimum` and `maximum`, the components ``w[e]`` of a `Probabilities`, `map` with any
+Python function (`mapped`), and `flip` and `E.random`, whose probabilities may be
+continuous variables.  The comparisons ``<``, ``<=``, ``>`` and ``>=`` give `Bool`s:
+
+    >>> @PP
+    ... def safe() -> Bool:
+    ...     return Probability.beta(2.48, 7220) <= 1e-3
+    >>> print(safe)
+    @PP
+    def safe() -> Bool:
+        w0 = Probability.beta(2.48, 7220)
+        w1 = 0.001
+        w2 = w0 <= w1
+        return w2
+
+A division by 0, the logarithm of 0 and a `map` value its declared type cannot hold are
+not values of a PP; computing one raises `ValueError`.
+
+Besides the priors above, `Real.uniform` draws from an interval, which elimination covers
+where the interval lies within ``[0, 1]``, and `Real.normal` and `Rate.lognormal` draw
+parameters that have no Gauss rule.
 """
 from __future__ import annotations
 
@@ -52,13 +71,15 @@ import math
 import numbers
 import sys
 from fractions import Fraction
+from collections.abc import Callable
 from typing import Any, ClassVar, Self, overload
 
-from pylea.pp.ir import (SCALAR, Apply, Categorical, Component, Constant, Draw, Flip,
-                         Operation, Simplex)
-from pylea.pp.priors import Beta, Dirichlet, Gamma
+from pylea.pp.ir import (SCALAR, Apply, Categorical, Compare, Component, Constant, Draw,
+                         Flip, Map, Operation, Simplex, phi)
+from pylea.pp.priors import Beta, Dirichlet, Gamma, LogNormal, Normal, Uniform
+from pylea.syntax.dpp import Bool
 from pylea.syntax.traced import Traced, active_definition
-from pylea.syntax.variable import Continuous, Variable, is_bool
+from pylea.syntax.variable import (Continuous, Variable, is_bool, require_variable_type)
 
 
 # -- ranges -----------------------------------------------------------------------------
@@ -84,7 +105,7 @@ def _exact(x: float) -> Fraction | float:
     return Fraction(x) if math.isfinite(x) else x
 
 
-def _product(a: float, b: float) -> Fraction | float:
+def _product(a: float | Fraction, b: float | Fraction) -> Fraction | float:
     """``a * b``, exactly where both are finite; a zero times an infinity is 0, as the
     bound of a product of intervals needs."""
     if a == 0 or b == 0:
@@ -111,7 +132,19 @@ def _range_of(operation: Operation, ranges: list[tuple[float, float]]
     if operation is Operation.EXP:
         (low, high), = ranges
         return max(_exp_bound(low, -math.inf), 0.0), _exp_bound(high, math.inf)
+    if operation is Operation.LOG:
+        (low, high), = ranges
+        assert 0 <= low <= high and high > 0
+        return (-math.inf if low == 0 else _log_bound(low, -math.inf),
+                _log_bound(high, math.inf))
+    if operation is Operation.PHI:
+        (low, high), = ranges
+        return _phi_bound(low, -math.inf), _phi_bound(high, math.inf)
     (a, b), (c, d) = ranges
+    if operation is Operation.MIN:
+        return min(a, c), min(b, d)
+    if operation is Operation.MAX:
+        return max(a, c), max(b, d)
     if operation is Operation.ADD:
         return _down(_exact(a) + _exact(c)), _up(_exact(b) + _exact(d))
     if operation is Operation.SUB:
@@ -119,9 +152,13 @@ def _range_of(operation: Operation, ranges: list[tuple[float, float]]
     if operation is Operation.MUL:
         corners = [_product(x, y) for x in (a, b) for y in (c, d)]
         return _down(min(corners)), _up(max(corners))
-    assert operation is Operation.DIV and c == d and c != 0 and math.isfinite(c)
-    bounds = [_exact(x) / Fraction(c) if math.isfinite(x) else x / c for x in (a, b)]
-    return _down(min(bounds)), _up(max(bounds))
+    assert operation is Operation.DIV
+    if c <= 0 <= d:
+        return -math.inf, math.inf
+    # [a, b] / [c, d] is [a, b] times [1/d, 1/c], with 1/inf = 0.
+    reciprocals = [Fraction(0) if math.isinf(y) else 1 / Fraction(y) for y in (d, c)]
+    corners = [_product(x, r) for x in (a, b) for r in reciprocals]
+    return _down(min(corners)), _up(max(corners))
 
 
 def _exp_bound(x: float, outwards: float) -> float:
@@ -135,6 +172,29 @@ def _exp_bound(x: float, outwards: float) -> float:
         return math.nextafter(math.exp(x), outwards)
     except OverflowError:
         return math.inf if outwards > 0 else sys.float_info.max
+
+
+def _log_bound(x: float, outwards: float) -> float:
+    """``log(x)`` for ``x > 0`` rounded towards `outwards`: exact at 1 and infinity, and one
+    step out otherwise, as `_exp_bound` takes `math.exp` to be."""
+    if x == 1.0 or math.isinf(x):
+        return math.log(x)
+    return math.nextafter(math.log(x), outwards)
+
+
+def _phi_bound(x: float, outwards: float) -> float:
+    """`Phi` at `x` rounded towards `outwards`, within ``[0, 1]``: exact at the infinities
+    and at 0, otherwise computed with 80 bits by mpmath and moved one step out, since the
+    float nearest to that value is within half a step of the true one."""
+    if math.isinf(x):
+        return 0.0 if x < 0 else 1.0
+    if x == 0:
+        return 0.5
+    from mpmath import mp
+
+    with mp.workprec(80):
+        nearest = float(mp.ncdf(mp.mpf(x)))
+    return min(1.0, max(0.0, math.nextafter(nearest, outwards)))
 
 
 def _class_of(low: float, high: float) -> type[Real]:
@@ -266,6 +326,40 @@ class Real(Continuous):
         return cls(definition, wire)
 
     @classmethod
+    def uniform(cls, low: float, high: float) -> Real:
+        """A parameter drawn from the uniform distribution on ``[low, high]``, of the
+        narrowest class holding that interval, so that ``Real.uniform(0, 1)`` is a
+        `Probability`.
+
+        Raises `ValueError` unless both are finite, `low` is below `high`, and the interval
+        lies within the bounds of `cls`.
+        """
+        prior = Uniform(low, high)
+        bound_low, bound_high = cls._bounds
+        if not bound_low <= prior.low < prior.high <= bound_high:
+            raise ValueError(f"{cls.__name__}.uniform: [{low}, {high}] is not within "
+                             f"[{bound_low}, {bound_high}]")
+        label = f"{cls.__name__}.uniform({_number(low)}, {_number(high)})"
+        return _recorded(Draw(prior), (), _class_of(prior.low, prior.high), label,
+                         prior.low, prior.high)
+
+    @classmethod
+    def normal(cls, mean: float, sd: float) -> Real:
+        """A parameter drawn from the normal distribution with `mean` and standard
+        deviation `sd`, a `Real`.
+
+        Raises `ValueError` unless `mean` is finite and `sd` finite and positive, and
+        `TypeError` where called as `Probability.normal` or `Rate.normal`, whose bounds a
+        normal draw does not keep.
+        """
+        if cls is not Real:
+            raise TypeError(f"{cls.__name__}.normal: a normal draw can take any real value; "
+                            "draw it as Real.normal")
+        prior = Normal(mean, sd)
+        label = f"Real.normal({_number(mean)}, {_number(sd)})"
+        return _recorded(Draw(prior), (), Real, label, -math.inf, math.inf)
+
+    @classmethod
     def const(cls, value: float) -> Real:
         """The number `value` as a constant of a PP; its class is the narrowest holding it.
 
@@ -339,19 +433,42 @@ class Real(Continuous):
         return _applied(Operation.MUL, other, self, symbol="*")
 
     def __truediv__(self, other) -> Real:
-        """This variable divided by the number `other`.  Raises `TypeError` for a variable
-        and `ZeroDivisionError` for 0."""
-        if isinstance(other, Continuous) or is_bool(other) or not isinstance(
-                other, numbers.Real):
-            raise TypeError("a continuous variable can be divided by a number; got a "
-                            f"{type(other).__name__}")
-        if float(other) == 0 or not math.isfinite(float(other)):
-            raise ZeroDivisionError("a continuous variable divided by "
-                                    f"{other!r}")
-        return _applied(Operation.DIV, self, float(other), symbol="/")
+        """This variable divided by `other`, a number or a real variable.  Raises
+        `ZeroDivisionError` for the number 0.  A divisor whose range holds 0 gives a result
+        of range the real line, and a division by 0 when the value is computed raises
+        `ValueError`."""
+        if not isinstance(other, Continuous) and not is_bool(other) and isinstance(
+                other, numbers.Real) and float(other) == 0:
+            raise ZeroDivisionError(f"a continuous variable divided by {other!r}")
+        return _applied(Operation.DIV, self, other, symbol="/")
+
+    def __rtruediv__(self, other) -> Real:
+        """The number `other` divided by this variable."""
+        return _applied(Operation.DIV, other, self, symbol="/")
 
     def __neg__(self) -> Real:
         return _applied(Operation.NEG, self, symbol="neg")
+
+    def __lt__(self, other: Real | float) -> Bool:
+        """The event that this variable is below `other`, a number or a real variable."""
+        return _compared("<", self, other)
+
+    def __le__(self, other: Real | float) -> Bool:
+        """The event that this variable is at most `other`."""
+        return _compared("<=", self, other)
+
+    def __gt__(self, other: Real | float) -> Bool:
+        """The event that this variable is above `other`."""
+        return _compared(">", self, other)
+
+    def __ge__(self, other: Real | float) -> Bool:
+        """The event that this variable is at least `other`."""
+        return _compared(">=", self, other)
+
+    def map(self, f: Callable[..., Any], *others: Real | float, data_type: type):
+        """`f` applied to this variable's value, and to those of `others` alongside it; see
+        `mapped`."""
+        return mapped(f, self, *others, data_type=data_type)
 
     def __bool__(self) -> bool:
         raise TypeError("a continuous variable has no truth value while the PP is traced; "
@@ -391,6 +508,22 @@ class Rate(Real):
         """
         prior = Gamma(shape, rate)
         label = f"Rate.gamma({_number(shape)}, {_number(rate)})"
+        return _recorded(Draw(prior), (), Rate, label, 0.0, math.inf)
+
+    @classmethod
+    def lognormal(cls, median: float, error_factor: float) -> Rate:
+        """A parameter drawn from the lognormal distribution with `median` and
+        `error_factor`, the ratio of its 95th percentile to its median, which is how the
+        industry data publish a lognormal.
+
+        Raises `ValueError` unless `median` is finite and positive and `error_factor`
+        finite and above 1.  A probability with a lognormal distribution is not a prior of
+        its own, since its values above 1 must be dealt with: a PP clips it to 1 with
+        ``minimum(q, 1)``, or leaves them out with ``observe(q <= 1)``, which are two
+        different distributions.
+        """
+        prior = LogNormal(median, error_factor)
+        label = f"Rate.lognormal({_number(median)}, {_number(error_factor)})"
         return _recorded(Draw(prior), (), Rate, label, 0.0, math.inf)
 
 
@@ -518,6 +651,11 @@ class Probabilities(Continuous):
         return _recorded(Component(index, len(elements)), (self,), Probability,
                          repr(element), 0.0, 1.0)
 
+    def map(self, f: Callable[..., Any], *others: Real | float, data_type: type):
+        """`f` applied to this point, as a mapping from element to probability, and to the
+        values of `others` alongside it; see `mapped`."""
+        return mapped(f, self, *others, data_type=data_type)
+
     def _narrow(self, low: float, high: float) -> None:
         """Nothing: a point of a simplex has no range of its own."""
 
@@ -569,6 +707,189 @@ def exp(x: Real | float) -> Real | float:
     if isinstance(x, Real):
         return _applied(Operation.EXP, x, symbol="exp")
     return math.exp(x)
+
+
+@overload
+def log(x: Real) -> Real: ...
+@overload
+def log(x: float) -> float: ...
+def log(x: Real | float) -> Real | float:
+    """The natural logarithm: a number for a number, a recorded operation for a real
+    variable, whose range is ``[log(low), log(high)]``.
+
+        >>> log(1.0)
+        0.0
+
+    Raises `ValueError` for a variable whose range reaches below 0, or is ``[0, 0]``; a
+    value of 0 when the PP is computed raises `ValueError` then.
+    """
+    if isinstance(x, Real):
+        low, high = x.range
+        if low < 0 or high <= 0:
+            raise ValueError(f"log: the variable must lie within [0, inf) and take a "
+                             f"positive value; it has range [{low}, {high}]")
+        return _applied(Operation.LOG, x, symbol="log")
+    return math.log(x)
+
+
+@overload
+def Phi(x: Real) -> Probability: ...
+@overload
+def Phi(x: float) -> float: ...
+def Phi(x: Real | float) -> Probability | float:
+    """The distribution function of the standard normal distribution: a number for a
+    number, a recorded operation for a real variable, a `Probability`.
+
+        >>> Phi(0.0)
+        0.5
+    """
+    if isinstance(x, Real):
+        result = _applied(Operation.PHI, x, symbol="Phi")
+        assert isinstance(result, Probability)
+        return result
+    return phi(float(x))
+
+
+@overload
+def minimum(x: Real, y: Real | float) -> Real: ...
+@overload
+def minimum(x: float, y: Real) -> Real: ...
+@overload
+def minimum(x: float, y: float) -> float: ...
+def minimum(x: Real | float, y: Real | float) -> Real | float:
+    """The smaller of `x` and `y`: a number for two numbers, a recorded operation where one
+    is a real variable.
+
+        >>> minimum(2.0, 3.0)
+        2.0
+    """
+    if isinstance(x, Real) or isinstance(y, Real):
+        return _applied(Operation.MIN, x, y, symbol="minimum")
+    return min(x, y)
+
+
+@overload
+def maximum(x: Real, y: Real | float) -> Real: ...
+@overload
+def maximum(x: float, y: Real) -> Real: ...
+@overload
+def maximum(x: float, y: float) -> float: ...
+def maximum(x: Real | float, y: Real | float) -> Real | float:
+    """The larger of `x` and `y`: a number for two numbers, a recorded operation where one
+    is a real variable.
+
+        >>> maximum(2.0, 3.0)
+        3.0
+    """
+    if isinstance(x, Real) or isinstance(y, Real):
+        return _applied(Operation.MAX, x, y, symbol="maximum")
+    return max(x, y)
+
+
+def _compared(relation: str, x, y) -> Bool:
+    """The `Bool` that `x` stands in `relation` to `y`, recorded."""
+    args = (_operand(x, relation), _operand(y, relation))
+    definition = _definition(relation)
+    operation = _Operation((Real, Real), (Bool,), Compare(relation), relation)
+    return _single(definition._record(operation, args, calls_a_definition=False))
+
+
+def mapped(f: Callable[..., Any], *args, data_type: type):
+    """`f` applied to the values of `args`, recorded as one step of the PP, with a result of
+    type `data_type`.
+
+    Each argument is a real variable, a `Probabilities` variable or a number; `f` receives
+    a float for a real argument and a mapping from element to probability for a
+    `Probabilities` one, and returns a value of `data_type`: a number for `Real`,
+    `Probability` or `Rate`, a mapping from element to probability, or a list in the
+    order of the elements, for ``Probabilities[E]``, and a value of the type for a discrete
+    type such as `pylea.syntax.dpp.Bool` or an `pylea.syntax.enum.Enum`.  `f` is called
+    when the PP is computed, once per value of the arguments; it must be a function of
+    them, drawing no randomness of its own.  The rules that eliminate parameters do not
+    see through it, so a parameter read through `map` is sampled.
+
+        >>> import math
+        >>> from pylea import PP, Bool, Real, flip, Probability
+        >>> def logistic(x):
+        ...     return 1 / (1 + math.exp(-x))
+        >>> @PP
+        ... def dies() -> Bool:
+        ...     alpha = Real.uniform(-4, 8)
+        ...     return flip(alpha.map(logistic, data_type=Probability))
+        >>> print(dies)
+        @PP
+        def dies() -> Bool:
+            alpha = Real.uniform(-4, 8)
+            w1 = map(logistic, alpha)
+            w2 = flip(w1)
+            return w2
+
+    The result has the range of `data_type`.  A value it cannot hold raises `ValueError`
+    when the PP is computed; a `data_type` that is no variable type raises `TypeError`
+    now.
+    """
+    if not callable(f):
+        raise TypeError(f"map: f must be a function; got {type(f).__name__}")
+    xs = tuple(x if isinstance(x, Continuous) else _operand(x, "map") for x in args)
+    readers: list[Callable[[Any], Any]] = []
+    takes: list = []
+    for x in xs:
+        if isinstance(x, Real):
+            readers.append(float)
+            takes.append(SCALAR)
+        elif isinstance(x, Probabilities):
+            over = type(x).over
+            assert over is not None
+            elements = tuple(over.elements)
+            readers.append(lambda v, elements=elements: dict(zip(elements, map(float, v))))
+            takes.append(Simplex(len(elements)))
+        else:
+            raise TypeError(f"map: an argument must be a continuous variable or a number; "
+                            f"got {type(x).__name__}")
+    name = getattr(f, "__name__", "f")
+
+    def values(raw) -> list:
+        return [read(v) for read, v in zip(readers, raw)]
+
+    if isinstance(data_type, type) and issubclass(data_type, Real):
+        low, high = data_type._bounds
+
+        def to_number(*raw) -> float:
+            value = f(*values(raw))
+            if is_bool(value) or not isinstance(value, numbers.Real) or not (
+                    math.isfinite(float(value)) and low <= float(value) <= high):
+                raise ValueError(f"map: {name} returned {value!r}, which a "
+                                 f"{data_type.__name__} cannot hold")
+            return float(value)
+        prim = Map(to_number, tuple(takes), (SCALAR,), name)
+        return _recorded(prim, xs, data_type, name, low, high)
+    if isinstance(data_type, type) and issubclass(data_type, Probabilities):
+        if data_type.over is None:
+            raise TypeError("map: Probabilities needs its Enum, as Probabilities[E]")
+        target = data_type
+
+        def to_point(*raw) -> tuple[float, ...]:
+            value = f(*values(raw))
+            (constant,) = target._point(value, f"map: {name} returned {value!r}, which")
+            point = constant.value
+            assert isinstance(point, tuple)
+            return point
+        prim = Map(to_point, tuple(takes), (Simplex(target._size()),), name)
+        return _recorded(prim, xs, target, name, 0.0, 1.0)
+    require_variable_type(data_type, "map: data_type")
+    discrete: Any = data_type
+
+    def to_pattern(*raw) -> int:
+        value = f(*values(raw))
+        try:
+            return discrete._pattern(discrete.encoding()(value))
+        except (TypeError, ValueError):
+            raise ValueError(f"map: {name} returned {value!r}, which "
+                             f"{discrete.__name__} cannot hold") from None
+    prim = Map(to_pattern, tuple(takes), (1,) * discrete.nbits(), name)
+    definition = _definition("map")
+    operation = _Operation(tuple(type(x) for x in xs), (discrete,), prim, name)
+    return _single(definition._record(operation, xs, calls_a_definition=False))
 
 
 def flip_of(p: Real):

@@ -1,4 +1,4 @@
-"""Prior distributions of parameters: Beta, Gamma and Dirichlet.
+"""Prior distributions of parameters: Beta, Gamma, Dirichlet, uniform, normal and lognormal.
 
 A prior is the distribution a `pylea.pp.ir.Draw` draws from.  Its arguments are numbers,
 checked when it is made, and it is hashable, so that equal draws make equal bodies.
@@ -14,6 +14,14 @@ Gamma(shape)`` on ``[0, inf)``, with mean ``shape / rate``, which is how the ind
 of probabilistic risk assessment publish a failure rate.  `Dirichlet(concentrations)` is
 the distribution on the simplex over ``len(concentrations)`` elements with density
 proportional to the product of ``w_i**(c_i - 1)``.
+
+`Uniform(low, high)` is the uniform distribution on ``[low, high]``, `Normal(mean, sd)`
+the normal distribution, and `LogNormal(median, error_factor)` the distribution of
+``exp(Z)`` for a normal `Z` of mean ``log(median)``, where `error_factor` is the ratio of
+the 95th percentile to the median, as the industry data publish a lognormal:
+
+    >>> round(LogNormal(1, 3).sigma, 6)
+    0.667909
 """
 from __future__ import annotations
 
@@ -116,4 +124,117 @@ class Dirichlet:
         return (0.0, 1.0)
 
 
-type Prior = Beta | Gamma | Dirichlet
+def _finite(value, what: str) -> float:
+    """`value` as a float, or `TypeError` or `ValueError` naming `what` unless it is a finite
+    real number."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise TypeError(f"{what} must be a real number; got {value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{what} must be finite; got {value!r}")
+    return number
+
+
+@dataclass(frozen=True, slots=True)
+class Uniform:
+    """The uniform distribution on ``[low, high]``.
+
+        >>> Uniform(1, 1)
+        Traceback (most recent call last):
+          ...
+        ValueError: Uniform: low must be below high; got 1 and 1
+    """
+
+    low: float
+    high: float
+
+    def __post_init__(self) -> None:
+        low, high = _finite(self.low, "Uniform: low"), _finite(self.high, "Uniform: high")
+        if not low < high:
+            raise ValueError(f"Uniform: low must be below high; got {self.low!r} and "
+                             f"{self.high!r}")
+        object.__setattr__(self, "low", low)
+        object.__setattr__(self, "high", high)
+
+    @property
+    def size(self) -> int:
+        """0: a draw is one real number."""
+        return 0
+
+    @property
+    def support(self) -> tuple[float, float]:
+        """The interval holding every value of a draw."""
+        return (self.low, self.high)
+
+
+@dataclass(frozen=True, slots=True)
+class Normal:
+    """The normal distribution with `mean` and standard deviation `sd`."""
+
+    mean: float
+    sd: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mean", _finite(self.mean, "Normal: mean"))
+        object.__setattr__(self, "sd", _positive(self.sd, "Normal: sd"))
+
+    @property
+    def size(self) -> int:
+        """0: a draw is one real number."""
+        return 0
+
+    @property
+    def support(self) -> tuple[float, float]:
+        """The interval holding every value of a draw."""
+        return (-math.inf, math.inf)
+
+
+# The 95th percentile of the standard normal distribution, which relates the error factor
+# of a lognormal distribution to the standard deviation of its logarithm.
+_Z95 = 1.6448536269514722
+
+
+@dataclass(frozen=True, slots=True)
+class LogNormal:
+    """The lognormal distribution with `median` and `error_factor`, the ratio of its 95th
+    percentile to its median, which is above 1.
+
+        >>> LogNormal(1, 1)
+        Traceback (most recent call last):
+          ...
+        ValueError: LogNormal: the error factor must be above 1; got 1
+    """
+
+    median: float
+    error_factor: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "median", _positive(self.median, "LogNormal: median"))
+        factor = _positive(self.error_factor, "LogNormal: error factor")
+        if not factor > 1:
+            raise ValueError(f"LogNormal: the error factor must be above 1; got "
+                             f"{self.error_factor!r}")
+        object.__setattr__(self, "error_factor", factor)
+
+    @property
+    def mu(self) -> float:
+        """The mean of the logarithm of a draw."""
+        return math.log(self.median)
+
+    @property
+    def sigma(self) -> float:
+        """The standard deviation of the logarithm of a draw."""
+        return math.log(self.error_factor) / _Z95
+
+    @property
+    def size(self) -> int:
+        """0: a draw is one real number."""
+        return 0
+
+    @property
+    def support(self) -> tuple[float, float]:
+        """The interval holding every value of a draw."""
+        return (0.0, math.inf)
+
+
+type Prior = Beta | Gamma | Dirichlet | Uniform | Normal | LogNormal

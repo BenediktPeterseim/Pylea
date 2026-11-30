@@ -7,15 +7,22 @@ wires as in a `Body`, another body by index, or one of the continuous operations
 
     Draw(prior)                     ()            -> (x,)        a draw from a prior
     Constant(value)                 ()            -> (x,)        a number
-    Apply(operation)                (x, ...)      -> (y,)        +, -, *, /, negation, exp
+    Apply(operation)                (x, ...)      -> (y,)        +, -, *, /, negation, exp,
+                                                                 log, Phi, minimum, maximum
     Component(index, size)          (w,)          -> (x,)        one component of a point
                                                                  of a simplex
+    Compare(relation)               (x, y)        -> (b,)        x < y, x <= y, x > y or
+                                                                 x >= y
+    Map(function, ...)              (x, ...)      -> (y, ...)    any function, into a
+                                                                 continuous or a discrete
+                                                                 kind
     Flip()                          (p,)          -> (b,)        a coin flip of probability p
     Categorical(patterns, out_bits) (w,)          -> (b, ...)    a draw of element i with
                                                                  probability w[i]
 
 `Flip` and `Categorical` are the discrete primitives whose probabilities are continuous
-arguments: they turn a parameter into discrete variables.  A `PPProgram` holds PP bodies
+arguments: they turn a parameter into discrete variables.  `Compare` and a `Map` into
+discrete wires are functions from continuous values to discrete ones.  A `PPProgram` holds PP bodies
 and, for the DPPs a PP calls, their `Body`s unchanged; a `Body` calls only `Body`s.
 Elimination (`pylea.pp.eliminate`) turns a `PPProgram` into a
 `pylea.ir.program.Program`, so that the DPP pipeline never sees a PP body.
@@ -41,7 +48,8 @@ widths:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import operator
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
@@ -91,6 +99,10 @@ class Operation(Enum):
     DIV = ("/", 2)
     NEG = ("neg", 1)
     EXP = ("exp", 1)
+    LOG = ("log", 1)
+    PHI = ("Phi", 1)
+    MIN = ("minimum", 2)
+    MAX = ("maximum", 2)
 
     @property
     def arity(self) -> int:
@@ -102,6 +114,11 @@ class Operation(Enum):
 
             >>> Operation.SUB.evaluate(1.0, 0.25), Operation.EXP.evaluate(0.0)
             (0.75, 1.0)
+            >>> Operation.PHI.evaluate(0.0), Operation.MAX.evaluate(0.5, 2.0)
+            (0.5, 2.0)
+
+        Raises `ValueError` where the value is not a real number: a division by 0, and the
+        logarithm of a number that is not positive.
         """
         match self:
             case Operation.ADD:
@@ -111,12 +128,33 @@ class Operation(Enum):
             case Operation.MUL:
                 return xs[0] * xs[1]
             case Operation.DIV:
+                if xs[1] == 0:
+                    raise ValueError(f"{xs[0]!r} / 0 is not a real number")
                 return xs[0] / xs[1]
             case Operation.NEG:
                 return -xs[0]
             case Operation.EXP:
                 return math.exp(xs[0])
+            case Operation.LOG:
+                if not xs[0] > 0:
+                    raise ValueError(f"log({xs[0]!r}) is not a real number")
+                return math.log(xs[0])
+            case Operation.PHI:
+                return phi(xs[0])
+            case Operation.MIN:
+                return min(xs[0], xs[1])
+            case Operation.MAX:
+                return max(xs[0], xs[1])
         raise AssertionError(self)
+
+
+def phi(x: float) -> float:
+    """The distribution function of the standard normal distribution at `x`.
+
+        >>> round(phi(1.6448536269514722), 12)
+        0.95
+    """
+    return 0.5 * math.erfc(-x / math.sqrt(2.0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,8 +190,8 @@ class Apply:
         symbol = self.operation.value[0]
         if self.operation is Operation.NEG:
             return f"-{args[0]}"
-        if self.operation is Operation.EXP:
-            return f"exp({args[0]})"
+        if self.operation.arity == 1 or self.operation in (Operation.MIN, Operation.MAX):
+            return f"{symbol}({', '.join(args)})"
         return f"{args[0]} {symbol} {args[1]}"
 
 
@@ -166,6 +204,51 @@ class Component:
 
     def written(self, args: list[str], label: str | None) -> str:
         return f"{args[0]}[{label if label is not None else self.index}]"
+
+
+@dataclass(frozen=True, slots=True)
+class Compare:
+    """Whether its first real argument stands in `relation` to its second: one of ``"<"``,
+    ``"<="``, ``">"`` and ``">="``.
+
+        >>> Compare("<=").evaluate(0.25, 0.25)
+        True
+    """
+
+    relation: str
+
+    def __post_init__(self) -> None:
+        if self.relation not in _RELATIONS:
+            raise ValueError(f"Compare: the relation must be one of {sorted(_RELATIONS)}; "
+                             f"got {self.relation!r}")
+
+    def evaluate(self, x: float, y: float) -> bool:
+        """The relation at the numbers `x` and `y`."""
+        return _RELATIONS[self.relation](x, y)
+
+    def written(self, args: list[str], label: str | None) -> str:
+        return f"{args[0]} {self.relation} {args[1]}"
+
+
+_RELATIONS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+
+
+@dataclass(frozen=True, slots=True)
+class Map:
+    """``function`` of its arguments, of the kinds `takes`, with results of the kinds
+    `gives`.  `function` takes a float for a real argument and a tuple of floats for a
+    point of a simplex, and returns a float for one real result, a tuple of floats for a
+    point of a simplex, and the bit pattern, an integer read most significant bit first,
+    for one-bit results; it raises `ValueError` for a value its result cannot hold.
+    `label` is how a listing writes it."""
+
+    function: Callable[..., float | tuple[float, ...] | int]
+    takes: tuple[Kind, ...]
+    gives: tuple[Kind, ...]
+    label: str
+
+    def written(self, args: list[str], label: str | None) -> str:
+        return f"map({self.label}, {', '.join(args)})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,8 +272,8 @@ class Categorical:
         return f"{label or 'categorical'}({args[0]})"
 
 
-type Continuous = Draw | Constant | Apply | Component | Flip | Categorical
-_CONTINUOUS = (Draw, Constant, Apply, Component, Flip, Categorical)
+type Continuous = Draw | Constant | Apply | Component | Compare | Map | Flip | Categorical
+_CONTINUOUS = (Draw, Constant, Apply, Component, Compare, Map, Flip, Categorical)
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,6 +348,10 @@ def signature(callee: Prim | int | Continuous,
             return (SCALAR,) * operation.arity, (SCALAR,)
         case Component(_, size):
             return (Simplex(size),), (SCALAR,)
+        case Compare():
+            return (SCALAR, SCALAR), (1,)
+        case Map(_, takes, gives, _):
+            return takes, gives
         case Flip():
             return (SCALAR,), (1,)
         case Categorical(patterns, out_bits):

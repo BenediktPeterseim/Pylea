@@ -37,8 +37,8 @@ from pylea.ir.body import Body, BodyBuilder, Op
 from pylea.ir.prim import Prim
 from pylea.ir.program import Program
 from pylea.ir.reference import semantics
-from pylea.pp.ir import (Apply, Categorical, Component, Constant, Draw, Flip, PPBody,
-                         PPProgram, Scalar, Simplex, kinds_of)
+from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
+                         PPBody, PPProgram, Scalar, Simplex, kinds_of)
 from pylea.pp.priors import Prior
 
 
@@ -66,8 +66,9 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
     a simplex.
 
     Raises `ValueError` for a wrong number of values, a value outside its prior's support,
-    a probability outside ``[0, 1]`` read by a coin flip, and a main body with a continuous
-    input, which would need a value too.
+    a probability outside ``[0, 1]`` read by a coin flip, a value that is not a real number
+    (a division by 0, the logarithm of 0, or a `map` value its type cannot hold), and a
+    main body with a continuous input, which would need a value too.
     """
     # The DPP bodies keep their calls among themselves; the flat main body comes last.
     dpp_index = {i: k for k, i in enumerate(
@@ -109,6 +110,19 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
                 results = [callee.operation.evaluate(*args)]
             elif isinstance(callee, Component):
                 results = [float(args[0][callee.index])]
+            elif isinstance(callee, Compare):
+                bit = int(callee.evaluate(float(args[0]), float(args[1])))
+                results = builder.emit(Prim.const(bit, 1), ())
+            elif isinstance(callee, Map):
+                raws = [tuple(float(v) for v in a) if isinstance(a, np.ndarray) else float(a)
+                        for a in args]
+                value = callee.function(*raws)
+                kind = callee.gives[0]
+                if isinstance(kind, int):
+                    assert isinstance(value, int)
+                    results = builder.emit(Prim.const(value, len(callee.gives)), ())
+                else:
+                    results = [np.array(value) if isinstance(kind, Simplex) else value]
             elif isinstance(callee, Flip):
                 p = float(args[0])
                 if not 0.0 <= p <= 1.0:

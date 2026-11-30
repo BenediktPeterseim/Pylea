@@ -35,6 +35,12 @@ reproduce, so the error of a rule bounds the error it adds to every answer, and 
 table entry is a sum of positive terms.  A coin flip that is not covered, such as one of
 ``exp(-p)`` for a Beta parameter `p`, or of ``(2 * p - 1)**2``, makes elimination raise
 `pylea.compile.lower.ExactInferenceInfeasible`, naming the parameter.
+
+A uniform prior on an interval within ``[0, 1]`` is ``low + (high - low) v`` with ``v ~
+Beta(1, 1)``.  The rules do not see through a comparison, `map`, `log`, `Phi`, `minimum`,
+`maximum` or a division by a parameter, nor through a normal or lognormal prior: a
+parameter read through one of them makes elimination raise likewise.  Where their
+arguments are numbers, their values are computed instead.
 """
 from __future__ import annotations
 
@@ -51,23 +57,24 @@ from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program, intern
 from pylea.ir.reference import semantics
 from pylea.pp import gauss
-from pylea.pp.ir import (Apply, Categorical, Component, Constant, Draw, Flip, Operation,
-                         PPBody, PPProgram, Scalar, Simplex, kinds_of)
-from pylea.pp.priors import Beta, Dirichlet, Gamma
+from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
+                         Operation, PPBody, PPProgram, Scalar, Simplex, kinds_of)
+from pylea.pp.priors import Beta, Dirichlet, Gamma, Uniform
 
 
 # -- parameters and the values of continuous wires --------------------------------------
 
 class Param:
-    """One drawn parameter in one call: a Beta parameter or a Dirichlet stick (`kind`
-    ``"beta"``, `prior` ``(a, b)``) or a Gamma rate (``"gamma"``, ``(shape, rate)``), with
-    the degree its readers add up to, the times at which a rate is read, and the updates of
-    rule 2."""
+    """One drawn parameter in one call: a Beta parameter, a Dirichlet stick or the
+    ``Beta(1, 1)`` variable of a uniform prior (`kind` ``"beta"``, `prior` ``(a, b)``), a
+    Gamma rate (``"gamma"``, ``(shape, rate)``), or a draw from a prior without a Gauss rule
+    (``"sampled"``, the prior itself), with the degree its readers add up to, the times at
+    which a rate is read, and the updates of rule 2."""
 
     __slots__ = ("index", "kind", "prior", "where", "degree", "times", "observed_true",
                  "observed_false", "survived", "rule", "base", "log_factor")
 
-    def __init__(self, index: int, kind: str, prior: tuple[float, float], where: str):
+    def __init__(self, index: int, kind: str, prior, where: str):
         self.index = index
         self.kind = kind
         self.prior = prior
@@ -179,7 +186,12 @@ class Opaque:
 
     def __init__(self, reason: str, read=()):
         self.reason = reason
-        self.params: list[Param] = _params_of(read)
+        read = list(read)
+        found = dict.fromkeys(_params_of(read))
+        for v in read:
+            if isinstance(v, Opaque):
+                found.update(dict.fromkeys(v.params))
+        self.params: list[Param] = list(found)
 
 
 type Value = Poly | Linear | Point | Opaque
@@ -222,6 +234,12 @@ def _applied(operation: Operation, args: list[Value]) -> Value:
             # exp of a constant is not rational; it scales by a float made exact.
             result = result.scaled(Fraction(math.exp(linear.constant)))
         return result
+    if operation in (Operation.LOG, Operation.PHI, Operation.MIN, Operation.MAX):
+        numbers = [_number_of(a) for a in args]
+        if any(x is None for x in numbers):
+            return Opaque(f"{operation.value[0]} of a parameter", args)
+        return Poly.const(Fraction(operation.evaluate(*(float(x) for x in numbers
+                                                         if x is not None))))
     if operation is Operation.NEG:
         (x,) = args
         if isinstance(x, Linear):
@@ -261,6 +279,24 @@ def _applied(operation: Operation, args: list[Value]) -> Value:
     if c is None or c == 0:
         return Opaque("division by a parameter", [a, b])
     return _applied(Operation.MUL, [a, Poly.const(1 / c)])
+
+
+def _number_of(v: Value) -> Fraction | None:
+    """`v` as a number where it is one, a constant rather than a function of parameters."""
+    if isinstance(v, Poly):
+        return v.constant()
+    if isinstance(v, Linear) and not v.coefficients:
+        return v.constant
+    return None
+
+
+def _raw(v: Value) -> float | tuple[float, ...] | None:
+    """`v` as `pylea.pp.ir.Map` takes it, a float or a tuple of floats, where it is a
+    constant."""
+    if isinstance(v, Point):
+        return tuple(float(x) for x in v.value) if not v.sticks else None
+    number = _number_of(v)
+    return None if number is None else float(number)
 
 
 def _component(point: Point, index: int) -> Poly:
@@ -366,7 +402,7 @@ class _Instance:
     categorical draw, and the ops rule 2 removes."""
 
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "removed",
-                 "calls", "log_factors", "lowered")
+                 "calls", "log_factors", "lowered", "constants")
 
     def __init__(self, body: int):
         self.body = body
@@ -375,6 +411,9 @@ class _Instance:
         self.flips: dict[int, Poly] = {}
         self.forms: dict[int, Form] = {}
         self.categoricals: dict[int, Point] = {}
+        # The bit pattern and width of each comparison and map into discrete wires whose
+        # arguments are constants.
+        self.constants: dict[int, tuple[int, int]] = {}
         self.removed: set[int] = set()
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
@@ -432,7 +471,42 @@ class _Eliminator:
             elif isinstance(callee, Apply):
                 args = [v for v in (values[w] for w in op.args) if v is not None]
                 assert len(args) == len(op.args)            # continuous wires have values
-                values[op.outs[0]] = _applied(callee.operation, args)
+                try:
+                    values[op.outs[0]] = _applied(callee.operation, args)
+                except ValueError as exc:
+                    raise ValueError(f"{self.describe(index, j)}: {exc}") from None
+            elif isinstance(callee, Compare):
+                x, y = (values[w] for w in op.args)
+                assert x is not None and y is not None      # continuous wires have values
+                a, b = _number_of(x), _number_of(y)
+                if a is None or b is None:
+                    self._opaque_reader(Opaque("a comparison", [x, y]), index, j)
+                else:
+                    instance.constants[j] = (int(callee.evaluate(float(a), float(b))), 1)
+            elif isinstance(callee, Map):
+                args = [values[w] for w in op.args]
+                raws = [_raw(v) for v in args if v is not None]
+                if len(raws) < len(args) or any(r is None for r in raws):
+                    opaque = Opaque(f"map({callee.label})", args)
+                    if isinstance(callee.gives[0], int):
+                        self._opaque_reader(opaque, index, j)
+                    else:
+                        values[op.outs[0]] = opaque
+                    continue
+                try:
+                    result = callee.function(*raws)
+                except ValueError as exc:
+                    raise ValueError(f"{self.describe(index, j)}: {exc}") from None
+                kind = callee.gives[0]
+                if isinstance(kind, int):
+                    assert isinstance(result, int)
+                    instance.constants[j] = (result, len(callee.gives))
+                elif isinstance(kind, Simplex):
+                    assert isinstance(result, tuple)
+                    values[op.outs[0]] = Point(value=tuple(Fraction(v) for v in result))
+                else:
+                    assert isinstance(result, float)
+                    values[op.outs[0]] = Poly.const(Fraction(result))
             elif isinstance(callee, Component):
                 point = values[op.args[0]]
                 assert isinstance(point, Point)
@@ -452,6 +526,17 @@ class _Eliminator:
     def _drawn(self, draw: Draw, body: int, j: int, instance: _Instance) -> Value:
         where = self.describe(body, j)
         prior = draw.prior
+        if isinstance(prior, Uniform):
+            # low + (high - low) v with v ~ Beta(1, 1).
+            params = (self._param("beta", (1.0, 1.0), where),)
+            instance.draws[j] = params
+            return (Poly.const(Fraction(prior.low)) + Poly.atom((params[0], None)).scaled(
+                Fraction(prior.high) - Fraction(prior.low)))
+        if not isinstance(prior, (Beta, Gamma, Dirichlet)):
+            params = (self._param("sampled", prior, where),)
+            instance.draws[j] = params
+            return Opaque(f"a draw from {type(prior).__name__}, which has no Gauss rule",
+                          [Poly.atom((params[0], None))])
         if isinstance(prior, Beta):
             params: tuple[Param, ...] = (self._param("beta", (prior.a, prior.b), where),)
             instance.draws[j] = params
@@ -467,7 +552,7 @@ class _Eliminator:
         instance.draws[j] = params
         return Point(sticks=params)
 
-    def _param(self, kind: str, prior: tuple[float, float], where: str) -> Param:
+    def _param(self, kind: str, prior, where: str) -> Param:
         param = Param(len(self.params), kind, prior, where)
         self.params.append(param)
         return param
@@ -475,11 +560,17 @@ class _Eliminator:
     def _covered(self, value: Value | None, body: int, j: int) -> Poly:
         poly = _as_poly(value) if value is not None else Opaque("no value")
         if isinstance(poly, Opaque):
-            read = " and ".join(p.where for p in poly.params) or "a parameter"
-            raise ExactInferenceInfeasible(
-                f"elimination of parameters: {self.describe(body, j)} reads {read} through "
-                f"{poly.reason}, which the Gauss rules do not cover")
+            self._opaque_reader(poly, body, j)
+        assert isinstance(poly, Poly)
         return poly
+
+    def _opaque_reader(self, value: Opaque, body: int, j: int) -> None:
+        """Nothing returned: `ExactInferenceInfeasible`, since the step at `j` of `body`
+        turns parameters into discrete values through `value`, which no rule covers."""
+        read = " and ".join(p.where for p in value.params) or "a parameter"
+        raise ExactInferenceInfeasible(
+            f"elimination of parameters: {self.describe(body, j)} reads {read} through "
+            f"{value.reason}, which the Gauss rules do not cover")
 
     # pass 2 -----------------------------------------------------------------------------
 
@@ -719,6 +810,8 @@ class _Eliminator:
         """Every parameter's Gauss rule for its remaining degree, and the logarithms of the
         constants of its updates."""
         for p in self.params:
+            if p.kind == "sampled":
+                continue                            # read by nothing, as a reader raises
             degree = max(p.degree, 1)
             if p.kind == "beta":
                 a, b = p.prior
@@ -826,9 +919,15 @@ class _Lowering:
                     at += p.index_bits
             elif isinstance(callee, Draw):
                 for p in instance.draws[j]:
+                    if p.rule is None:
+                        continue                    # a draw nothing reads
                     if p.index_bits:
                         index[p] = self._drawn(builder, p)
                     _emit_factor(builder, p.log_factor)
+            elif j in instance.constants:
+                pattern, bits = instance.constants[j]
+                outs = builder.emit(Prim.const(pattern, bits), ())
+                wires.update(zip(op.outs, outs))
             elif isinstance(callee, Flip):
                 (wires[op.outs[0]],) = self._flip(builder, instance.forms[j], index)
             elif isinstance(callee, Categorical):
