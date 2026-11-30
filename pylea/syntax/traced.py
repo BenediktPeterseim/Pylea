@@ -41,7 +41,7 @@ from pylea.ir.prim import Prim as _Prim, Tag as _Tag
 from pylea.ir.transform import Target as _Target
 from pylea.syntax import names as _names
 from pylea.syntax.listing import VariableNames, assignment_text
-from pylea.syntax.variable import DataType, Variable, as_variable, reads_as
+from pylea.syntax.variable import Continuous, DataType, Variable, as_variable, reads_as
 
 
 if sys.version_info >= (3, 14):
@@ -166,6 +166,14 @@ _MAX_CONSTANT_BITS = 8
 
 class UnconvertibleCallee(TypeError):
     """Raised for a callee that is neither a definition nor carries `prim` or `source`."""
+
+
+def _accepted(value, t, what: str):
+    """`value` where a variable of type `t` is expected: by `as_variable` for a discrete
+    type, by the type itself for a continuous one."""
+    if isinstance(t, type) and issubclass(t, Continuous):
+        return t._accepted(value, what)
+    return as_variable(value, t, what)
 
 
 def _shown(f) -> str:
@@ -401,8 +409,9 @@ class Traced(ABC):
         of slot `i` against ``slot_bodies[i]``, the root body of the definition called."""
 
     @abstractmethod
-    def _variable(self, t: DataType, wires: tuple[int, ...]) -> Variable:
-        """A variable of type `t` of this definition, held on `wires` of its body."""
+    def _variable(self, t: Any, wires: tuple[int, ...]) -> Any:
+        """A variable of type `t` of this definition, held on `wires` of its body: a
+        `Variable` for a discrete type, a continuous variable for a continuous one."""
 
     @abstractmethod
     def _visits(self, g: Traced) -> bool:
@@ -433,7 +442,7 @@ class Traced(ABC):
         rather than one assembled from other variables without a step of its own, as
         `pylea.syntax.tuple.Tuple.of` assembles one, or as one bit of a wider variable is."""
         assert self.__recording is not None
-        return tuple(b.wire for b in x.bits()) in self.__recording.made
+        return x._wires() in self.__recording.made
 
     def _call_producing(self, x: Variable) -> tuple[int, Traced] | None:
         """The position of the step of this definition that calls another definition and
@@ -446,7 +455,7 @@ class Traced(ABC):
         if self.__producers is None:
             self.__producers = {w: j for j, op in enumerate(recording.root.ops)
                                 for w in op.outs}
-        steps = {self.__producers.get(b.wire) for b in x.bits()}
+        steps = {self.__producers.get(w) for w in x._wires()}
         if len(steps) != 1:
             return None
         (j,) = steps
@@ -579,8 +588,8 @@ class Traced(ABC):
         slot_bodies: list = []
         recorder = self.__recorder = _Recorder(self._builder(slot_bodies), slot_bodies)
         inputs = tuple(self._fresh(t) for t in input_types)
-        recorder.input_wires = tuple(b.wire for v in inputs for b in v.bits())
-        recorder.made.update(tuple(b.wire for b in v.bits()) for v in inputs)
+        recorder.input_wires = tuple(w for v in inputs for w in v._wires())
+        recorder.made.update(v._wires() for v in inputs)
         for v in inputs:
             self._group(v)
         return inputs
@@ -588,7 +597,7 @@ class Traced(ABC):
     def _fresh(self, t: DataType) -> Variable:
         """A variable of type `t` of this definition on fresh wires, one per bit."""
         builder = self.__recorder.builder
-        return self._variable(t, tuple(builder.fresh(1) for _ in range(t.nbits())))
+        return self._variable(t, tuple(builder.fresh(k) for k in t._wire_kinds()))
 
     def _end_tracing(self) -> None:
         """Nothing, having finished the body with the output variables, kept what was
@@ -596,7 +605,7 @@ class Traced(ABC):
         recorder = self.__recorder
         for v in self.output_variables():
             self._group(v)
-        output_wires = tuple(b.wire for v in self.output_variables() for b in v.bits())
+        output_wires = tuple(w for v in self.output_variables() for w in v._wires())
         self.__recording = _Recording(
             recorder.builder.finish(recorder.input_wires, output_wires),
             tuple(recorder.callee_index), recorder.slot_names, recorder.op_names,
@@ -643,8 +652,8 @@ class Traced(ABC):
                             f"argument{'' if len(declared) == 1 else 's'}; got {len(args)}")
         names = f._input_names() if calls_a_definition else f.parameter_names()
         args = tuple(
-            as_variable(arg, t, f"{shown}: argument {i + 1}"
-                        + (f" ({names[i]})" if i < len(names) else ""))
+            _accepted(arg, t, f"{shown}: argument {i + 1}"
+                      + (f" ({names[i]})" if i < len(names) else ""))
             for i, (arg, t) in enumerate(zip(args, declared)))
         for i, arg in enumerate(args):
             owner = arg.to_be_used_within()
@@ -658,7 +667,7 @@ class Traced(ABC):
         callee = self._resolve(f, calls_a_definition)
         ops = recorder.builder.ops
         first = len(ops)
-        wires = self._emit(callee, tuple(b.wire for x in args for b in x.bits()))
+        wires = self._emit(callee, tuple(w for x in args for w in x._wires()))
         if calls_a_definition:
             recorder.program_calls.add(first)
         if not isinstance(callee, _Prim) or callee.tag in (_Tag.MATRIX, _Tag.CONST):
@@ -674,14 +683,15 @@ class Traced(ABC):
         outputs: tuple[Variable, ...] = ()
         at = 0
         for t in f.output_types():
-            outputs += (self._variable(t, wires[at:at + t.nbits()]),)
-            at += t.nbits()
+            n = t._n_wires()
+            outputs += (self._variable(t, wires[at:at + n]),)
+            at += n
         if at != len(wires):
             raise ValueError(
                 f"{f.name()} declares {at} output bits but produced {len(wires)}")
         for x in outputs:
             self._group(x)
-            recorder.made.add(tuple(b.wire for b in x.bits()))
+            recorder.made.add(x._wires())
 
         if len(outputs) > 1:
             return outputs
@@ -724,8 +734,8 @@ class Traced(ABC):
 
         What a diagram draws as a single dot; the semantics is the same without it.
         """
-        if len(x.bits()) > 1:
-            self.__recorder.groups.append(tuple(b.wire for b in x.bits()))
+        if len(x._wires()) > 1:
+            self.__recorder.groups.append(x._wires())
 
     def _slot(self, g: Traced) -> int:
         """The slot of `g` in this definition's table of callees, added on its first call.
@@ -819,7 +829,7 @@ class Traced(ABC):
         body = program.main
         for label, types, wires in (("input", input_types, body.inputs),
                                     ("output", output_types, body.outputs)):
-            declared = sum(t.nbits() for t in types)
+            declared = sum(t._n_wires() for t in types)
             if declared != len(wires):
                 raise ValueError(f"{name}: the types declare {declared} {label} bits, but "
                                  f"the main definition of the program has {len(wires)}")
@@ -832,17 +842,17 @@ class Traced(ABC):
         def variables(types, wires):
             at, made = 0, []
             for t in types:
-                made.append(self._variable(t, tuple(wires[at:at + t.nbits()])))
-                at += t.nbits()
+                made.append(self._variable(t, tuple(wires[at:at + t._n_wires()])))
+                at += t._n_wires()
             return tuple(made)
 
         self._complete(variables(input_types, body.inputs),
                        variables(output_types, body.outputs),
                        _Recording(body, (), {}, {}, (), (), frozenset(), frozenset()))
         self.__assembly = _Assembly(program, {}, {}, {}, {program.root: tuple(
-            tuple(b.wire for b in x.bits())
+            x._wires()
             for x in self.input_variables() + self.output_variables()
-            if len(x.bits()) > 1)})
+            if len(x._wires()) > 1)})
         self.__output_names = output_names
         self.__labels = {}
         self._new_caches()
@@ -1095,7 +1105,7 @@ class Traced(ABC):
             origin = self._origin()
             if self.__traced:
                 for name, x in self._named_variables().items():
-                    labels.setdefault(tuple(b.wire for b in x.bits()), name)
+                    labels.setdefault(x._wires(), name)
             elif origin is not None:
                 for wires, label in origin._labels().items():
                     target = _Target((), wires)
@@ -1110,7 +1120,7 @@ class Traced(ABC):
         if not self.__traced:
             return self.__output_names
         labels = self._labels()
-        return tuple(labels.get(tuple(b.wire for b in x.bits()))
+        return tuple(labels.get(x._wires())
                      for x in self.output_variables())
 
     def _output_labels(self) -> dict[int, str]:
@@ -1658,7 +1668,7 @@ class Traced(ABC):
                      f"{'/'.join(segments[:i])!r} in {top}")
             raise _names.unknown(segment, where, known)
         if i == len(segments) - 1:
-            return _Located(self, x, (), tuple(b.wire for b in x.bits()))
+            return _Located(self, x, (), x._wires())
         call = self._call_producing(x)
         if call is None:
             raise ValueError(_not_a_call("/".join(segments[:i + 1]), top,

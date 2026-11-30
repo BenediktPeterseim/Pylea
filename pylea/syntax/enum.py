@@ -50,8 +50,13 @@ from abc import ABCMeta
 from pylea.syntax.dpp import Bool
 from pylea.syntax.encoding import Encoding, BitEncoded
 from pylea.syntax.variable import (
-    Variable, as_variable, reads_as, require_definition, require_variable_type, _prefixed,
+    Continuous, Variable, as_variable, reads_as, require_definition, require_variable_type,
+    _prefixed,
 )
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pylea.syntax.continuous import Probabilities
 from pylea.ir.prim import Prim as _Prim
 from typing import (
     TYPE_CHECKING, Any, ClassVar, Iterator, Mapping, Sequence, Self, TypeVar, overload,
@@ -393,7 +398,8 @@ class Enum(Variable, metaclass=EnumMeta):
         return EncodedEnum
 
     @classmethod
-    def random(cls, probs: Mapping[object, float] | Sequence[float]) -> Self:
+    def random(cls, probs: Mapping[object, float] | Sequence[float] | Probabilities
+               ) -> Self:
         """A random variable over this type, distributed according to `probs`.
 
         `probs` maps an element to its weight, an omitted element weighing zero, or lists
@@ -417,12 +423,21 @@ class Enum(Variable, metaclass=EnumMeta):
         Raises `ValueError` for a key that is not an element, a list whose length is not
         the number of elements, and a weight that is negative or not finite, since each of
         these would otherwise change the distribution without a word.  Must be called
-        inside an active DPP definition.
+        inside an active definition.  Inside a `pylea.syntax.pp.PP`, `probs` may be a
+        parameter of type ``Probabilities[E]``, with `E` this type, as drawn by
+        `pylea.syntax.continuous.Probabilities.dirichlet`.
         """
         from pylea.syntax.dpp import Primitive
 
         where = f"{cls.__name__}.random"
         _require_elements(cls, where)
+        if isinstance(probs, Continuous):
+            from pylea.syntax.continuous import Probabilities, random_of
+            if not isinstance(probs, Probabilities):
+                raise TypeError(f"{where}: the probabilities must be a "
+                                f"Probabilities[{cls.__name__}]; got a "
+                                f"{type(probs).__name__}")
+            return random_of(cls, probs)
         weights = _weights(probs, cls, where)
         require_definition(where)
         column = np.zeros((1 << cls.nbits(), 1))

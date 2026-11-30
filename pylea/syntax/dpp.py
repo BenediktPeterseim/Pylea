@@ -316,7 +316,7 @@ class DPP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
         for."""
         return BodyBuilder(slot_bodies)
 
-    def _variable(self, t: DataType, wires: tuple[int, ...]) -> Variable:
+    def _variable(self, t: Any, wires: tuple[int, ...]) -> Variable:
         """A variable of type `t` of this DPP, one `Bool` per wire."""
         return t.make(*(Bool(self, wire=w) for w in wires))
 
@@ -929,6 +929,9 @@ class Bool(Variable):
 
     def bits(self) -> tuple[Bool, ...]:
         return (self,)
+
+    def _wires(self) -> tuple[int, ...]:
+        return (self.wire,)
 
     def __and__(self: Bool, other: Bool | bool) -> Bool:
         return _AND_(self, self._coerced(other))

@@ -7,10 +7,14 @@ would turn an improbable event into an impossible or a certain one.
 """
 import numbers
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 from pylea.ir.prim import Prim
 from pylea.syntax.dpp import Bool, Primitive
-from pylea.syntax.variable import Variable, is_bool
+from pylea.syntax.variable import Continuous, Variable, is_bool
+
+if TYPE_CHECKING:
+    from pylea.syntax.continuous import Real
 
 # The smallest positive probability a float tells from 0.  A positive `p` below it is
 # rejected rather than rounded, since rounding an improbable event to an impossible one
@@ -18,7 +22,7 @@ from pylea.syntax.variable import Variable, is_bool
 _MIN_P = 5e-324          # the smallest positive subnormal double
 
 
-def flip(p: float | Fraction) -> Bool:
+def flip(p: "float | Fraction | Real") -> Bool:
     """A coin flip: a Boolean variable that is true with probability `p`.
 
     `p` is a real number: a Python or numpy integer or float, or a `Fraction`.  It is held
@@ -33,13 +37,23 @@ def flip(p: float | Fraction) -> Bool:
         >>> prob(coin)
         0.3
 
+    Inside a `pylea.syntax.pp.PP`, `p` may be a continuous variable whose range lies
+    within [0, 1], such as a parameter drawn by `pylea.syntax.continuous.Probability.beta`;
+    the coin flip then reads it.
+
     Raises `ValueError` if `p` is outside [0, 1], if a positive `p` is too small for a
     double to tell from 0, or if a `p` below 1 is too close to 1 to tell from certainty.
     Raises `TypeError` for a `bool`, which is a value rather than a probability, and for
     a variable: a probability that depends on a variable is written with
     `pylea.syntax.dpp.Bool.match`, as ``x.match({True: flip(0.9), False: flip(0.1)})``.
-    Must be called inside an active DPP definition.
+    Must be called inside an active definition.
     """
+    if isinstance(p, Continuous):
+        from pylea.syntax.continuous import Real, flip_of
+        if not isinstance(p, Real):
+            raise TypeError(f"flip: the probability must be a real variable; got a "
+                            f"{type(p).__name__}")
+        return flip_of(p)
     if is_bool(p):
         raise TypeError(f"flip({p!r}): a bool is not a probability; a constant is written "
                         f"Bool.const({bool(p)!r})")

@@ -78,6 +78,9 @@ def assignment_text(op, named: VariableNames, op_name: str | None,
     args = named.written(op.args)
     bits = [named.written((w,))[0] for w in op.args]      # one name per wire
     callee = op.callee
+    written = getattr(callee, "written", None)
+    if written is not None:                 # a continuous operation of `pylea.pp.ir`
+        return written(args, op_name)
     if not isinstance(callee, _Prim):
         name = op_name or body_name or f"f{callee}"
         return f"{name.strip('_') or name}({', '.join(args)})"

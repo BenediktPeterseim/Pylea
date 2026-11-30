@@ -459,17 +459,21 @@ from pylea.syntax.prob import prob
 from pylea.syntax.tuple import Tuple
 from pylea.syntax.variable import Variable
 
-__all__ = ["DPP", "PP", "Bool", "Enum", "Tuple", "UInt", "Variable", "flip", "observe",
+__all__ = ["DPP", "PP", "Bool", "Enum", "Tuple", "UInt", "Variable", "Real", "Probability",
+           "Rate", "Probabilities", "exp", "flip", "observe",
            "at_least", "count", "pick", "prob", "probability_mass_function",
            "expectation", "importance", "Estimate", "LikelihoodTable", "ExactInferenceInfeasible",
            "ExactInferenceTooLarge", "ExactInferenceTooSlow"]
 
 if TYPE_CHECKING:
+    from pylea.syntax.continuous import Probabilities, Probability, Rate, Real, exp
     from pylea.syntax.pp import PP
 
 # What only PPs use, loaded on first use, so that a program using DPPs alone does not load
 # the machinery of PPs.
-_FOR_PPS = {"PP": "pylea.syntax.pp"}
+_FOR_PPS = {"PP": "pylea.syntax.pp", "Real": "pylea.syntax.continuous",
+            "Probability": "pylea.syntax.continuous", "Rate": "pylea.syntax.continuous",
+            "Probabilities": "pylea.syntax.continuous", "exp": "pylea.syntax.continuous"}
 
 
 def __getattr__(name: str):

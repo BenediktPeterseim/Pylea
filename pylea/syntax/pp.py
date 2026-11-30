@@ -34,7 +34,7 @@ from pylea.pp.ir import (Categorical, Draw, Flip, PPBodyBuilder, PPProgram,
                          intern_with_remap as _intern_with_remap)
 from pylea.syntax.dpp import Bool, ProbabilisticCallable, _is_variable_type
 from pylea.syntax.traced import Traced
-from pylea.syntax.variable import DataType, Variable
+from pylea.syntax.variable import Continuous, Variable
 
 
 class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
@@ -55,19 +55,25 @@ class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
             del caller
         self._new_caches()
 
-    _accepted_types = "a subclass of Variable"
+    _accepted_types = "a variable type, discrete or continuous"
 
     @classmethod
     def _accepts(cls, t: object) -> bool:
-        """Whether `t` is a type a variable of a PP may have."""
-        return _is_variable_type(t)
+        """Whether `t` is a type a variable of a PP may have: a discrete type, a subclass
+        of `pylea.syntax.variable.Variable`, or a continuous one of
+        `pylea.syntax.continuous`."""
+        return _is_variable_type(t) or (isinstance(t, type) and issubclass(t, Continuous)
+                                        and getattr(t, "over", True) is not None)
 
     def _builder(self, slot_bodies: list) -> PPBodyBuilder:
         """An empty `pylea.pp.ir.PPBodyBuilder`."""
         return PPBodyBuilder(slot_bodies)
 
-    def _variable(self, t: DataType, wires: tuple[int, ...]) -> Variable:
-        """A variable of type `t` of this PP, one `Bool` per wire."""
+    def _variable(self, t: Any, wires: tuple[int, ...]) -> Any:
+        """A variable of type `t` of this PP: one `Bool` per wire, or, for a continuous
+        type, one variable on its one wire."""
+        if issubclass(t, Continuous):
+            return t._on(self, wires)
         return t.make(*(Bool(self, wire=w) for w in wires))
 
     def _visits(self, g: Traced) -> bool:

@@ -79,6 +79,9 @@ def as_variable(value, data_type: DataType, what: str) -> Variable:
         if reads_as(found, data_type):
             return value
         raise TypeError(f"{what} must be a {data_type.__name__}; got a {found.__name__}")
+    if isinstance(value, Continuous):
+        raise TypeError(f"{what} must be a {data_type.__name__}; got a "
+                        f"{type(value).__name__}")
     try:
         data_type.encoding()(value)
     except (TypeError, ValueError) as exc:
@@ -167,6 +170,40 @@ def _comparator_circuit(kind: str, nbits: int) -> DPP:
     return make(nbits)
 
 
+class Continuous(ABC):
+    """A continuous variable of a PP: a real number or a point of a simplex, held on one
+    wire of its definition.  The types are in `pylea.syntax.continuous`; this base class
+    is here so that what accepts a variable can tell one of them without loading them."""
+
+    @abstractmethod
+    def to_be_used_within(self) -> Traced:
+        """The definition this variable belongs to."""
+
+    @abstractmethod
+    def _wires(self) -> tuple[int, ...]:
+        """The wire of its definition's body holding this variable."""
+
+    @classmethod
+    @abstractmethod
+    def _wire_kinds(cls) -> tuple:
+        """The kind of the one wire a variable of this type is held on."""
+
+    @classmethod
+    def _n_wires(cls) -> int:
+        """1: a continuous variable is held on one wire."""
+        return 1
+
+    @classmethod
+    @abstractmethod
+    def _on(cls, definition: Traced, wires: tuple[int, ...]) -> Continuous:
+        """A variable of this type of `definition`, held on the one wire in `wires`."""
+
+    @classmethod
+    @abstractmethod
+    def _accepted(cls, value, what: str) -> Continuous:
+        """`value` where a variable of this type is expected, as `as_variable` says."""
+
+
 class Variable(ABC):
     """A random variable of some `DataType`, held as a fixed-width tuple of `Bool`s."""
 
@@ -223,6 +260,20 @@ class Variable(ABC):
     def bits(self) -> tuple[Bool, ...]:
         """The `Bool`s holding this variable's bits, MSB first."""
         return self.__bits
+
+    def _wires(self) -> tuple[int, ...]:
+        """The wires of its definition's body holding this variable, one per bit."""
+        return tuple(b.wire for b in self.__bits)
+
+    @classmethod
+    def _wire_kinds(cls) -> tuple[int, ...]:
+        """The kind of each wire a variable of this type is held on: one bit each."""
+        return (1,) * cls.nbits()
+
+    @classmethod
+    def _n_wires(cls) -> int:
+        """The number of wires a variable of this type is held on."""
+        return cls.nbits()
 
     def __str__(self) -> str:
         """The variable's name where it has one, and otherwise ``w`` followed by the

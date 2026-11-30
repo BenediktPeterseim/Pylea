@@ -1,0 +1,531 @@
+"""Continuous variables: real numbers and points of a simplex, the parameters of a PP.
+
+A continuous variable exists only inside a `pylea.syntax.pp.PP`.  `Probability`, `Rate`
+and `Real` are real numbers within ``[0, 1]``, ``[0, inf)`` and the real line, and
+`Probabilities[E]` is a point of the probability simplex over the elements of the `Enum`
+`E`.  A parameter is drawn from its prior, as a coin flip is drawn:
+
+    >>> from pylea import PP, Bool, Enum, flip, prob
+    >>> @PP
+    ... def pump_fails() -> Bool:
+    ...     fails_to_start = Probability.beta(2.48, 7220)
+    ...     fails_to_run = Rate.gamma(1.26, 7.17e6)        # per hour
+    ...     return flip(fails_to_start) | flip(1 - exp(-24 * fails_to_run))
+    >>> print(pump_fails)
+    @PP
+    def pump_fails() -> Bool:
+        fails_to_start = Probability.beta(2.48, 7220)
+        fails_to_run = Rate.gamma(1.26, 7170000)
+        w2 = flip(fails_to_start)
+        w3 = -24
+        w4 = w3 * fails_to_run
+        w5 = exp(w4)
+        w6 = 1
+        w7 = w6 - w5
+        w8 = flip(w7)
+        w9 = w2 | w8
+        return w9
+
+**Every continuous variable has a range**, an interval holding every value it can take:
+that of its prior, or one computed from the ranges of the operands by interval
+arithmetic, rounded outwards where a bound is not exact.  The class of a result is the
+narrowest of `Probability`, `Rate` and `Real` containing its range, and a variable is
+accepted where a type is declared, as by `flip` or by a parameter, if its range lies
+within the declared one.  So ``1 - exp(-24 * fails_to_run)`` is a `Probability`:
+
+    >>> @PP
+    ... def ranges() -> Bool:
+    ...     lam = Rate.gamma(1.26, 7.17e6)
+    ...     p = 1 - exp(-24 * lam)
+    ...     assert type(p) is Probability and p.range == (0.0, 1.0)
+    ...     assert type(2 * p).__name__ == "Rate"
+    ...     return flip(p)
+
+A value that is not a parameter is a constant; arithmetic with numbers makes constants
+of them.  The operations are ``+``, ``-``, ``*``, division by a number, negation and
+`exp`, the components ``w[e]`` of a `Probabilities`, and `flip` and `E.random`, whose
+probabilities may be continuous variables.
+"""
+from __future__ import annotations
+
+import math
+import numbers
+from fractions import Fraction
+from typing import Any, ClassVar, Self, overload
+
+from pylea.pp.ir import (SCALAR, Apply, Categorical, Component, Constant, Draw, Flip,
+                         Operation, Simplex)
+from pylea.pp.priors import Beta, Dirichlet, Gamma
+from pylea.syntax.traced import Traced, active_definition
+from pylea.syntax.variable import Continuous, Variable, is_bool
+
+
+# -- ranges -----------------------------------------------------------------------------
+
+def _down(q: Fraction | float) -> float:
+    """The largest float at most `q`."""
+    if isinstance(q, float):
+        return q
+    f = float(q)
+    return math.nextafter(f, -math.inf) if Fraction(f) > q else f
+
+
+def _up(q: Fraction | float) -> float:
+    """The smallest float at least `q`."""
+    if isinstance(q, float):
+        return q
+    f = float(q)
+    return math.nextafter(f, math.inf) if Fraction(f) < q else f
+
+
+def _exact(x: float) -> Fraction | float:
+    """`x` as an exact rational, or itself where it is infinite."""
+    return Fraction(x) if math.isfinite(x) else x
+
+
+def _product(a: float, b: float) -> Fraction | float:
+    """``a * b``, exactly where both are finite; a zero times an infinity is 0, as the
+    bound of a product of intervals needs."""
+    if a == 0 or b == 0:
+        return Fraction(0)
+    if math.isfinite(a) and math.isfinite(b):
+        return Fraction(a) * Fraction(b)
+    return a * b
+
+
+def _range_of(operation: Operation, ranges: list[tuple[float, float]]
+              ) -> tuple[float, float]:
+    """The interval holding every value of `operation` on arguments within `ranges`.
+
+        >>> _range_of(Operation.SUB, [(1.0, 1.0), (0.0, 1.0)])
+        (0.0, 1.0)
+        >>> _range_of(Operation.MUL, [(0.1, 0.1), (0.0, 1.0)])
+        (0.0, 0.1)
+        >>> _range_of(Operation.EXP, [(-math.inf, 0.0)])
+        (0.0, 1.0)
+    """
+    if operation is Operation.NEG:
+        (low, high), = ranges
+        return -high, -low
+    if operation is Operation.EXP:
+        (low, high), = ranges
+        exact = {-math.inf: 0.0, 0.0: 1.0, math.inf: math.inf}
+        lower = exact.get(low, math.nextafter(math.exp(low), -math.inf))
+        upper = exact.get(high, math.nextafter(math.exp(high), math.inf)
+                          if high < 710 else math.inf)
+        return max(lower, 0.0), upper
+    (a, b), (c, d) = ranges
+    if operation is Operation.ADD:
+        return _down(_exact(a) + _exact(c)), _up(_exact(b) + _exact(d))
+    if operation is Operation.SUB:
+        return _down(_exact(a) - _exact(d)), _up(_exact(b) - _exact(c))
+    if operation is Operation.MUL:
+        corners = [_product(x, y) for x in (a, b) for y in (c, d)]
+        return _down(min(corners)), _up(max(corners))
+    assert operation is Operation.DIV and c == d and c != 0 and math.isfinite(c)
+    bounds = [_exact(x) / Fraction(c) if math.isfinite(x) else x / c for x in (a, b)]
+    return _down(min(bounds)), _up(max(bounds))
+
+
+def _class_of(low: float, high: float) -> type[Real]:
+    """The narrowest of `Probability`, `Rate` and `Real` whose range holds
+    ``[low, high]``."""
+    if low >= 0 and high <= 1:
+        return Probability
+    if low >= 0:
+        return Rate
+    return Real
+
+
+# -- recording --------------------------------------------------------------------------
+
+class _Operation:
+    """A continuous operation as a callable recorded by `pylea.syntax.traced.Traced`: its
+    types, its op of `pylea.pp.ir` as `prim`, and how a listing writes it as `label`."""
+
+    def __init__(self, input_types: tuple, output_types: tuple, prim, label: str) -> None:
+        self.prim = prim
+        self.label = label
+        self._input_types = input_types
+        self._output_types = output_types
+
+    def input_types(self) -> tuple:
+        return self._input_types
+
+    def output_types(self) -> tuple:
+        return self._output_types
+
+    def parameter_names(self) -> tuple[str, ...]:
+        return ()
+
+    def name(self) -> str:
+        return self.label
+
+
+def _single(result) -> Any:
+    """The one variable a call with one output gives."""
+    assert result is not None and not isinstance(result, tuple)
+    return result
+
+
+def _definition(what: str) -> Traced:
+    """The active definition, checked to be one that holds continuous variables.  Raises
+    `RuntimeError` outside a definition and `TypeError` inside a DPP."""
+    definition = active_definition()
+    if definition is None:
+        raise RuntimeError(f"{what} was called outside a definition: continuous variables "
+                           "exist only inside a function decorated with @PP.")
+    if not definition._accepts(Real):
+        raise TypeError(f"{what}: {definition.name()!r} is a {type(definition).__name__}, "
+                        "and continuous variables exist only in a PP; define it with @PP.")
+    return definition
+
+
+def _recorded(prim, args: tuple, result: type, label: str,
+              low: float, high: float):
+    """The variable of type `result`, of range ``[low, high]``, that `prim` computes from
+    `args`, now recorded in the active definition."""
+    definition = _definition(label)
+    operation = _Operation(tuple(type(x) for x in args), (result,), prim, label)
+    out = _single(definition._record(operation, args, calls_a_definition=False))
+    out._narrow(low, high)
+    return out
+
+
+def _operand(x, what: str) -> Real:
+    """`x` as a real variable: itself, or a constant made of a number.  Raises `TypeError`
+    for anything else."""
+    if isinstance(x, Real):
+        return x
+    if is_bool(x) or not isinstance(x, numbers.Real):
+        raise TypeError(f"{what}: expected a real number or a real variable; got "
+                        f"{type(x).__name__}")
+    return Real.const(float(x))
+
+
+def _applied(operation: Operation, *xs, symbol: str) -> Real:
+    """`operation` of the real variables or numbers `xs`, recorded."""
+    args = tuple(_operand(x, symbol) for x in xs)
+    low, high = _range_of(operation, [x.range for x in args])
+    return _recorded(Apply(operation), args, _class_of(low, high), symbol, low, high)
+
+
+# -- the types --------------------------------------------------------------------------
+
+class Real(Continuous):
+    """A real number of a PP, with its range.
+
+    The class says what the range at most is, ``(-inf, inf)`` for a `Real`, ``[0, 1]``
+    for a `Probability` and ``[0, inf)`` for a `Rate`; `range` gives the interval of this
+    variable, which may be narrower.
+    """
+
+    _bounds: ClassVar[tuple[float, float]] = (-math.inf, math.inf)
+
+    def __init__(self, definition: Traced, wire: int) -> None:
+        self.__definition = definition
+        self.wire = wire
+        self.__range = type(self)._bounds
+
+    @property
+    def range(self) -> tuple[float, float]:
+        """The interval holding every value this variable can take."""
+        return self.__range
+
+    def _narrow(self, low: float, high: float) -> None:
+        """Nothing, having set the range of this variable to ``[low, high]``, which lies
+        within the bounds of its class."""
+        bound_low, bound_high = type(self)._bounds
+        assert bound_low <= low <= high <= bound_high, (low, high, type(self))
+        self.__range = (low, high)
+
+    def to_be_used_within(self) -> Traced:
+        """The definition this variable belongs to."""
+        return self.__definition
+
+    def _wires(self) -> tuple[int, ...]:
+        return (self.wire,)
+
+    @classmethod
+    def _wire_kinds(cls) -> tuple:
+        return (SCALAR,)
+
+    @classmethod
+    def _on(cls, definition: Traced, wires: tuple[int, ...]) -> Self:
+        (wire,) = wires
+        return cls(definition, wire)
+
+    @classmethod
+    def const(cls, value: float) -> Real:
+        """The number `value` as a constant of a PP; its class is the narrowest holding it.
+
+        Raises `ValueError` for a value that is not finite or lies outside the bounds of
+        `cls`, and `TypeError` for anything but a real number.
+        """
+        what = f"{cls.__name__}.const({value!r})"
+        if is_bool(value) or not isinstance(value, numbers.Real):
+            raise TypeError(f"{what}: expected a real number; got {type(value).__name__}")
+        number = float(value)
+        low, high = cls._bounds
+        if not (math.isfinite(number) and low <= number <= high):
+            raise ValueError(f"{what}: the value must be finite and within [{low}, {high}]")
+        written = int(number) if number.is_integer() else number
+        return _recorded(Constant(number), (), _class_of(number, number), repr(written),
+                         number, number)
+
+    @classmethod
+    def _accepted(cls, value, what: str) -> Real:
+        """`value` where a `cls` is expected: a real variable whose range lies within the
+        bounds of `cls`, or a number, which becomes a constant.  Raises `TypeError` for
+        anything else, and `ValueError` for a range or a number outside the bounds."""
+        if isinstance(value, Continuous):
+            if not isinstance(value, Real):
+                raise TypeError(f"{what} must be a {cls.__name__}; got a "
+                                f"{type(value).__name__}")
+            low, high = cls._bounds
+            if not low <= value.range[0] <= value.range[1] <= high:
+                raise ValueError(f"{what} must be a {cls.__name__}, within [{low}, {high}]; "
+                                 f"got a variable of range [{value.range[0]}, "
+                                 f"{value.range[1]}]")
+            return value
+        if isinstance(value, Variable):
+            raise TypeError(f"{what} must be a {cls.__name__}; got a "
+                            f"{type(value).__name__}")
+        return cls.const(value)
+
+    def __add__(self, other) -> Real:
+        return _applied(Operation.ADD, self, other, symbol="+")
+
+    def __radd__(self, other) -> Real:
+        return _applied(Operation.ADD, other, self, symbol="+")
+
+    def __sub__(self, other) -> Real:
+        return _applied(Operation.SUB, self, other, symbol="-")
+
+    def __rsub__(self, other) -> Real:
+        return _applied(Operation.SUB, other, self, symbol="-")
+
+    def __mul__(self, other) -> Real:
+        return _applied(Operation.MUL, self, other, symbol="*")
+
+    def __rmul__(self, other) -> Real:
+        return _applied(Operation.MUL, other, self, symbol="*")
+
+    def __truediv__(self, other) -> Real:
+        """This variable divided by the number `other`.  Raises `TypeError` for a variable
+        and `ZeroDivisionError` for 0."""
+        if isinstance(other, Continuous) or is_bool(other) or not isinstance(
+                other, numbers.Real):
+            raise TypeError("a continuous variable can be divided by a number; got a "
+                            f"{type(other).__name__}")
+        if float(other) == 0 or not math.isfinite(float(other)):
+            raise ZeroDivisionError("a continuous variable divided by "
+                                    f"{other!r}")
+        return _applied(Operation.DIV, self, float(other), symbol="/")
+
+    def __neg__(self) -> Real:
+        return _applied(Operation.NEG, self, symbol="neg")
+
+    def __bool__(self) -> bool:
+        raise TypeError("a continuous variable has no truth value while the PP is traced; "
+                        "it becomes a Bool through flip")
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} of range [{self.range[0]}, {self.range[1]}]>"
+
+
+class Probability(Real):
+    """A real number within ``[0, 1]``, such as the probability of a coin flip."""
+
+    _bounds = (0.0, 1.0)
+
+    @classmethod
+    def beta(cls, a: float, b: float) -> Probability:
+        """A parameter drawn from ``Beta(a, b)``, with mean ``a / (a + b)``.
+
+        Raises `ValueError` unless both are finite and positive.
+        """
+        prior = Beta(a, b)
+        label = f"Probability.beta({_number(a)}, {_number(b)})"
+        return _recorded(Draw(prior), (), Probability, label, 0.0, 1.0)
+
+
+class Rate(Real):
+    """A real number within ``[0, inf)``, such as a failure rate per hour."""
+
+    _bounds = (0.0, math.inf)
+
+    @classmethod
+    def gamma(cls, shape: float, rate: float) -> Rate:
+        """A parameter drawn from ``Gamma(shape, rate)``, with mean ``shape / rate``, which
+        is how the industry data of probabilistic risk assessment publish a failure rate.
+
+        Raises `ValueError` unless both are finite and positive.
+        """
+        prior = Gamma(shape, rate)
+        label = f"Rate.gamma({_number(shape)}, {_number(rate)})"
+        return _recorded(Draw(prior), (), Rate, label, 0.0, math.inf)
+
+
+def _number(x) -> str:
+    """`x` as a listing writes it: an integer without a decimal point."""
+    number = float(x)
+    return repr(int(number)) if number.is_integer() and abs(number) < 1e15 else repr(number)
+
+
+class Probabilities(Continuous):
+    """A point of the probability simplex over the elements of an `Enum`: one probability
+    per element, summing to 1.
+
+    The type over the `Enum` `E` is ``Probabilities[E]``; a variable of it is drawn with
+    `dirichlet` and read by ``E.random(w)``, and ``w[e]`` is the `Probability` of the
+    element `e`.
+    """
+
+    over: ClassVar[type | None] = None
+    _types: ClassVar[dict[type, type[Probabilities]]] = {}
+
+    def __class_getitem__(cls, element_type) -> type[Probabilities]:
+        found = Probabilities._types.get(element_type)
+        if found is None:
+            if not (isinstance(element_type, type) and hasattr(element_type, "elements")
+                    and len(element_type.elements) >= 2):
+                raise TypeError(f"Probabilities[E] needs an Enum of at least two "
+                                f"elements; got {element_type!r}")
+            found = type(f"Probabilities[{element_type.__name__}]", (Probabilities,),
+                         {"over": element_type, "__module__": __name__})
+            Probabilities._types[element_type] = found
+        return found
+
+    def __init__(self, definition: Traced, wire: int) -> None:
+        if type(self).over is None:
+            raise TypeError("Probabilities needs its Enum, as Probabilities[E]")
+        self.__definition = definition
+        self.wire = wire
+
+    @classmethod
+    def _size(cls) -> int:
+        assert cls.over is not None
+        return len(cls.over.elements)
+
+    def to_be_used_within(self) -> Traced:
+        """The definition this variable belongs to."""
+        return self.__definition
+
+    def _wires(self) -> tuple[int, ...]:
+        return (self.wire,)
+
+    @classmethod
+    def _wire_kinds(cls) -> tuple:
+        return (Simplex(cls._size()),)
+
+    @classmethod
+    def _on(cls, definition: Traced, wires: tuple[int, ...]) -> Self:
+        (wire,) = wires
+        return cls(definition, wire)
+
+    @classmethod
+    def _accepted(cls, value, what: str) -> Probabilities:
+        """`value` where a `cls` is expected: a variable of `cls`.  Raises `TypeError`
+        otherwise; a point of a simplex has no constants here."""
+        if isinstance(value, Probabilities) and type(value).over is cls.over:
+            return value
+        raise TypeError(f"{what} must be a {cls.__name__}; got "
+                        f"{type(value).__name__}")
+
+    @staticmethod
+    def dirichlet(element_type, concentrations) -> Probabilities:
+        """A parameter drawn from the Dirichlet distribution over the elements of the
+        `Enum` `element_type`, with one concentration per element, in the order of its
+        elements, or a mapping from element to concentration.
+
+        Raises `ValueError` for a concentration that is not finite and positive, a
+        mapping missing an element or naming another, or a list of another length.
+        """
+        cls = Probabilities[element_type]
+        elements = tuple(element_type.elements)
+        if isinstance(concentrations, dict):
+            unknown = [k for k in concentrations if k not in elements]
+            missing = [e for e in elements if e not in concentrations]
+            if unknown or missing:
+                raise ValueError(f"Probabilities.dirichlet: the concentrations name "
+                                 f"{unknown} that are not elements of "
+                                 f"{element_type.__name__} and miss {missing}")
+            values = tuple(concentrations[e] for e in elements)
+        else:
+            values = tuple(concentrations)
+            if len(values) != len(elements):
+                raise ValueError(f"Probabilities.dirichlet: {element_type.__name__} has "
+                                 f"{len(elements)} elements; got {len(values)} "
+                                 "concentrations")
+        prior = Dirichlet(values)
+        label = (f"Probabilities.dirichlet({element_type.__name__}, "
+                 f"[{', '.join(_number(c) for c in prior.concentrations)}])")
+        return _recorded(Draw(prior), (), cls, label, 0.0, 1.0)
+
+    def __getitem__(self, element) -> Probability:
+        """The probability of `element`, a `Probability`.  Raises `KeyError` for a value
+        that is not an element."""
+        over = type(self).over
+        assert over is not None
+        elements = list(over.elements)
+        if element not in elements:
+            raise KeyError(f"{element!r} is not an element of {over.__name__}")
+        index = elements.index(element)
+        return _recorded(Component(index, len(elements)), (self,), Probability,
+                         repr(element), 0.0, 1.0)
+
+    def _narrow(self, low: float, high: float) -> None:
+        """Nothing: a point of a simplex has no range of its own."""
+
+    def __bool__(self) -> bool:
+        raise TypeError("a continuous variable has no truth value while the PP is traced")
+
+
+@overload
+def exp(x: Real) -> Real: ...
+@overload
+def exp(x: float) -> float: ...
+def exp(x: Real | float) -> Real | float:
+    """``e**x``: a number for a number, a recorded operation for a real variable, whose
+    range is ``[exp(low), exp(high)]``.
+
+        >>> exp(0.0)
+        1.0
+    """
+    if isinstance(x, Real):
+        return _applied(Operation.EXP, x, symbol="exp")
+    return math.exp(x)
+
+
+def flip_of(p: Real):
+    """The coin flip of probability `p`, a real variable whose range lies within
+    ``[0, 1]``; `pylea.syntax.flip.flip` calls this for a continuous argument.  Raises
+    `ValueError` for a range outside ``[0, 1]``."""
+    from pylea.syntax.dpp import Bool
+
+    low, high = p.range
+    if not 0 <= low <= high <= 1:
+        raise ValueError(f"flip: the probability must lie within [0, 1]; this variable "
+                         f"has range [{low}, {high}]")
+    definition = _definition("flip")
+    return _single(definition._record(_Operation((Probability,), (Bool,), Flip(), "flip"),
+                                      (p,), calls_a_definition=False))
+
+
+def random_of(element_type, w: Probabilities):
+    """The element of `element_type` drawn with the probabilities `w`;
+    `pylea.syntax.enum.Enum.random` calls this for a continuous argument.  Raises
+    `TypeError` where `w` is over another `Enum`."""
+    if type(w).over is not element_type:
+        raise TypeError(f"{element_type.__name__}.random: the probabilities are over "
+                        f"{getattr(type(w).over, '__name__', None)}, not "
+                        f"{element_type.__name__}")
+    patterns = tuple(element_type._pattern(element_type.encoding()(e))
+                     for e in element_type.elements)
+    definition = _definition(f"{element_type.__name__}.random")
+    operation = _Operation((type(w),), (element_type,),
+                           Categorical(patterns, element_type.nbits()),
+                           f"{element_type.__name__}.random")
+    return _single(definition._record(operation, (w,), calls_a_definition=False))
+

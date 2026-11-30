@@ -125,6 +125,11 @@ class Draw:
 
     prior: Prior
 
+    def written(self, args: list[str], label: str | None) -> str:
+        """The right-hand side of the listing's line for this op, given the names of its
+        arguments and the name it was recorded under; likewise for every continuous op."""
+        return label or repr(self.prior)
+
 
 @dataclass(frozen=True, slots=True)
 class Constant:
@@ -132,12 +137,23 @@ class Constant:
 
     value: float
 
+    def written(self, args: list[str], label: str | None) -> str:
+        return label or repr(self.value)
+
 
 @dataclass(frozen=True, slots=True)
 class Apply:
     """`operation` of its real arguments, one real result."""
 
     operation: Operation
+
+    def written(self, args: list[str], label: str | None) -> str:
+        symbol = self.operation.value[0]
+        if self.operation is Operation.NEG:
+            return f"-{args[0]}"
+        if self.operation is Operation.EXP:
+            return f"exp({args[0]})"
+        return f"{args[0]} {symbol} {args[1]}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,10 +163,16 @@ class Component:
     index: int
     size: int
 
+    def written(self, args: list[str], label: str | None) -> str:
+        return f"{args[0]}[{label if label is not None else self.index}]"
+
 
 @dataclass(frozen=True, slots=True)
 class Flip:
     """A coin flip whose probability of true is its real argument, a value in ``[0, 1]``."""
+
+    def written(self, args: list[str], label: str | None) -> str:
+        return f"flip({args[0]})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +183,9 @@ class Categorical:
 
     patterns: tuple[int, ...]
     out_bits: int
+
+    def written(self, args: list[str], label: str | None) -> str:
+        return f"{label or 'categorical'}({args[0]})"
 
 
 type Continuous = Draw | Constant | Apply | Component | Flip | Categorical
