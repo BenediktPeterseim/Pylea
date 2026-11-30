@@ -1,0 +1,155 @@
+"""The semantics of a small PP at given values of its parameters, as a test oracle.
+
+Fixing every draw of a PP to a number leaves a DPP: each coin flip and categorical draw
+reading a parameter becomes one with the probabilities its argument has at those numbers.
+`fixed` builds that DPP as a `pylea.ir.program.Program`, with every call of a PP body
+spliced in, so that each call draws its own parameters, and every call of a DPP body kept;
+`semantics_at` enumerates it with `pylea.ir.reference.semantics`.  `parameters` lists the
+priors of the draws in the order `fixed` takes their values: the order in which a walk of
+the main body meets them, entering each call of a PP body where it stands.
+
+    >>> from pylea.ir.prim import Prim
+    >>> from pylea.pp.ir import Draw, Flip, PPBodyBuilder, PPProgram
+    >>> from pylea.pp.priors import Beta
+    >>> b = PPBodyBuilder()
+    >>> (theta,) = b.emit(Draw(Beta(2, 98)), ())
+    >>> (x,) = b.emit(Flip(), (theta,))
+    >>> (y,) = b.emit(Flip(), (theta,))
+    >>> (both,) = b.emit(Prim.and_(), (x, y))
+    >>> prog = PPProgram((b.finish(inputs=(), outputs=(both,)),), root=0)
+    >>> parameters(prog)
+    [Beta(a=2.0, b=98.0)]
+    >>> semantics_at(prog, [0.5]).ravel().tolist()
+    [0.75, 0.25]
+
+Without its draws fixed, the semantics is the integral of this over the priors, which the
+tests compute from closed-form moments where the PP's semantics is a polynomial in its
+parameters.
+"""
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from typing import Any
+
+import numpy as np
+
+from pylea.ir.body import Body, BodyBuilder, Op
+from pylea.ir.prim import Prim
+from pylea.ir.program import Program
+from pylea.ir.reference import semantics
+from pylea.pp.ir import (Apply, Categorical, Component, Constant, Draw, Flip, PPBody,
+                         PPProgram, Scalar, Simplex, kinds_of)
+from pylea.pp.priors import Prior
+
+
+def parameters(prog: PPProgram) -> list[Prior]:
+    """The prior of each draw of `prog`, in the order `fixed` takes their values."""
+    found: list[Prior] = []
+
+    def walk(i: int) -> None:
+        body = prog.bodies[i]
+        if not isinstance(body, PPBody):
+            return
+        for op in body.ops:
+            if isinstance(op.callee, Draw):
+                found.append(op.callee.prior)
+            elif isinstance(op.callee, int):
+                walk(op.callee)
+
+    walk(prog.root)
+    return found
+
+
+def fixed(prog: PPProgram, values: Sequence) -> Program:
+    """The DPP `prog` is with the draws fixed to `values`, one per entry of
+    `parameters(prog)`: a number for a real parameter, a sequence of numbers for a point of
+    a simplex.
+
+    Raises `ValueError` for a wrong number of values, a value outside its prior's support,
+    a probability outside ``[0, 1]`` read by a coin flip, and a main body with a continuous
+    input, which would need a value too.
+    """
+    # The DPP bodies keep their calls among themselves; the flat main body comes last.
+    dpp_index = {i: k for k, i in enumerate(
+        i for i, b in enumerate(prog.bodies) if isinstance(b, Body))}
+    table: list[Body] = []
+    for i, k in dpp_index.items():
+        b = prog.bodies[i]
+        assert isinstance(b, Body)
+        table.append(Body(b.bits, b.inputs, b.outputs, tuple(
+            op if isinstance(op.callee, Prim) else Op(dpp_index[op.callee], op.args, op.outs)
+            for op in b.ops)))
+    builder = BodyBuilder(table)
+    given: Iterator = iter(values)
+    count = len(parameters(prog))
+    if len(values) != count:
+        raise ValueError(f"fixed: the PP has {count} draws; got {len(values)} values")
+
+    def run(i: int, env: dict[int, Any]) -> list[Any]:
+        """The outputs of body `i`, given its inputs in `env`: for a discrete wire the
+        wire of the flat body holding it, for a continuous one its value."""
+        body = prog.bodies[i]
+        if isinstance(body, Body):
+            outs = builder.emit(dpp_index[i], tuple(env[w] for w in body.inputs))
+            return list(outs)
+        for op in body.ops:
+            args: list[Any] = [env[w] for w in op.args]
+            callee = op.callee
+            if isinstance(callee, Prim):
+                results: Sequence[Any] = builder.emit(callee, args)
+            elif isinstance(callee, int):
+                callee_body = prog.bodies[callee]
+                results = run(callee, dict(zip(callee_body.inputs, args)))
+            elif isinstance(callee, Draw):
+                results = [_checked(next(given), callee.prior)]
+            elif isinstance(callee, Constant):
+                results = [callee.value]
+            elif isinstance(callee, Apply):
+                results = [callee.operation.evaluate(*args)]
+            elif isinstance(callee, Component):
+                results = [float(args[0][callee.index])]
+            elif isinstance(callee, Flip):
+                p = float(args[0])
+                if not 0.0 <= p <= 1.0:
+                    raise ValueError(f"fixed: a coin flip reads the probability {p}")
+                results = builder.emit(Prim.flip(p), ())
+            else:
+                assert isinstance(callee, Categorical)
+                column = np.zeros((2 ** callee.out_bits, 1))
+                for pattern, w in zip(callee.patterns, args[0]):
+                    column[pattern, 0] = w
+                results = builder.emit(Prim.from_matrix(column), ())
+            env.update(zip(op.outs, results))
+        return [env[w] for w in body.outputs]
+
+    root = prog.main
+    widths = [kinds_of(root)[w] for w in root.inputs]
+    if any(isinstance(kind, (Scalar, Simplex)) for kind in widths):
+        raise ValueError("fixed: the main body has a continuous input")
+    inputs = [builder.fresh(kind) for kind in widths if isinstance(kind, int)]
+    outputs = run(prog.root, dict(zip(root.inputs, inputs)))
+    table.append(builder.finish(inputs, outputs))
+    return Program(tuple(table), len(table) - 1)
+
+
+def _checked(value, prior: Prior):
+    """`value` as a float or an array of floats, or `ValueError` unless it is a value
+    `prior` can draw."""
+    if prior.size:
+        point = np.asarray(value, dtype=float)
+        if (point.shape != (prior.size,) or np.any(point < 0)
+                or not np.isclose(point.sum(), 1.0)):
+            raise ValueError(f"fixed: {value!r} is not a point of the simplex over "
+                             f"{prior.size} elements")
+        return point
+    number = float(value)
+    low, high = prior.support
+    if not low <= number <= high:
+        raise ValueError(f"fixed: {value!r} is outside the support [{low}, {high}] of "
+                         f"{prior}")
+    return number
+
+
+def semantics_at(prog: PPProgram, values: Sequence) -> np.ndarray:
+    """The semantics of `prog` with its draws fixed to `values`, by enumeration."""
+    return semantics(fixed(prog, values))

@@ -32,7 +32,9 @@ means the property was not established rather than that it fails.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 from pylea.ir.body import Body, Op, signature
 from pylea.ir.prim import Prim
@@ -55,6 +57,22 @@ class Program:
         return self.bodies[self.root]
 
 
+class _Callers(Protocol):
+    def callees(self) -> tuple[int, ...]: ...
+
+
+class CallGraph(Protocol):
+    """What `reachable` reads of a program: a table of bodies, each listing the bodies it
+    calls, and the index of the root.  A `Program` is one, and so is a
+    `pylea.pp.ir.PPProgram`."""
+
+    @property
+    def bodies(self) -> Sequence[_Callers]: ...
+
+    @property
+    def root(self) -> int: ...
+
+
 def with_bodies(prog: Program, bodies) -> Program:
     """`prog` with `bodies` in its place, or `prog` itself where they are the same.
 
@@ -65,7 +83,7 @@ def with_bodies(prog: Program, bodies) -> Program:
     return prog if bodies == prog.bodies else Program(bodies, prog.root)
 
 
-def reachable(prog: Program) -> list[int]:
+def reachable(prog: CallGraph) -> list[int]:
     """The body indices reachable from the root, callees before callers.
 
         >>> from pylea import DPP, Bool, flip
@@ -335,7 +353,7 @@ def validate(prog: Program) -> None:
     _check_acyclic(prog)
 
 
-def _check_acyclic(prog: Program) -> None:
+def _check_acyclic(prog: CallGraph) -> None:
     """Nothing, or `ValueError` if some body calls itself, directly or through others;
     an iterative depth-first search with three colours."""
     state = [0] * len(prog.bodies)             # 0 unseen, 1 on the path, 2 done
@@ -352,7 +370,7 @@ def _check_acyclic(prog: Program) -> None:
                 stack.pop()
             elif state[callee] == 1:
                 raise ValueError(f"body {body} calls body {callee}, which calls it back: "
-                                 "a DPP cannot recurse")
+                                 "a program cannot recurse")
             elif state[callee] == 0:
                 state[callee] = 1
                 stack.append((callee, iter(prog.bodies[callee].callees())))

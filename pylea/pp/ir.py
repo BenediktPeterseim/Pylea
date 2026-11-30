@@ -1,0 +1,405 @@
+"""The intermediate representation of PPs: the DPP IR with continuous wires and operations.
+
+A `PPBody` is a `pylea.ir.body.Body` whose wires each have a kind: a width in bits, as in
+a `Body`, `SCALAR`, a real number, or `Simplex(k)`, a point of the probability simplex
+over `k` elements.  Its ops call a `pylea.ir.prim.Prim`, which reads and writes one-bit
+wires as in a `Body`, another body by index, or one of the continuous operations:
+
+    Draw(prior)                     ()            -> (x,)        a draw from a prior
+    Constant(value)                 ()            -> (x,)        a number
+    Apply(operation)                (x, ...)      -> (y,)        +, -, *, /, negation, exp
+    Component(index, size)          (w,)          -> (x,)        one component of a point
+                                                                 of a simplex
+    Flip()                          (p,)          -> (b,)        a coin flip of probability p
+    Categorical(patterns, out_bits) (w,)          -> (b, ...)    a draw of element i with
+                                                                 probability w[i]
+
+`Flip` and `Categorical` are the discrete primitives whose probabilities are continuous
+arguments: they turn a parameter into discrete variables.  A `PPProgram` holds PP bodies
+and, for the DPPs a PP calls, their `Body`s unchanged; a `Body` calls only `Body`s.
+Elimination (`pylea.pp.eliminate`) turns a `PPProgram` into a
+`pylea.ir.program.Program`, so that the DPP pipeline never sees a PP body.
+
+    >>> from pylea.pp.priors import Beta
+    >>> b = PPBodyBuilder()
+    >>> (theta,) = b.emit(Draw(Beta(2, 98)), ())
+    >>> (x,) = b.emit(Flip(), (theta,))
+    >>> (y,) = b.emit(Flip(), (theta,))
+    >>> (z,) = b.emit(Prim.and_(), (x, y))
+    >>> body = b.finish(inputs=(), outputs=(z,))
+    >>> body.kinds
+    (Scalar(), 1, 1, 1)
+
+The builder checks the kind of every argument, as `pylea.ir.body.BodyBuilder` checks
+widths:
+
+    >>> b.emit(Prim.not_(), (theta,))
+    Traceback (most recent call last):
+      ...
+    pylea.ir.body.ArityError: NOT: argument 0 is a real number, expected 1 bit
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import Enum
+
+from pylea.ir.body import ArityError, Body
+from pylea.ir.prim import Prim
+from pylea.ir.program import _check_acyclic, reachable
+from pylea.pp.priors import Prior
+
+
+@dataclass(frozen=True, slots=True)
+class Scalar:
+    """The kind of a wire holding a real number."""
+
+
+@dataclass(frozen=True, slots=True)
+class Simplex:
+    """The kind of a wire holding a point of the probability simplex over `size`
+    elements."""
+
+    size: int
+
+
+SCALAR = Scalar()
+
+type Kind = int | Scalar | Simplex
+
+
+def described(kind: Kind) -> str:
+    """`kind` in words, for a message.
+
+        >>> described(SCALAR), described(Simplex(3)), described(2)
+        ('a real number', 'a point of a simplex over 3 elements', '2 bits')
+    """
+    if isinstance(kind, Scalar):
+        return "a real number"
+    if isinstance(kind, Simplex):
+        return f"a point of a simplex over {kind.size} elements"
+    return f"{kind} bit{'' if kind == 1 else 's'}"
+
+
+class Operation(Enum):
+    """A deterministic function of real numbers, valued by its symbol and arity."""
+
+    ADD = ("+", 2)
+    SUB = ("-", 2)
+    MUL = ("*", 2)
+    DIV = ("/", 2)
+    NEG = ("neg", 1)
+    EXP = ("exp", 1)
+
+    @property
+    def arity(self) -> int:
+        """The number of arguments."""
+        return self.value[1]
+
+    def evaluate(self, *xs: float) -> float:
+        """The value at the numbers `xs`.
+
+            >>> Operation.SUB.evaluate(1.0, 0.25), Operation.EXP.evaluate(0.0)
+            (0.75, 1.0)
+        """
+        match self:
+            case Operation.ADD:
+                return xs[0] + xs[1]
+            case Operation.SUB:
+                return xs[0] - xs[1]
+            case Operation.MUL:
+                return xs[0] * xs[1]
+            case Operation.DIV:
+                return xs[0] / xs[1]
+            case Operation.NEG:
+                return -xs[0]
+            case Operation.EXP:
+                return math.exp(xs[0])
+        raise AssertionError(self)
+
+
+@dataclass(frozen=True, slots=True)
+class Draw:
+    """A draw from `prior`: no argument, one continuous result."""
+
+    prior: Prior
+
+
+@dataclass(frozen=True, slots=True)
+class Constant:
+    """The number `value`: no argument, one real result."""
+
+    value: float
+
+
+@dataclass(frozen=True, slots=True)
+class Apply:
+    """`operation` of its real arguments, one real result."""
+
+    operation: Operation
+
+
+@dataclass(frozen=True, slots=True)
+class Component:
+    """Component `index` of a point of the simplex over `size` elements."""
+
+    index: int
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class Flip:
+    """A coin flip whose probability of true is its real argument, a value in ``[0, 1]``."""
+
+
+@dataclass(frozen=True, slots=True)
+class Categorical:
+    """A draw of element `i` with the probability given by component `i` of its argument, a
+    point of the simplex over ``len(patterns)`` elements, written as the bit pattern
+    ``patterns[i]`` on `out_bits` one-bit wires, most significant first."""
+
+    patterns: tuple[int, ...]
+    out_bits: int
+
+
+type Continuous = Draw | Constant | Apply | Component | Flip | Categorical
+_CONTINUOUS = (Draw, Constant, Apply, Component, Flip, Categorical)
+
+
+@dataclass(frozen=True, slots=True)
+class PPOp:
+    """``outs = callee(args)``, where `callee` is a `Prim`, an index into
+    `PPProgram.bodies` or a continuous operation."""
+
+    callee: Prim | int | Continuous
+    args: tuple[int, ...]
+    outs: tuple[int, ...]
+
+    @property
+    def is_call(self) -> bool:
+        """Whether `callee` is a body."""
+        return isinstance(self.callee, int)
+
+
+@dataclass(frozen=True, slots=True)
+class PPBody:
+    """Straight-line ops over wires of the given kinds, with the wires forming its input
+    and output interface; the invariants of `pylea.ir.body.Body` hold."""
+
+    kinds: tuple[Kind, ...]
+    inputs: tuple[int, ...]
+    outputs: tuple[int, ...]
+    ops: tuple[PPOp, ...]
+
+    @property
+    def n_wires(self) -> int:
+        """The number of wires, ``len(kinds)``."""
+        return len(self.kinds)
+
+    def callees(self) -> tuple[int, ...]:
+        """The body indices this body calls, in order, one entry per call site."""
+        return tuple(op.callee for op in self.ops if isinstance(op.callee, int))
+
+
+def kinds_of(body: PPBody | Body) -> tuple[Kind, ...]:
+    """The kind of each wire of `body`, its width where it is a `Body`."""
+    return body.kinds if isinstance(body, PPBody) else body.bits
+
+
+def signature(callee: Prim | int | Continuous,
+              bodies: Sequence[PPBody | Body]) -> tuple[tuple[Kind, ...], tuple[Kind, ...]]:
+    """The kinds of the arguments and results of `callee`.
+
+        >>> from pylea.pp.priors import Dirichlet
+        >>> signature(Draw(Dirichlet((1.0, 2.0, 3.0))), ())
+        ((), (Simplex(size=3),))
+        >>> signature(Categorical((0, 1, 2), 2), ())
+        ((Simplex(size=3),), (1, 1))
+    """
+    match callee:
+        case Prim():
+            return (1,) * callee.in_bits, (1,) * callee.out_bits
+        case int():
+            b = bodies[callee]
+            kinds = kinds_of(b)
+            return tuple(kinds[w] for w in b.inputs), tuple(kinds[w] for w in b.outputs)
+        case Draw(prior):
+            return (), (SCALAR if prior.size == 0 else Simplex(prior.size),)
+        case Constant():
+            return (), (SCALAR,)
+        case Apply(operation):
+            return (SCALAR,) * operation.arity, (SCALAR,)
+        case Component(_, size):
+            return (Simplex(size),), (SCALAR,)
+        case Flip():
+            return (SCALAR,), (1,)
+        case Categorical(patterns, out_bits):
+            return (Simplex(len(patterns)),), (1,) * out_bits
+    raise ArityError(f"{callee!r} is not a primitive, a body or a continuous operation")
+
+
+def _name(callee) -> str:
+    if isinstance(callee, Prim):
+        return callee.tag.name
+    if isinstance(callee, int):
+        return f"body#{callee}"
+    return type(callee).__name__
+
+
+class PPBodyBuilder:
+    """Incremental construction of a `PPBody`, with the methods of
+    `pylea.ir.body.BodyBuilder`: `fresh` allocates a wire of a kind, `emit` records an op
+    and returns its result wires, and `finish` produces the body.  Kinds are checked as ops
+    are emitted.  `bodies` is the table calls are resolved against."""
+
+    __slots__ = ("kinds", "ops", "_bodies")
+
+    def __init__(self, bodies: Sequence[PPBody | Body] = ()) -> None:
+        self.kinds: list[Kind] = []
+        self.ops: list[PPOp] = []
+        self._bodies = bodies
+
+    def fresh(self, kind: Kind = 1) -> int:
+        """An unused wire of `kind`, now allocated."""
+        if isinstance(kind, int) and kind < 0:
+            raise ValueError(f"wire width must be non-negative; got {kind}")
+        self.kinds.append(kind)
+        return len(self.kinds) - 1
+
+    def emit(self, callee: Prim | int | Continuous, args) -> tuple[int, ...]:
+        """Fresh wires for the results of ``callee(args)``, which is now recorded.
+
+        Raises `pylea.ir.body.ArityError` if `args` does not match the kinds `callee`
+        takes.
+        """
+        args = tuple(args)
+        if isinstance(callee, int) and not 0 <= callee < len(self._bodies):
+            raise ArityError(f"body {callee} does not exist; {len(self._bodies)} are "
+                             "recorded")
+        takes, gives = signature(callee, self._bodies)
+        if len(args) != len(takes):
+            raise ArityError(f"{_name(callee)} takes {len(takes)} argument(s); got "
+                             f"{len(args)}")
+        for i, (w, want) in enumerate(zip(args, takes)):
+            if not 0 <= w < len(self.kinds):
+                raise ArityError(f"{_name(callee)}: argument {i} is not a wire of this body")
+            if self.kinds[w] != want:
+                raise ArityError(f"{_name(callee)}: argument {i} is "
+                                 f"{described(self.kinds[w])}, expected {described(want)}")
+        outs = tuple(self.fresh(kind) for kind in gives)
+        self.ops.append(PPOp(callee, args, outs))
+        return outs
+
+    def finish(self, inputs, outputs) -> PPBody:
+        """The `PPBody` of the ops emitted so far, with the given interface wires, checked
+        as `pylea.ir.body.BodyBuilder.finish` checks a body."""
+        inputs, outputs = tuple(inputs), tuple(outputs)
+        for label, ws in (("input", inputs), ("output", outputs)):
+            for w in ws:
+                if not 0 <= w < len(self.kinds):
+                    raise ArityError(f"{label} {w} is not a wire of this body")
+        produced = {w for op in self.ops for w in op.outs}
+        for w in inputs:
+            if w in produced:
+                raise ArityError(f"input wire {w} is also produced by an op")
+        for w in {w for op in self.ops for w in op.args} | set(outputs):
+            if w not in produced and w not in inputs:
+                raise ArityError(f"wire {w} is read but neither an input nor produced")
+        if len(set(inputs)) != len(inputs):
+            raise ArityError(f"input wire repeated in {inputs}; use an EQUATE op instead")
+        return PPBody(tuple(self.kinds), inputs, outputs, tuple(self.ops))
+
+
+@dataclass(frozen=True, slots=True)
+class PPProgram:
+    """A PP: a table of bodies, PP bodies and the bodies of the DPPs they call, and the
+    index of the main function."""
+
+    bodies: tuple[PPBody | Body, ...]
+    root: int
+
+    @property
+    def main(self) -> PPBody | Body:
+        """The root body, the main function of the PP."""
+        return self.bodies[self.root]
+
+
+def intern_with_remap(prog: PPProgram) -> tuple[PPProgram, dict[int, int]]:
+    """An equivalent PP with equal bodies merged and unreachable ones dropped, and the map
+    from old body index to new, as `pylea.ir.program.intern_with_remap` gives for a DPP."""
+    from pylea.ir.body import Op
+
+    remap: dict[int, int] = {}
+    canon: dict[PPBody | Body, int] = {}
+    bodies: list[PPBody | Body] = []
+    for i in reachable(prog):                       # callees first
+        b = prog.bodies[i]
+        if isinstance(b, PPBody):
+            rewritten: PPBody | Body = PPBody(b.kinds, b.inputs, b.outputs, tuple(
+                PPOp(remap[op.callee] if isinstance(op.callee, int) else op.callee,
+                     op.args, op.outs) for op in b.ops))
+        else:
+            rewritten = Body(b.bits, b.inputs, b.outputs, tuple(
+                Op(op.callee if isinstance(op.callee, Prim) else remap[op.callee],
+                   op.args, op.outs) for op in b.ops))
+        j = canon.get(rewritten)
+        if j is None:
+            j = canon[rewritten] = len(bodies)
+            bodies.append(rewritten)
+        remap[i] = j
+    return PPProgram(tuple(bodies), remap[prog.root]), remap
+
+
+def intern(prog: PPProgram) -> PPProgram:
+    """`prog` with equal bodies merged and unreachable ones dropped."""
+    return intern_with_remap(prog)[0]
+
+
+def validate(prog: PPProgram) -> None:
+    """Nothing, or `ValueError` if `prog` violates the invariants `PPBodyBuilder`
+    maintains, or a `Body` in it calls a `PPBody`, or a body calls itself, directly or
+    through others."""
+    n = len(prog.bodies)
+    if not 0 <= prog.root < n:
+        raise ValueError(f"root {prog.root} is not a body index")
+    for i, b in enumerate(prog.bodies):
+        kinds = kinds_of(b)
+        for w in b.inputs + b.outputs:
+            if not 0 <= w < len(kinds):
+                raise ValueError(f"body {i}: interface wire {w} is not a wire of this body")
+        if len(set(b.inputs)) != len(b.inputs):
+            raise ValueError(f"body {i}: input wire repeated in {b.inputs}")
+        available = set(b.inputs)
+        for op in b.ops:
+            callee = op.callee
+            if isinstance(callee, int):
+                if not 0 <= callee < n:
+                    raise ValueError(f"body {i}: call to unknown body {callee}")
+                if isinstance(b, Body) and isinstance(prog.bodies[callee], PPBody):
+                    raise ValueError(f"body {i} is a DPP body calling the PP body {callee}")
+            elif not isinstance(callee, Prim) and (
+                    isinstance(b, Body) or not isinstance(callee, _CONTINUOUS)):
+                raise ValueError(f"body {i}: {callee!r} is not an operation of this body")
+            takes, gives = signature(callee, prog.bodies)
+            if len(op.args) != len(takes) or len(op.outs) != len(gives):
+                raise ValueError(f"body {i}: arity mismatch in {op}")
+            for w, want in zip(op.args + op.outs, takes + gives):
+                if not 0 <= w < len(kinds):
+                    raise ValueError(f"body {i}: wire {w} of {op} is not a wire of this body")
+                if kinds[w] != want:
+                    raise ValueError(f"body {i}: {op} wire {w} is {described(kinds[w])}, "
+                                     f"expected {described(want)}")
+            for w in op.args:
+                if w not in available:
+                    raise ValueError(f"body {i}: {op} reads wire {w} before any op "
+                                     "produces it")
+            for w in op.outs:
+                if w in available:
+                    raise ValueError(f"body {i}: wire {w} produced twice (not SSA)")
+                available.add(w)
+        for w in b.outputs:
+            if w not in available:
+                raise ValueError(f"body {i}: output wire {w} is neither an input nor "
+                                 "produced")
+    _check_acyclic(prog)
