@@ -83,7 +83,8 @@ def _rewrite(body: Body, is_det: dict[int, bool]) -> Body:
     seen: set[tuple] = set()
     for op in body.ops:
         args = s.begin(op)
-        evaluable = isinstance(op.callee, Prim) and any(w in pinned for w in args)
+        evaluable = (isinstance(op.callee, Prim) and op.callee.tag is not Tag.DATA
+                     and any(w in pinned for w in args))
         if op.outs or not op.args:
             if evaluable:
                 _evaluate(s, op, args, pinned)
@@ -113,7 +114,7 @@ def _split(s: Sweep, op: Op, args: tuple[int, ...]) -> bool:
     product of the two matrices over the op's arguments, which is then an effect of the
     same kind again and is absorbed further where it can be.
     """
-    if not isinstance(op.callee, Prim):
+    if not isinstance(op.callee, Prim) or op.callee.tag is Tag.DATA:
         return False
     callee: Prim = op.callee
     reads = args
@@ -124,8 +125,9 @@ def _split(s: Sweep, op: Op, args: tuple[int, ...]) -> bool:
         tag = gate_tag(p)
         if tag is Tag.OR:
             break
-        if not (isinstance(p.callee, Prim)
-                and product_in_range([p.callee, callee], len(p.outs))):
+        if not isinstance(p.callee, Prim) or p.callee.tag is Tag.DATA:
+            break                       # a DATA table's matrix differs between parts
+        if not product_in_range([p.callee, callee], len(p.outs)):
             break                       # the product would leave the float64 range
         absorbed.append(p)
         if tag is Tag.AND and callee.tag is Tag.OBSERVE:

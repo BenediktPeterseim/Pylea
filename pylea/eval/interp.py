@@ -55,6 +55,7 @@ from pylea.compile.plan import (
 from pylea.eval import kernels as K
 from pylea.eval.backend import (LO, HI, Backend, ExtendedRangeBackend, NumpyBackend, _parts,
                                  _shifted)
+from pylea.ir.prim import Tag
 
 # The relative error underflow may add to a certified result: ``2**-40``, about 1e-12, far
 # below what any query reports and far above float64 rounding.  One value for every dtype,
@@ -433,7 +434,8 @@ def _leaf(leaf, matrix_of, B) -> tuple:
 # Per `Prim`, its matrix brought into range, for the band of float64 and for division by
 # its largest entry: the read-only array, the log of what was divided out, the logs of
 # its largest and smallest positive entries, and the error the division caused.  A pure
-# function of the primitive, so it is computed once while the primitive lives.
+# function of the primitive, so it is computed once while the primitive lives.  Not for a
+# `DATA` table: tables of one slot are equal whatever matrix a part gave them.
 _LEAVES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 _LOG_TINY64 = math.log(float(np.finfo(np.float64).tiny))
@@ -442,7 +444,7 @@ _LOG_TINY64 = math.log(float(np.finfo(np.float64).tiny))
 def _in_band(prim, always: bool = False) -> tuple[np.ndarray, float, float, float, float]:
     """`prim`'s matrix divided by its largest entry where that entry lies outside the
     band, or with `always` in any case, as `_LEAVES` holds it."""
-    cached = _LEAVES.setdefault(prim, {})
+    cached = {} if prim.tag is Tag.DATA else _LEAVES.setdefault(prim, {})
     hit = cached.get(always)
     if hit is None:
         host = np.array(prim.matrix, dtype=np.float64).reshape(-1)

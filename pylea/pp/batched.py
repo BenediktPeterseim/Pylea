@@ -43,10 +43,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
+from pylea.compile.cost import contraction_cost, predicted_ms_from_cost
+from pylea.compile.plan import Plan
 from pylea.compile.planner import plan_compilation
 from pylea.eval.interp import evaluate_by_column, evaluate_certified
 from pylea.ir.body import Body, BodyBuilder
@@ -63,6 +65,18 @@ from pylea.pp.priors import Beta, Dirichlet, Gamma, LogNormal, Normal, Uniform
 # the common scale of the evaluated array to keep its relative precision; a term whose
 # program has a sample beyond it is evaluated with a scale per sample.
 _COMMON_SCALE_RANGE = 1e-280
+
+# The part sizes `Batched.sized` chooses from, in bits of the sample index, and the time one
+# part's evaluation aims at, as predicted.  Chosen, not fitted: a part of 64 samples keeps
+# the work per part above the Python overhead of drawing them, one of 2**16 keeps the tables
+# of a part small, and a second per part lets a certificate be checked, and a deadline met,
+# often.
+PART_BITS_MIN = 6
+PART_BITS_MAX = 16
+PART_SECONDS = 1.0
+
+# The part size of the probe `Batched.sized` times.
+_PROBE_BITS = 4
 
 
 @dataclass
@@ -102,13 +116,43 @@ class Batched:
     """
 
     def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
-                 index_bits: int, sampled: Sequence[int] = ()):
+                 index_bits: int, sampled: Sequence[int] = (), kappa: int | None = None):
         eliminator, top, outputs = analysis(program, describe)
         _prepare(eliminator, top, sampled)
-        self._program = _Lowered(eliminator, top, index_bits, None)
+        self._program = _Lowered(eliminator, top, index_bits, None, kappa)
         self.eliminator = eliminator
         self.index_bits = index_bits
-        self._output_kinds = [kinds_of(program.main)[w] for w in program.main.outputs]
+
+    @classmethod
+    def sized(cls, program: PPProgram, describe: Callable[[int, int], str],
+              sampled: Sequence[int] = (), kappa: int | None = None,
+              seconds: float = PART_SECONDS) -> Batched:
+        """`program` prepared in parts whose evaluation takes about `seconds`, as predicted
+        (`pylea.compile.cost.predicted_ms`) from the plan of a probe of ``2**4`` samples,
+        its cost taken to grow with the number of samples: of ``2**PART_BITS_MIN`` to
+        ``2**PART_BITS_MAX`` samples, and no more than the result and the data tables of a
+        part, the tensors that slicing cannot split, allow within ``2**kappa`` entries.
+        The size depends on the program alone, not on the machine's load, so that a seeded
+        query gives the same answer each time.
+        """
+        from pylea.syntax.compiled import DEFAULT_KAPPA
+
+        kappa = DEFAULT_KAPPA if kappa is None else kappa
+        probe = cls(program, describe, _PROBE_BITS, sampled, kappa)
+        lowered = probe._program
+        widest = max([len(program.main.outputs)] + [
+            prim.out_bits for b in lowered.structure.bodies for op in b.ops
+            if isinstance(prim := op.callee, Prim) and prim.tag is Tag.DATA])
+        ceiling = max(PART_BITS_MIN, min(PART_BITS_MAX, kappa - widest))
+        if lowered.site is None:
+            return cls(program, describe, PART_BITS_MIN, sampled, kappa)
+        plans, _ = lowered.placeholder_plans()
+        cost = contraction_cost(plans)
+        bits = PART_BITS_MIN
+        while bits < ceiling and predicted_ms_from_cost(
+                cost * 2.0 ** (bits + 1 - _PROBE_BITS)) <= 1000.0 * seconds:
+            bits += 1
+        return cls(program, describe, bits, sampled, kappa)
 
     def part(self, rng: np.random.Generator) -> Part:
         """One part of samples, drawn from `rng`."""
@@ -139,7 +183,10 @@ class _Lowered:
     and a queried PP does not."""
 
     def __init__(self, eliminator: _Eliminator, top: _Instance, index_bits: int,
-                 known: tuple[int | None, ...] | None):
+                 known: tuple[int | None, ...] | None, kappa: int | None = None):
+        from pylea.syntax.compiled import DEFAULT_KAPPA
+
+        self.kappa = DEFAULT_KAPPA if kappa is None else kappa
         self.e = eliminator
         self.top = top
         self.index_bits = index_bits
@@ -167,6 +214,8 @@ class _Lowered:
         # The analysis of each term computed per sample, lowered in turn, by site and op.
         self.terms: dict[tuple[int, int], _Lowered] = {}
         self._numeric: dict[int, bool] = {}
+        # The plans of the program, compiled for the first part and kept for every other.
+        self._compiled: tuple[dict, int] | None = None
 
     # -- one part ---------------------------------------------------------------------
 
@@ -224,10 +273,30 @@ class _Lowered:
             for b in self.structure.bodies)
         return Program(bodies, self.structure.root)
 
-    def _plans(self, matrices: dict[int, np.ndarray]):
-        """The plans of the program filled with `matrices`, compiled anew."""
-        compiled = plan_compilation(self.filled(matrices), kappa=28, simplify=True)
-        return compiled.plans, compiled.root
+    def placeholder_plans(self) -> tuple[dict, int]:
+        """The plans, compiled with every `DATA` table holding the same placeholder matrix,
+        which no compilation reads; for predictions of cost before any part is drawn."""
+        def placeholder(callee: Prim) -> np.ndarray:
+            rows = 1 << callee.out_bits
+            return np.full((rows, 1 << callee.in_bits), 1.0 / rows)
+        matrices = {op.callee.params[0]: placeholder(op.callee)
+                    for b in self.structure.bodies for op in b.ops
+                    if isinstance(op.callee, Prim) and op.callee.tag is Tag.DATA}
+        return self._plans(matrices)
+
+    def _plans(self, matrices: dict[int, np.ndarray]) -> tuple[dict, int]:
+        """The plans of the program with its `DATA` tables holding `matrices`: compiled for
+        the first part, simplification included, and for every later part the same plans
+        with the matrices of their `DATA` leaves replaced.  The simplifier never reads a
+        `DATA` table's matrix nor composes one with another op (`pylea.ir.prim`), so the
+        plans compiled for one part are those of every part."""
+        if self._compiled is None:
+            compiled = plan_compilation(self.filled(matrices), kappa=self.kappa,
+                                        simplify="always")
+            self._compiled = compiled.plans, compiled.root
+            return self._compiled
+        plans, root = self._compiled
+        return {i: _with_data(plan, matrices) for i, plan in plans.items()}, root
 
     # -- the values per sample ----------------------------------------------------------
 
@@ -346,7 +415,7 @@ class _Lowered:
         lowered = self.terms.get(key)
         if lowered is None:
             lowered = self.terms[key] = _Lowered(sub, sub_top, self.index_bits,
-                                                 sub_top.known)
+                                                 sub_top.known, self.kappa)
         program = self.e.program.bodies[term.body]
         arguments: dict[Param, Numeric] = {}
         for w, a in zip(program.inputs, args):
@@ -362,6 +431,18 @@ class _Lowered:
         if term.kind == "prob":
             return Real(values, 1.0 - values), weight
         return Real(values), weight
+
+
+def _with_data(plan: Plan, matrices: dict[int, np.ndarray]) -> Plan:
+    """`plan` with each `DATA` leaf holding its matrix from `matrices`."""
+    def filled(leaf):
+        callee = getattr(leaf, "callee", None)
+        if isinstance(callee, Prim) and callee.tag is Tag.DATA:
+            slot, discardable = callee.params
+            return replace(leaf, callee=Prim.data_table(
+                slot, callee.in_bits, callee.out_bits, discardable, matrices[slot]))
+        return leaf
+    return replace(plan, leaves=tuple(filled(leaf) for leaf in plan.leaves))
 
 
 def _constant(v, n: int) -> Numeric | None:

@@ -213,3 +213,28 @@ def test_a_value_that_is_not_a_real_number_raises_naming_the_step():
         Batched(doubled.program(), doubled._describe, 3).part(np.random.default_rng(0))
     with pytest.raises(ValueError, match="a division by 0"):
         Batched(divided.program(), divided._describe, 3).part(np.random.default_rng(0))
+
+
+def test_one_plan_gives_every_part_the_values_of_a_plan_compiled_for_it():
+    f = model(2)
+    once = Batched(f.program(), f._describe, index_bits=3)
+    for seed in (11, 12, 13):
+        reused = once.part(np.random.default_rng(seed))
+        fresh = Batched(f.program(), f._describe, index_bits=3).part(
+            np.random.default_rng(seed))
+        np.testing.assert_allclose(reused.table * math.exp(reused.log_scale),
+                                   fresh.table * math.exp(fresh.log_scale),
+                                   rtol=1e-12, atol=1e-300)
+    assert once._program._compiled is not None
+
+
+def test_the_part_size_keeps_every_tensor_within_kappa():
+    f = model(3)
+    batched = Batched.sized(f.program(), f._describe, kappa=9, seconds=1e3)
+    assert batched.index_bits == 9 - 2                  # two output bits; 2**9 entries
+    part = batched.part(np.random.default_rng(1))
+    compiled = batched._program._compiled
+    assert compiled is not None
+    plans, _ = compiled
+    assert max(plan.peak_entries() for plan in plans.values()) <= 2 ** 9
+    assert part.table.shape == (4, 2 ** 7)

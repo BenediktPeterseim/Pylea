@@ -131,8 +131,8 @@ def _fold_sources(body: Body) -> Body:
     current = list(body.ops)
     taken: dict[int, list[int]] = {}
     for j, op in enumerate(body.ops):
-        if not op.args or not isinstance(op.callee, Prim):
-            continue
+        if not op.args or not isinstance(op.callee, Prim) or op.callee.tag is Tag.DATA:
+            continue                # a DATA table's matrix differs between parts
         accepted: list[int] = []
         for k in sorted({made_at[w] for w in op.args if w in made_at}):
             source = current[k]

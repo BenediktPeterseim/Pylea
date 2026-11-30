@@ -159,6 +159,8 @@ def admitted_pattern(callee: Prim | int) -> tuple[int, ...] | None:
     if not is_effect(callee):
         return None
     assert isinstance(callee, Prim)
+    if callee.tag is Tag.DATA:
+        return None                 # its matrix differs between the parts it serves
     row = np.asarray(callee.matrix, dtype=float)[0]
     (nonzero,) = np.nonzero(row)
     if len(nonzero) != 1:
