@@ -5,7 +5,9 @@ The batched evaluation samples some parameters and computes everything else exac
 each sample.  A PP is in its fragment where
 
 1. every continuous value is computed from draws, numbers, inputs and terms, and not from
-   a discrete variable the PP computes: a term's discrete arguments are constants;
+   a discrete variable the PP computes, which the rewrite of selections
+   (`pylea.pp.selections`), applied first, ensures for every PP whose selections it spells
+   out, leaving the discrete arguments of each term constants;
 2. every parameter drawn inside the program of a term, at any depth, is eliminated
    (`pylea.pp.eliminate`), since a term is computed exactly at each sample: none of them
    is read through an operation the Gauss rules do not cover, or by a coin flip that also
@@ -28,7 +30,7 @@ parameter is sampled from.  Every other parameter is *eligible* for a Gauss rule
     ...     theta = Probability.beta(2, 8)
     ...     rho = Probability.beta(1, 1)
     ...     return (theta <= 0.5) & flip(theta) & flip(rho)
-    >>> eliminator, _, _ = analysis(checked.program(), checked._describe)
+    >>> eliminator, _, _, _ = analysis(checked.program(), checked._describe)
     >>> [(p.where, p.sampled) for p in eliminator.params]
     [("Probability.beta(2, 8) at step 1 of 'checked'", True), ("Probability.beta(1, 1) at step 2 of 'checked'", False)]
 """
@@ -47,23 +49,28 @@ class BatchedEvaluationInfeasible(Exception):
 
 
 def analysis(program: PPProgram, describe: Callable[[int, int], str]
-             ) -> tuple[_Eliminator, _Instance, list[Value | None]]:
-    """The analysis of the batched evaluation of `program`, a PP without inputs: the
-    eliminator holding every parameter, sorted, the analysis of the main body, and the
-    values of its outputs.  `describe` says what a message calls the step at a body and an
-    op position.
+             ) -> tuple[_Eliminator, _Instance, list[Value | None], tuple[int | None, ...]]:
+    """The analysis of the batched evaluation of `program`, a PP without inputs, after its
+    selections are rewritten into their readers (`pylea.pp.selections`): the eliminator
+    holding every parameter, sorted, the analysis of the main body, the values of its
+    outputs, and for each output of `program` the selector bits it became where it is a
+    selection (`pylea.pp.selections.Rewritten.outputs`).  `describe` says what a message
+    calls the step at a body and an op position.
 
     Raises `BatchedEvaluationInfeasible` for a PP outside the fragment, naming the step and
     the reason, and `ValueError` for a main body with inputs, which a query fixes first.
     """
     from pylea.pp.eliminate import _Eliminator
+    from pylea.pp.selections import rewritten
 
     root = program.main
     if root.inputs:
         raise ValueError("the batched evaluation needs a PP without inputs; a query fixes "
                          "them first")
+    program, describe, shape = rewritten(program, describe, BatchedEvaluationInfeasible,
+                                         selected_outputs=True)
     eliminator = _Eliminator(program, describe, sampling=True)
     top, outputs = eliminator.analyse(program.root, [])
     eliminator.decide(top)
     eliminator.classify(top, outputs)
-    return eliminator, top, outputs
+    return eliminator, top, outputs, shape

@@ -129,12 +129,18 @@ class Batched:
 
     def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
                  index_bits: int, sampled: Sequence[int] = (), kappa: int | None = None):
-        eliminator, top, outputs = analysis(program, describe)
+        eliminator, top, outputs, shape = analysis(program, describe)
         _prepare(eliminator, top, sampled)
         self._program = _Lowered(eliminator, top, index_bits, None, kappa)
         self.eliminator = eliminator
         self.index_bits = index_bits
         self._log_mass_bound: float | None = None
+        # The selector bits of an output that is a selection (`pylea.pp.selections`).
+        self._selected = shape
+        if any(s is not None for s in shape) and len(shape) != 1:
+            raise BatchedEvaluationInfeasible(
+                "a continuous output that depends on a discrete variable is computed for a "
+                "PP with that one output")
 
     @classmethod
     def sized(cls, program: PPProgram, describe: Callable[[int, int], str],
@@ -156,7 +162,8 @@ class Batched:
         lowered = probe._program
         # The bits of a data table besides the sample index: its outputs, and the parents
         # of a draw from a table whose parents are not known.
-        widest = max([len(program.main.outputs)] + [
+        structure = lowered.structure
+        widest = max([len(structure.bodies[structure.root].outputs)] + [
             prim.in_bits - _PROBE_BITS + prim.out_bits
             for b in lowered.structure.bodies for op in b.ops
             if isinstance(prim := op.callee, Prim) and prim.tag is Tag.DATA])
@@ -197,12 +204,38 @@ class Batched:
         return discardable(structure)[structure.root]
 
     def part(self, rng: np.random.Generator) -> Part:
-        """One part of samples, drawn from `rng`."""
-        return self._program.evaluate(rng, {})
+        """One part of samples, drawn from `rng`.  Where the output is a selection, its
+        value at each sample is the value at a pattern of the selector bits drawn with the
+        probabilities the sample's table gives them, and its table their total: so the
+        weight times an event of the value has the mean of the mixture's."""
+        part = self._program.evaluate(rng, {})
+        (bits,) = self._selected if len(self._selected) == 1 else (None,)
+        return part if bits is None else _drawn_pattern(part, bits, rng)
 
     def program(self, rng: np.random.Generator) -> Program:
         """The lowered DPP program with the `DATA` tables of one part filled in."""
         return self._program.filled(self._program.data(rng, {})[0])
+
+
+def _drawn_pattern(part: Part, bits: int, rng: np.random.Generator) -> Part:
+    """`part`, whose table is over the `bits` selector bits of its one output and whose
+    outputs are their values at each pattern, with the value at a pattern drawn per sample
+    in proportion to the table, and the table summed over the patterns."""
+    table = part.table
+    totals = table.sum(axis=0)
+    cumulative = np.cumsum(table, axis=0)
+    drawn = (cumulative < rng.random(totals.size) * totals).sum(axis=0)
+    drawn = np.minimum(drawn, (1 << bits) - 1)
+    values = part.outputs[bits:]
+    columns = np.arange(totals.size)
+    if all(isinstance(v, Real) for v in values):
+        value = np.stack([v.value for v in values])[drawn, columns]     # type: ignore[union-attr]
+        complement = (np.stack([v.complement for v in values])[drawn, columns]  # type: ignore[union-attr]
+                      if all(v.complement is not None for v in values) else None)  # type: ignore[union-attr]
+        chosen: Numeric = Real(value, complement)
+    else:
+        chosen = np.stack([np.asarray(v) for v in values])[drawn, columns]
+    return Part(totals[None, :], part.log_scale, [chosen], part.draws)
 
 
 def _prepare(eliminator: _Eliminator, top: _Instance, sampled: Sequence[int]) -> None:
@@ -240,11 +273,6 @@ class _Choices:
                 # The same updates for each of its copies, one per call its call stands for.
                 factors.append((list(p.choices), p.count * _choice_logs(p)))
         used = {c for choices, _ in factors for c in choices}
-        for instance in eliminator._instances(top):
-            body = eliminator.program.bodies[instance.body]
-            for j in instance.terms:
-                used.update(instance.choice_of[w] for w in body.ops[j].args  # type: ignore[union-attr]
-                            if w in instance.choice_of)
         # The variables: each draw of choosing variables, its bits in order.
         variables: dict[tuple[int, int], tuple[_Instance, int, list[Choice]]] = {}
         for choice in used:
@@ -362,25 +390,18 @@ class _Lowered:
         body, _ = lowering.lower(top, [], self.site)
         table = list(lowering.table)
         lowered = table[body]
-        # The main body: the sample index, then the inputs a term's program has: constants,
-        # and a choosing variable's bits, drawn per sample, as data tables of their own.
+        # The main body: the sample index, then the discrete inputs a term's program has,
+        # constants.
         builder = BodyBuilder(table)
         main = eliminator.program.bodies[top.body]
         kinds = kinds_of(main)
-        per_sample = [i for i, (w, bit) in enumerate(zip(main.inputs, known or ()))
-                      if isinstance(kinds[w], int) and bit is None]
-        self.reads = self.site is not None or bool(per_sample)
+        self.reads = self.site is not None
         index = tuple(builder.fresh(1) for _ in range(index_bits if self.reads else 0))
-        args = list(index) if self.site is not None else []
-        # The slot of the data table of each input given per sample, by its position.
-        self.input_slots = {i: len(lowering.slots) + i for i in per_sample}
-        for i, (w, bit) in enumerate(zip(main.inputs, known or ())):
+        args = list(index)
+        for w, bit in zip(main.inputs, known or ()):
             if isinstance(kinds[w], int):
-                if bit is None:
-                    args.extend(builder.emit(Prim.data_table(self.input_slots[i], index_bits,
-                                                             1, discardable=True), index))
-                else:
-                    args.extend(builder.emit(Prim.const(bit, 1), ()))
+                assert bit is not None
+                args.extend(builder.emit(Prim.const(bit, 1), ()))
         outputs = builder.emit(body, tuple(args))
         assert len(outputs) == len(lowered.outputs)
         table.append(builder.finish(index, outputs))
@@ -409,8 +430,6 @@ class _Lowered:
             if isinstance(v, Opaque) and len(v.params) == 1 and v.params[0] in arguments:
                 inputs[w] = arguments[v.params[0]]
         outputs = self._run(top, self.site, inputs, rng, matrices)
-        for i, slot in self.input_slots.items():
-            matrices[slot] = _one_hot(np.asarray(arguments[("input", i)], dtype=np.int64), 1)  # type: ignore[index]
         return matrices, [outputs.get(w) for w in body.outputs]
 
     def evaluate(self, rng: np.random.Generator, arguments: dict[Param, Numeric]) -> Part:
@@ -697,14 +716,11 @@ class _Lowered:
         lowered = self._term_program(site, j)
         program = self.e.program.bodies[term.body]
         arguments: dict = {}
-        wires = self.e.program.bodies[instance.body].ops[j].args  # type: ignore[union-attr]
-        for i, (w, a, outer) in enumerate(zip(program.inputs, args, wires)):
+        for w, a in zip(program.inputs, args):
             v = sub_top.values.get(w)
             if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
                 assert a is not None
                 arguments[v.params[0]] = a
-            elif outer in instance.choice_of and sub_top.known[i] is None:
-                arguments[("input", i)] = self._choice_bits[instance.choice_of[outer]]
         table = lowered.by_column(rng, arguments)
         values, zero = term.normalised(table)
         weight = np.where(zero, 0.0, 1.0)

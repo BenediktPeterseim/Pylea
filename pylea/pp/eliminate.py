@@ -850,9 +850,10 @@ class _Eliminator:
                          instance: _Instance) -> Opaque:
         """The opaque value of `term`, read with arguments that are not all numbers.  In
         the batched evaluation the term is computed exactly at each sample: its continuous
-        arguments are sampled, its discrete arguments must be constants, and its program
-        must eliminate every parameter it draws; otherwise
-        `pylea.pp.fragment.BatchedEvaluationInfeasible` names the reason."""
+        arguments are sampled, its discrete arguments are constants, as the rewrite of
+        selections (`pylea.pp.selections`) leaves them, and its program must eliminate every
+        parameter it draws; otherwise `pylea.pp.fragment.BatchedEvaluationInfeasible` names
+        the reason."""
         read = [values[w] for w in args if values.get(w) is not None]
         opaque = Opaque(f"a {term.kind} term", read)
         if not self.sampling:
@@ -867,16 +868,7 @@ class _Eliminator:
             return opaque
         program = self.program.bodies[term.body]
         kinds = kinds_of(self.program.bodies[body])
-        for w in args:
-            # A choosing variable is drawn per sample before the parameters, so a term may
-            # read it as it reads them.
-            choice = instance.choice_of.get(w)
-            if isinstance(kinds[w], int) and w not in bits and (
-                    choice is None or not choice.once):
-                raise BatchedEvaluationInfeasible(
-                    f"{self.describe(body, j)} has a discrete argument that the PP computes, "
-                    "so its value is a continuous variable computed from a discrete one, "
-                    "which the batched evaluation does not compute")
+        assert all(w in bits for w in args if isinstance(kinds[w], int))
         self._sample(opaque.params)
         # A DPP has discrete inputs only, which are constants here, so its term is a number.
         assert isinstance(program, PPBody)
@@ -2061,11 +2053,14 @@ def eliminated_program(program: PPProgram,
     Raises `ExactInferenceInfeasible` for a coin flip the rules do not cover, naming it,
     and `ValueError` for a main body with a continuous input or output.
     """
+    from pylea.pp.selections import rewritten
+
     root = program.main
     assert isinstance(root, PPBody)
     kinds = kinds_of(root)
     if any(isinstance(kinds[w], (Scalar, Simplex)) for w in root.inputs + root.outputs):
         raise ValueError("elimination needs a PP whose inputs and outputs are discrete")
+    program, describe, _ = rewritten(program, describe, ExactInferenceInfeasible)
     eliminator = _Eliminator(program, describe)
     instance, _ = eliminator.analyse(program.root, [None] * len(root.inputs))
     eliminator.decide(instance)

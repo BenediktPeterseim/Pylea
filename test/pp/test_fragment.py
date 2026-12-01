@@ -8,7 +8,7 @@ from pylea.pp.fragment import BatchedEvaluationInfeasible, analysis
 
 def sampled(f: PP) -> dict[str, bool]:
     """Each parameter of `f`, by where it is drawn, and whether it is sampled."""
-    eliminator, _, _ = analysis(f.program(), f._describe)
+    eliminator, _, _, _ = analysis(f.program(), f._describe)
     return {p.where: p.sampled for p in eliminator.params if p.kind != "argument"}
 
 
@@ -22,15 +22,13 @@ def one_of(x: Bool) -> Bool:
     return x | flip(0.1)
 
 
-def test_a_continuous_value_computed_from_a_coin_flip_of_a_parameter_is_outside_naming_it():
+def test_a_term_of_a_coin_flip_of_a_parameter_is_a_selection_among_terms_at_constants():
+    # The term is 0.1 where the coin flip is false and 1 where it is true, each a number.
     @PP
     def computed() -> Bool:
         return flip(prob(one_of, flip(Probability.beta(1, 1))))
 
-    with pytest.raises(BatchedEvaluationInfeasible,
-                       match=r"one_of at step 3 of 'computed' has a discrete argument that "
-                             r"the PP computes"):
-        analysis(computed.program(), computed._describe)
+    assert prob(computed, method="exact") == pytest.approx(0.5 * 0.1 + 0.5, rel=1e-14)
 
 
 def test_a_term_reading_a_variable_drawn_with_numbers_is_computed_per_sample():
@@ -135,7 +133,7 @@ def test_rule_two_updates_a_parameter_before_it_is_sampled():
             observe(x if seen else ~x)
         return theta <= 0.5
 
-    eliminator, top, _ = analysis(observed.program(), observed._describe)
+    eliminator, top, _, _ = analysis(observed.program(), observed._describe)
     (theta,) = eliminator.params
     assert theta.sampled and (theta.observed_true, theta.observed_false) == (2, 1)
     assert not top.data or all(j not in top.removed for j in top.data)

@@ -8,8 +8,11 @@ its parameters, as a test oracle.
 Two engines compute PPs.  Elimination (`pylea.pp.eliminate`) replaces each parameter by its
 Gauss rule (`pylea.pp.gauss`), which gives a DPP of the same semantics, after the
 observations each call is analysed with (`pylea.pp.partial`) have updated the priors;
-`pylea.pp.terms` computes a term whose arguments are numbers.  The batched evaluation (`pylea.pp.batched`)
-samples the parameters elimination cannot remove, for the PPs of the parameter fragment
-(`pylea.pp.fragment`); `pylea.pp.certified` turns its samples into certified answers, and
-`pylea.pp.mean` computes the mean of a continuous output exactly where it can.
+`pylea.pp.terms` computes a term whose arguments are numbers.  The batched evaluation
+(`pylea.pp.batched`) samples the parameters elimination cannot remove, for the PPs of the
+parameter fragment (`pylea.pp.fragment`); `pylea.pp.certified` turns its samples into
+certified answers, and `pylea.pp.mean` computes the mean of a continuous output exactly
+where it can.  Before either engine, `pylea.pp.selections` rewrites each step reading a
+continuous value that depends on a discrete one into the steps reading each of the values
+it selects among.
 """

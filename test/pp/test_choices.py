@@ -315,9 +315,7 @@ def test_a_choosing_variable_drawn_after_a_reader_of_the_parameter_it_updates():
     assert estimate.low <= expected <= estimate.high
 
 
-def test_a_term_reading_a_choosing_variable_of_a_repeated_record_is_refused():
-    from pylea.pp.fragment import BatchedEvaluationInfeasible
-
+def test_a_term_reading_a_choosing_variable_of_a_repeated_record_equals_integration():
     @PP
     def event(s: Bool, mu: Probability) -> Bool:
         a = s.match({True: flip(mu), False: flip(0.2)})
@@ -338,7 +336,9 @@ def test_a_term_reading_a_choosing_variable_of_a_repeated_record_is_refused():
         visit.given({"seen": [True], "n": [2]}, count="n")(phi)
         return flip(phi)
 
-    with pytest.raises(BatchedEvaluationInfeasible,
-                       match=r"event at step 6 of 'visit' has a discrete argument that the PP "
-                             r"computes"):
-        prob(visits, method="batched", rel_err=0.05, seed=0)
+    # Each occurrence has likelihood L = 0.5 E[theta] phi + 0.5 * 0.2 = phi / 3 + 0.1, and
+    # E[phi L**2] / E[L**2] under Beta(1, 1) is (1/36 + 1/45 + 0.005) / (1/27 + 1/30 + 0.01).
+    expected = (1 / 36 + 1 / 45 + 0.005) / (1 / 27 + 1 / 30 + 0.01)
+    for seed in range(2):
+        estimate = prob(visits, method="batched", rel_err=0.01, seed=seed)
+        assert estimate.low <= expected <= estimate.high

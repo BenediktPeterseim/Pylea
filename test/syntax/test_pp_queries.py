@@ -7,9 +7,9 @@ from typing import NamedTuple
 import pytest
 from scipy import stats
 
-from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
-                   Rate, UInt, at_least, count, exp, expectation, flip, importance,
-                   observe, prob, probability_mass_function)
+from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Phi, Probabilities,
+                   Probability, Rate, Real, UInt, at_least, count, exp, expectation, flip,
+                   importance, observe, prob, probability_mass_function)
 from pylea.pp.fragment import BatchedEvaluationInfeasible
 from pylea.sample.estimate import TargetNotMet, TargetNotMetError
 
@@ -245,15 +245,14 @@ def test_exact_and_smc_on_a_pp_elimination_refuses_raise_naming_the_parameter():
 
 def test_a_pp_outside_the_fragment_raises_naming_the_step():
     @PP
-    def one_of(x: Bool) -> Bool:
-        return x | flip(0.1)
+    def probit(x: Probability) -> Bool:
+        return flip(Phi(Real.normal(0, 1))) | flip(x)
 
     @PP
     def computed() -> Bool:
-        return flip(prob(one_of, flip(Probability.beta(1, 1))))
+        return flip(prob(probit, Probability.beta(1, 1)))
 
-    with pytest.raises(BatchedEvaluationInfeasible, match="has a discrete argument that the "
-                                                          "PP computes"):
+    with pytest.raises(BatchedEvaluationInfeasible, match="probit at step 2 of 'computed'"):
         prob(computed)
 
 

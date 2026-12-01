@@ -4,7 +4,6 @@ import pytest
 
 from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
                    Rate, Real, flip, prob)
-from pylea.pp.fragment import BatchedEvaluationInfeasible
 from pylea.pp.reference import semantics_at
 
 
@@ -141,10 +140,12 @@ def test_a_term_whose_discrete_argument_the_pp_computes_has_its_value_at_each_pa
     assert _p_true(believed, []) == pytest.approx(0.18 * 0.9 + 0.82 * 0.1)
 
 
-def test_the_engines_refuse_a_continuous_value_computed_from_a_discrete_one_naming_it():
-    with pytest.raises(ExactInferenceInfeasible, match="match at step 4 of 'mixture' is a "
-                                                       "continuous value computed from a "
-                                                       "discrete variable"):
+def test_the_batched_evaluation_computes_a_mixture_and_elimination_names_what_it_lacks():
+    from scipy.stats import norm
+
+    expected = 0.3 * norm.sf(2.0 / 3.0) + 0.7 * norm.sf(2.0)
+    estimate = prob(mixture, method="batched", rel_err=0.01, seed=0)
+    assert estimate.low <= expected <= estimate.high
+    with pytest.raises(ExactInferenceInfeasible, match=r"> at step \d+ of 'mixture' reads "
+                                                       r"Real.normal\(0, 1\)"):
         prob(mixture, method="exact")
-    with pytest.raises(BatchedEvaluationInfeasible, match="match at step 4 of 'mixture'"):
-        prob(mixture, method="batched", seed=0)
