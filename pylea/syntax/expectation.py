@@ -135,6 +135,21 @@ def expectation(f: DPP | PP, *values, rel_err: float | None = None,
     if len(f.output_types()) != 1:
         raise ValueError("expectation needs a DPP with a single output; "
                          f"{f.name()!r} returns {len(f.output_types())} outputs.")
+    if _is_real(f.output_types()[0]):
+        from pylea.syntax.distribution import _mean
+
+        fixed = at_values(f, values, "expectation")
+        (variable,) = fixed.output_variables()
+        contract = resolve(method, rel_err, kwargs, floor=floor, confidence=confidence,
+                           max_time=max_time, seed=seed, strict=strict, what="expectation",
+                           floor_range=getattr(variable, "range"))
+        return _mean(fixed, contract, kwargs)
+    from pylea.syntax.variable import Continuous
+
+    if issubclass(f.output_types()[0], Continuous):
+        raise ValueError(f"expectation needs an output whose values are numbers; "
+                         f"{f.name()!r} returns a point of a simplex, the mean of whose "
+                         "component e distribution(...)[e].mean() gives.")
     refuse_wide_output(f, "expectation")
     f = at_values(f, values, "expectation")
     output = f.output_types()[0]
@@ -178,6 +193,14 @@ def expectation(f: DPP | PP, *values, rel_err: float | None = None,
         exact_from_matrix=lambda array, _scale: _exact_mean(
             values, decoded, output, normalised_distribution(array)),
         forbidden=forbidden, affine=(span, lowest))
+
+
+def _is_real(t) -> bool:
+    """Whether `t` is a real type of a PP, `Real` or a subclass, whose mean is that of its
+    distribution (`pylea.syntax.distribution`)."""
+    from pylea.syntax.variable import Continuous
+
+    return isinstance(t, type) and issubclass(t, Continuous) and hasattr(t, "_bounds")
 
 
 def _declared_values(decoded: dict, type_name: str) -> tuple[np.ndarray, np.ndarray]:

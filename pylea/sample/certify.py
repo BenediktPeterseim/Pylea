@@ -27,6 +27,13 @@ intervals, and validity needs only a union bound over the two certificates, whic
 `Certificate` ledger provides by splitting the query's failure budget and recording every
 split.
 
+Two bands certify a distribution function at every point at once.  `EqualWeightBand` is
+the Dvoretzky-Kiefer-Wolfowitz band of samples of equal weight, with the constant of
+Massart [3]: ``P(sup_t |F_n(t) - F(t)| > eps) <= 2 exp(-2 n eps**2)``.  `GridBand` bounds
+``F(t) = E[w 1(y <= t)] / E[w]`` of weighted samples at fixed points, by the
+empirical-Bernstein bound and `ratio_interval` at each point, and between two points by
+the bounds at those points, `F` being non-decreasing.
+
 [1] A. Maurer and M. Pontil.  Empirical Bernstein bounds and sample variance
     penalization.  Conference on Learning Theory (COLT), 2009.
     https://arxiv.org/abs/0907.3740
@@ -34,6 +41,9 @@ split.
 [2] I. Waudby-Smith and A. Ramdas.  Estimating means of bounded random variables by
     betting.  Journal of the Royal Statistical Society, Series B, 86(1), 2024.
     https://doi.org/10.1093/jrsssb/qkad009
+
+[3] P. Massart.  The tight constant in the Dvoretzky-Kiefer-Wolfowitz inequality.
+    Annals of Probability 18(3), 1990.
 """
 from __future__ import annotations
 
@@ -696,3 +706,102 @@ def met_floor(high: float, floor: float | None) -> bool:
         (True, False)
     """
     return floor is not None and high <= floor
+
+
+# -- bands of a distribution function --------------------------------------------------
+
+def dkw_half_width(n: int, delta: float) -> float:
+    """The half width of the Dvoretzky-Kiefer-Wolfowitz band of `n` independent samples at
+    failure probability `delta`, with the constant of Massart [3]: the empirical
+    distribution function lies within it of the true one at every point at once, with
+    probability at least ``1 - delta``.
+
+        >>> round(dkw_half_width(18_445, 0.05), 4)
+        0.01
+    """
+    if n < 1:
+        return 1.0
+    return math.sqrt(math.log(2.0 / delta) / (2.0 * n))
+
+
+class EqualWeightBand:
+    """The band of the distribution function of samples of equal weight: the empirical
+    distribution function and the Dvoretzky-Kiefer-Wolfowitz half width, applied at each
+    accumulation step with that step's share of the budget.
+
+        >>> band = EqualWeightBand(Budget(0.05))
+        >>> band.add(np.linspace(0, 1, 20_001))
+        >>> point, low, high = band.at(np.array([0.5]))
+        >>> bool(low[0] <= 0.5 <= high[0]), round(band.half_width, 4)
+        (True, 0.0105)
+    """
+
+    def __init__(self, budget: Budget):
+        self.budget = budget
+        self.samples: list[np.ndarray] = []
+        self.j = 0
+        self._sorted: np.ndarray | None = None
+
+    def add(self, values: np.ndarray) -> None:
+        """One accumulation step of the samples `values`."""
+        self.samples.append(np.asarray(values, dtype=float))
+        self.j += 1
+        self._sorted = None
+
+    @property
+    def sorted(self) -> np.ndarray:
+        """Every sample so far, sorted."""
+        if self._sorted is None:
+            self._sorted = np.sort(np.concatenate(self.samples)) if self.samples else (
+                np.zeros(0))
+        return self._sorted
+
+    @property
+    def half_width(self) -> float:
+        """The half width of the band at the current step."""
+        return dkw_half_width(self.sorted.size, self.budget.delta_at(self.j)) if self.j else 1.0
+
+    def at(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The empirical distribution function at `t` and the band's two ends there."""
+        n = self.sorted.size
+        point = np.searchsorted(self.sorted, t, side="right") / max(n, 1)
+        h = self.half_width
+        return point, np.clip(point - h, 0.0, 1.0), np.clip(point + h, 0.0, 1.0)
+
+
+class GridBand:
+    """A band of the distribution function ``F(t) = E[w 1(y <= t)] / E[w]`` of weighted
+    samples, at fixed points: at each point the empirical Bernstein bound of the mean of
+    ``w 1(y <= t_k)``, the total mass by its own stream, and the quotient's interval; the
+    failure budget split over the points and the total.  Between two points the band runs
+    from the lower end at the left one to the upper end at the right one, `F` being
+    non-decreasing.  The points must not depend on the samples the band is computed
+    from."""
+
+    def __init__(self, points: np.ndarray, budget: Budget):
+        self.points = np.asarray(points, dtype=float)
+        share = budget.delta / (2 * max(len(self.points), 1))
+        self.numerators = [WeightedParticleStream(Budget(share)) for _ in self.points]
+        self.total = WeightedParticleStream(Budget(budget.delta / 2))
+
+    def add(self, values: np.ndarray, weights: np.ndarray) -> None:
+        """One accumulation step of the samples `values` with their `weights`."""
+        for t, stream in zip(self.points, self.numerators):
+            x = weights * (values <= t)
+            stream.add(x.size, float(x.sum()), float((x * x).sum()))
+        self.total.add(weights.size, float(weights.sum()), float((weights ** 2).sum()))
+
+    def ends(self) -> tuple[np.ndarray, np.ndarray]:
+        """The band's lower and upper end at each point."""
+        total = self.total.interval()
+        pairs = [ratio_interval(s.interval(), total) for s in self.numerators]
+        return np.array([p[0] for p in pairs]), np.array([p[1] for p in pairs])
+
+    def at(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The band's two ends at `t`."""
+        low, high = self.ends()
+        k = np.searchsorted(self.points, t, side="right")       # points at most t
+        lower = np.where(k > 0, low[np.maximum(k - 1, 0)], 0.0)
+        upper = np.where(k < len(self.points), high[np.minimum(k, len(self.points) - 1)],
+                         1.0)
+        return lower, upper

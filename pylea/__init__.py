@@ -515,7 +515,7 @@ from pylea.syntax.variable import Variable
 
 __all__ = ["DPP", "PP", "Bool", "Enum", "Tuple", "UInt", "Variable", "Real", "Probability",
            "Rate", "Probabilities", "exp", "log", "Phi", "minimum", "maximum", "flip",
-           "observe",
+           "observe", "distribution",
            "at_least", "count", "pick", "prob", "probability_mass_function",
            "expectation", "importance", "Estimate", "LikelihoodTable", "ExactInferenceInfeasible",
            "ExactInferenceTooLarge", "ExactInferenceTooSlow"]
@@ -523,6 +523,7 @@ __all__ = ["DPP", "PP", "Bool", "Enum", "Tuple", "UInt", "Variable", "Real", "Pr
 if TYPE_CHECKING:
     from pylea.syntax.continuous import (Phi, Probabilities, Probability, Rate, Real, exp,
                                          log, maximum, minimum)
+    from pylea.syntax.distribution import distribution
     from pylea.syntax.pp import PP
 
 # What only PPs use, loaded on first use, so that a program using DPPs alone does not load
@@ -531,7 +532,8 @@ _FOR_PPS = {"PP": "pylea.syntax.pp", "Real": "pylea.syntax.continuous",
             "Probability": "pylea.syntax.continuous", "Rate": "pylea.syntax.continuous",
             "Probabilities": "pylea.syntax.continuous", "exp": "pylea.syntax.continuous",
             "log": "pylea.syntax.continuous", "Phi": "pylea.syntax.continuous",
-            "minimum": "pylea.syntax.continuous", "maximum": "pylea.syntax.continuous"}
+            "minimum": "pylea.syntax.continuous", "maximum": "pylea.syntax.continuous",
+            "distribution": "pylea.syntax.distribution"}
 
 
 def __getattr__(name: str):
