@@ -53,7 +53,7 @@ from pylea.compile.planner import plan_compilation
 from pylea.eval.interp import evaluate_by_column, evaluate_certified
 from pylea.ir.body import Body, BodyBuilder
 from pylea.ir.prim import Prim, Tag
-from pylea.ir.program import Program, intern
+from pylea.ir.program import Program, discardable, intern
 from pylea.pp.eliminate import (Linear, Opaque, Param, Point, Poly, _Eliminator, _Instance,
                                 _Lowering, _Site, _number_of)
 from pylea.pp.fragment import analysis
@@ -154,6 +154,14 @@ class Batched:
             bits += 1
         return cls(program, describe, bits, sampled, kappa)
 
+    @property
+    def equal_weights(self) -> bool:
+        """Whether every sample's table sums to 1: the program observes nothing that rule 2
+        did not absorb, and has no term computed per sample, whose program can have total
+        probability 0."""
+        structure = self._program.structure
+        return discardable(structure)[structure.root]
+
     def part(self, rng: np.random.Generator) -> Part:
         """One part of samples, drawn from `rng`."""
         return self._program.evaluate(rng, {})
@@ -191,7 +199,8 @@ class _Lowered:
         self.top = top
         self.index_bits = index_bits
         self.N = 1 << index_bits
-        lowering = _Lowering(eliminator, index_bits)
+        # The constant factors of rule 2 cancel in every answer, which is normalised.
+        lowering = _Lowering(eliminator, index_bits, factors=False)
         self.site = _Site(top) if lowering.reads_index(top) else None
         body, _ = lowering.lower(top, [], self.site)
         table = list(lowering.table)
@@ -273,16 +282,19 @@ class _Lowered:
             for b in self.structure.bodies)
         return Program(bodies, self.structure.root)
 
-    def placeholder_plans(self) -> tuple[dict, int]:
-        """The plans, compiled with every `DATA` table holding the same placeholder matrix,
-        which no compilation reads; for predictions of cost before any part is drawn."""
+    def placeholder_matrices(self) -> dict[int, np.ndarray]:
+        """A placeholder matrix for every `DATA` table, uniform columns, which no
+        compilation reads; for predictions of cost before any part is drawn."""
         def placeholder(callee: Prim) -> np.ndarray:
             rows = 1 << callee.out_bits
             return np.full((rows, 1 << callee.in_bits), 1.0 / rows)
-        matrices = {op.callee.params[0]: placeholder(op.callee)
-                    for b in self.structure.bodies for op in b.ops
-                    if isinstance(op.callee, Prim) and op.callee.tag is Tag.DATA}
-        return self._plans(matrices)
+        return {op.callee.params[0]: placeholder(op.callee)
+                for b in self.structure.bodies for op in b.ops
+                if isinstance(op.callee, Prim) and op.callee.tag is Tag.DATA}
+
+    def placeholder_plans(self) -> tuple[dict, int]:
+        """The plans, compiled with the placeholder matrices."""
+        return self._plans(self.placeholder_matrices())
 
     def _plans(self, matrices: dict[int, np.ndarray]) -> tuple[dict, int]:
         """The plans of the program with its `DATA` tables holding `matrices`: compiled for

@@ -136,5 +136,5 @@ def prob(e: DPP | PP, *values, rel_err: float | None = None, floor: float | None
                        max_time=max_time, seed=seed, strict=strict, what="prob")
     return scalar_query(
         e, contract, kwargs, what="prob", values=np.array([0.0, 1.0]),
-        exact_value=lambda: float(e.distribution(**kwargs)[1]),
+        exact_value=lambda: float(e.compiled(**kwargs).distribution()[1]),
         exact_from_matrix=lambda array, _scale: float(normalised_distribution(array)[1]))

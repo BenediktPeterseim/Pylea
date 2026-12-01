@@ -375,6 +375,8 @@ class TableOutcome:
     elapsed: float
     target_met: bool
     trace: tuple[str, ...]
+    # The engine that answered: this package's, or the batched evaluation of a PP.
+    engine: str = "smc"
 
 
 def run_table(program: SweepProgram | PackedProgram, *, rel_err: float,

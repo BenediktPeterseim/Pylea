@@ -115,9 +115,9 @@ class Estimate(float):
             raise ValueError(f"an estimate's n_samples must be a non-negative integer; "
                              f"got {n_samples!r}")
         n_samples = int(n_samples)
-        if engine not in ("exact", "smc"):
-            raise ValueError(f"an estimate's engine must be 'exact' or 'smc'; got "
-                             f"{engine!r}")
+        if engine not in ("exact", "smc", "batched"):
+            raise ValueError(f"an estimate's engine must be 'exact', 'smc' or 'batched'; "
+                             f"got {engine!r}")
         if not isinstance(target_met, (bool, np.bool_)):
             raise TypeError(f"an estimate's target_met must be True or False; got "
                             f"{target_met!r}")

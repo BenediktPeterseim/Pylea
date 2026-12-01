@@ -121,7 +121,7 @@ def probability_mass_function(f: DPP | PP, *values, rel_err: float | None = None
     result = {element: Estimate(float(posterior.matrix[i, 0]),
                                 low=float(posterior.lower[i, 0]),
                                 high=float(posterior.upper[i, 0]),
-                                confidence=contract.confidence, engine="smc",
+                                confidence=contract.confidence, engine=answer.engine,
                                 n_samples=answer.n_samples, elapsed=answer.elapsed,
                                 target_met=answer.target_met, trace=answer.trace)
               for i, element in enumerate(element_type)}

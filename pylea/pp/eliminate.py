@@ -1064,8 +1064,11 @@ class _Lowering:
     position of each slot, and `site` that of the main body.
     """
 
-    def __init__(self, eliminator: _Eliminator, index_bits: int = 0):
+    def __init__(self, eliminator: _Eliminator, index_bits: int = 0, factors: bool = True):
         self.e = eliminator
+        # Whether the constant factors of rule 2 are kept, which a normalised answer can
+        # leave out, as the batched evaluation does.
+        self.factors = factors
         program = eliminator.program
         self.dpp_index = {i: k for k, i in enumerate(
             i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
@@ -1151,7 +1154,8 @@ class _Lowering:
                     at += p.index_bits
             elif isinstance(callee, Draw):
                 for p in instance.draws[j]:
-                    _emit_factor(builder, p.log_factor)
+                    if self.factors:
+                        _emit_factor(builder, p.log_factor)
                     if p.rule is not None and p.index_bits:
                         index[p] = self._drawn(builder, p)
             elif j in instance.constants:
@@ -1179,7 +1183,8 @@ class _Lowering:
         outgoing = [p for p in returned if p not in incoming]
         for p in outgoing:
             outputs.extend(index[p])
-        _emit_factor(builder, math.fsum(instance.log_factors))
+        if self.factors:
+            _emit_factor(builder, math.fsum(instance.log_factors))
         self.table.append(builder.finish(inputs, outputs))
         result = len(self.table) - 1, outgoing
         if all(isinstance(kinds[w], int) for w in body.inputs + body.outputs) and not sample:

@@ -1,13 +1,17 @@
 """Queries of PPs: `prob`, `probability_mass_function`, `expectation` and `importance`,
-through the DPP of the same semantics, under every method."""
+through the DPP of the same semantics where elimination applies, and by the batched
+evaluation otherwise."""
 import math
 from typing import NamedTuple
 
 import pytest
+from scipy import stats
 
-from pylea import (PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
+from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
                    Rate, UInt, at_least, count, exp, expectation, flip, importance,
                    observe, prob, probability_mass_function)
+from pylea.pp.fragment import BatchedEvaluationInfeasible
+from pylea.sample.estimate import TargetNotMet, TargetNotMetError
 
 
 class Party(Enum):
@@ -75,14 +79,18 @@ def test_probability_mass_function_and_expectation_of_a_pp():
     assert float(expectation(failures)) == pytest.approx(3 * 0.25, rel=1e-13)
 
 
-def test_a_coin_flip_outside_the_rules_raises_under_every_method():
+def test_a_coin_flip_outside_the_rules_raises_under_exact_and_smc_and_auto_samples_it():
     @PP
     def through_exp() -> Bool:
         return flip(exp(-Probability.beta(2, 3)))
 
-    for method in ("exact", "smc", None):
+    for method in ("exact", "smc"):
         with pytest.raises(ExactInferenceInfeasible, match="exp of a parameter"):
             prob(through_exp, method=method)
+    from scipy.special import hyp1f1
+
+    p = prob(through_exp, rel_err=0.02, seed=0)          # E[exp(-p)] = 1F1(2; 5; -1)
+    assert p.engine == "batched" and p.low <= hyp1f1(2, 5, -1) <= p.high
 
 
 @pytest.mark.slow
@@ -162,3 +170,119 @@ def test_exp_beyond_the_float_range_has_an_infinite_range():
         return flip(0.5)
 
     assert float(prob(large)) == 0.5
+
+
+# -- engine 2: the batched evaluation --------------------------------------------------------
+
+@PP
+def coin(p: Probability) -> Bool:
+    return flip(p)
+
+
+@PP
+def compared() -> Bool:
+    theta = Probability.beta(2, 8)
+    return theta <= 0.3
+
+
+@PP
+def covered() -> Bool:
+    theta = Probability.beta(2, 98)
+    return at_least(2, [flip(theta) for _ in range(3)])
+
+
+def test_auto_answers_by_elimination_where_it_applies_and_by_engine_two_otherwise():
+    assert prob(covered).engine == "exact"
+    p = prob(compared, rel_err=0.05, seed=0)
+    assert p.engine == "batched" and p.target_met
+    assert p.low <= stats.beta(2, 8).cdf(0.3) <= p.high
+
+
+def test_observations_outside_a_term_condition_its_arguments():
+    @PP
+    def absorbed() -> Bool:
+        theta = Probability.beta(2, 8)
+        observe(flip(theta))                     # rule 2: Beta(3, 8)
+        return prob(coin, theta) <= 0.3
+
+    @PP
+    def weighed() -> Bool:
+        theta = Probability.beta(2, 8)
+        observe(flip(theta) & flip(theta))       # no single coin flip: a weight
+        return prob(coin, theta) <= 0.3
+
+    for f, posterior in ((absorbed, stats.beta(3, 8)), (weighed, stats.beta(4, 8))):
+        p = prob(f, method="batched", rel_err=0.05, seed=1)
+        assert p.low <= posterior.cdf(0.3) <= p.high
+
+
+def test_expectation_and_probability_mass_function_of_a_pp_by_engine_two():
+    class Band(Enum):
+        elements = (0, 1, 2)
+
+    @PP
+    def banded() -> Band:
+        theta = Probability.beta(2, 8)
+        return theta.map(lambda t: 0 if t < 0.1 else 1 if t < 0.3 else 2, data_type=Band)
+
+    cdf = stats.beta(2, 8).cdf
+    exact = [cdf(0.1), cdf(0.3) - cdf(0.1), 1 - cdf(0.3)]
+    pmf = probability_mass_function(banded, rel_err=0.1, seed=2)
+    for k, e in enumerate((0, 1, 2)):
+        assert pmf[e].engine == "batched" and pmf[e].low <= exact[k] <= pmf[e].high
+    mean = expectation(banded, rel_err=0.05, seed=3)
+    assert mean.low <= exact[1] + 2 * exact[2] <= mean.high
+
+
+def test_exact_and_smc_on_a_pp_elimination_refuses_raise_naming_the_parameter():
+    with pytest.raises(ExactInferenceInfeasible,
+                       match=r"reads Probability.beta\(2, 8\) at step 1 of 'compared' "
+                             r"through a comparison"):
+        prob(compared, method="exact")
+    with pytest.raises(ExactInferenceInfeasible, match="method='batched' or 'auto' samples"):
+        prob(compared, method="smc")
+
+
+def test_a_pp_outside_the_fragment_raises_naming_the_step():
+    @PP
+    def one_of(x: Bool) -> Bool:
+        return x | flip(0.1)
+
+    @PP
+    def computed() -> Bool:
+        return flip(prob(one_of, flip(0.5)))
+
+    with pytest.raises(BatchedEvaluationInfeasible, match="has a discrete argument that the "
+                                                          "PP computes"):
+        prob(computed)
+
+
+def test_a_missed_target_of_engine_two_warns_and_strict_raises():
+    with pytest.warns(TargetNotMet):
+        p = prob(compared, rel_err=1e-4, max_time=0.2, seed=4)
+    assert not p.target_met and p.low <= stats.beta(2, 8).cdf(0.3) <= p.high
+    with pytest.raises(TargetNotMetError):
+        prob(compared, rel_err=1e-4, max_time=0.2, seed=4, strict=True)
+
+
+def test_method_batched_on_a_dpp_raises():
+    @DPP
+    def plain() -> Bool:
+        return flip(0.5)
+
+    with pytest.raises(ValueError, match="method='batched' samples the parameters of a PP"):
+        prob(plain, method="batched")
+
+
+def test_a_seeded_query_of_engine_two_is_reproducible():
+    first = prob(compared, rel_err=0.05, seed=5)
+    second = prob(compared, rel_err=0.05, seed=5)
+    assert float(first) == float(second) and first.low == second.low
+
+
+@pytest.mark.slow
+def test_engine_two_intervals_contain_the_exact_value_at_the_stated_rate():
+    exact = stats.beta(2, 8).cdf(0.3)
+    held = sum(prob(compared, rel_err=0.05, seed=seed).low <= exact
+               <= prob(compared, rel_err=0.05, seed=seed).high for seed in range(40))
+    assert held >= 38

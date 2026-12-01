@@ -150,10 +150,7 @@ def at_values(f, values: tuple, what: str):
                 f"{what}: value {i + 1} for {f.name()!r} is a variable of the DPP "
                 f"{value.to_be_used_within().name()!r}; a query takes a value for each "
                 f"input, such as True or an element of an Enum")
-    fixed = f._at(values) if values else f
-    # A PP is queried through the DPP of the same semantics, so that every engine and every
-    # contract of a query of a DPP holds for it.
-    return fixed if isinstance(fixed, DPP) else fixed.eliminated()
+    return f._at(values) if values else f
 
 
 def _types_in_words(types: tuple) -> str:
@@ -237,8 +234,9 @@ def resolve(method: str | None, rel_err: float | None, compile_kwargs: dict, *,
             hint = f"; did you mean {close[0]!r}?" if close else ""
             raise TypeError(f"{what}() got an unexpected keyword argument {name!r}{hint}")
     check_compile_options(**compile_kwargs)
-    if method not in (None, "exact", "smc", "auto"):
-        raise ValueError(f"method must be 'exact', 'smc' or 'auto'; got {method!r}")
+    if method not in (None, "exact", "smc", "auto", "batched"):
+        raise ValueError(f"method must be 'exact', 'smc', 'batched' or 'auto'; got "
+                         f"{method!r}")
     if rel_err is not None:
         rel_err = _real("rel_err", rel_err)
         if not 0.0 <= rel_err < 1.0:
@@ -278,8 +276,8 @@ def resolve(method: str | None, rel_err: float | None, compile_kwargs: dict, *,
     if strict:
         sampling.append("strict")
     if rel_err == 0.0:
-        if method == "smc":
-            raise ValueError("rel_err=0 asks for the exact value, which method='smc' "
+        if method in ("smc", "batched"):
+            raise ValueError(f"rel_err=0 asks for the exact value, which method={method!r} "
                              "cannot give; give a positive rel_err or use method='exact'")
         if sampling:
             raise ValueError(
@@ -303,10 +301,11 @@ def resolve(method: str | None, rel_err: float | None, compile_kwargs: dict, *,
                 "honoured under method='exact'; remove them or use method='smc' or "
                 "'auto'")
         return Contract("exact", 0.0, None, 1.0, max_time, None, False)
-    if method == "smc" and pinning:
+    if method in ("smc", "batched") and pinning:
         raise ValueError(
             f"{', '.join(pinning)} configure(s) the exact engine and cannot be "
-            "honoured under method='smc'; remove them or use method='exact' or 'auto'")
+            f"honoured under method={method!r}; remove them or use method='exact' or "
+            "'auto'")
     return Contract(method, DEFAULT_REL_ERR if rel_err is None else rel_err,
                     floor, DEFAULT_CONFIDENCE if confidence is None else confidence,
                     max_time, seed, strict)
@@ -355,6 +354,11 @@ def table_query(dpp, contract: Contract, compile_kwargs: dict, *,
     says whether the table's entries are certified relative to its total, as a
     distribution wants.
     """
+    if not _is_dpp(dpp):
+        return _of_a_pp(dpp, contract, what, lambda eliminated: table_query(
+            eliminated, contract, compile_kwargs, normalised_contract=normalised_contract,
+            what=what), lambda: _batched_table(dpp, contract, what))
+    _refuse_batched(dpp, contract, what)
     if contract.method == "smc":
         from pylea.sample.query import certified_table
 
@@ -415,7 +419,16 @@ def scalar_query(dpp, contract: Contract, compile_kwargs: dict, *, what: str, va
     maps a subprocess result's ``(array, scale)`` to it; `values`, `forbidden` and
     `affine` describe the sampled quantity as `pylea.sample.query.certified_scalar`
     takes them.  The result is an `pylea.syntax.estimate.Estimate` under every method.
+
+    For a PP, `dpp` is a PP without inputs, answered as `_of_a_pp` says.
     """
+    if not _is_dpp(dpp):
+        return _of_a_pp(dpp, contract, what, lambda eliminated: scalar_query(
+            eliminated, contract, compile_kwargs, what=what, values=values,
+            exact_value=exact_value, exact_from_matrix=exact_from_matrix,
+            forbidden=forbidden, affine=affine), lambda: _batched_scalar(
+            dpp, values, contract, what, forbidden, affine))
+    _refuse_batched(dpp, contract, what)
     if contract.method == "exact":
         started = time.perf_counter()
         if contract.max_time is None:
@@ -445,6 +458,79 @@ def scalar_query(dpp, contract: Contract, compile_kwargs: dict, *, what: str, va
     report_missed_target(result, contract, what, result.target_met,
                          f"{float(result):.4g} in [{result.low:.4g}, {result.high:.4g}]")
     return result
+
+
+def _is_dpp(f) -> bool:
+    """Whether `f` is a DPP, as opposed to a PP."""
+    from pylea.syntax.dpp import DPP
+
+    return isinstance(f, DPP)
+
+
+def _refuse_batched(dpp, contract: Contract, what: str) -> None:
+    """Nothing, unless `contract` asks a DPP for the batched evaluation: `ValueError`."""
+    if contract.method == "batched":
+        raise ValueError(f"{what}: method='batched' samples the parameters of a PP, and "
+                         f"{dpp.name()!r} is a DPP, which has none; use method='exact', "
+                         "'smc' or 'auto'")
+
+
+def _of_a_pp(pp, contract: Contract, what: str, of_the_dpp, batched):
+    """The answer to a query of `pp`, a PP without inputs: by the batched evaluation,
+    `batched()`, under ``"batched"``; otherwise from the DPP of the same semantics,
+    elimination's, by `of_the_dpp`, which answers it as a query of a DPP under the same
+    method, and under ``"auto"`` by the batched evaluation where elimination refuses the
+    PP.
+
+    Raises what elimination raises under ``"exact"`` and ``"smc"``, what the batched
+    evaluation raises under ``"batched"``, and under ``"auto"``
+    `pylea.pp.fragment.BatchedEvaluationInfeasible` naming both reasons where neither
+    applies.
+    """
+    from pylea.compile.lower import ExactInferenceInfeasible
+
+    if contract.method == "batched":
+        return batched()
+    try:
+        eliminated = pp.eliminated()
+    except ExactInferenceInfeasible as refused:
+        if contract.method == "auto":
+            from pylea.pp.fragment import BatchedEvaluationInfeasible
+
+            try:
+                return batched()
+            except BatchedEvaluationInfeasible as outside:
+                raise BatchedEvaluationInfeasible(
+                    f"{what}: no engine computes {pp.name()!r}: {refused}; and {outside}"
+                ) from None
+        if contract.method == "smc":
+            raise ExactInferenceInfeasible(
+                f"{what}: method='smc' samples the DPP elimination makes of a PP, and {refused}; "
+                "method='batched' or 'auto' samples its parameters instead") from None
+        raise
+    return of_the_dpp(eliminated)
+
+
+def _batched_scalar(pp, values, contract: Contract, what: str, forbidden, affine):
+    """A scalar query of `pp` by the batched evaluation, its missed target reported."""
+    from pylea.pp.certified import batched_scalar
+
+    result = batched_scalar(pp, values, rel_err=contract.rel_err,
+                            confidence=contract.confidence, floor=contract.floor,
+                            max_time=contract.max_time, seed=contract.seed, what=what,
+                            forbidden=forbidden, affine=affine)
+    report_missed_target(result, contract, what, result.target_met,
+                         f"{float(result):.4g} in [{result.low:.4g}, {result.high:.4g}]")
+    return result
+
+
+def _batched_table(pp, contract: Contract, what: str):
+    """A table query of `pp` by the batched evaluation."""
+    from pylea.pp.certified import batched_table
+
+    return batched_table(pp, rel_err=contract.rel_err, confidence=contract.confidence,
+                         floor=contract.floor, max_time=contract.max_time,
+                         seed=contract.seed, what=what)
 
 
 def report_missed_target(result, contract: Contract, what: str, target_met: bool,
