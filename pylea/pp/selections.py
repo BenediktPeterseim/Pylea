@@ -36,6 +36,11 @@ other PP:
 The coin flip reading the selection became one coin flip of each value and an
 if-then-else by `s`, which elimination covers.
 
+A coin flip of a `prob` term whose program observes nothing is a call of that program at
+the term's arguments: both are true with the probability that the program returns true.
+`rewritten` makes it one, so that no term is computed for it, and drops a term no step
+reads any more, which such a program, of total probability 1, allows.
+
 A continuous output of the main body that is a selection becomes its selector bits and
 its values, which `Rewritten.outputs` records, for the batched evaluation to read as a
 mixture at each sample.  A selection by more than `MAX_SELECTOR_BITS` bits raises the
@@ -49,7 +54,7 @@ from typing import NamedTuple
 
 from pylea.ir.body import Body
 from pylea.ir.prim import Prim, Tag
-from pylea.pp.ir import (Categorical, Given, Map, PPBody, PPBodyBuilder, PPProgram, Select,
+from pylea.pp.ir import (Flip, Given, Map, PPBody, PPBodyBuilder, PPProgram, Select,
                          Term, kinds_of)
 
 # The most selector bits a selection may have: the steps reading it are repeated once per
@@ -76,12 +81,14 @@ class _Selected:
 
 
 def needs_rewriting(program: PPProgram) -> bool:
-    """Whether a body of `program` has a continuous value that depends on a discrete one."""
+    """Whether a body of `program` has a continuous value that depends on a discrete one,
+    or a coin flip of a `prob` term whose program observes nothing."""
     for body in program.bodies:
         if not isinstance(body, PPBody):
             continue
         constant = {w for op in body.ops if isinstance(op.callee, Prim)
                     and op.callee.tag is Tag.CONST for w in op.outs}
+        terms = {op.outs[0]: op.callee for op in body.ops if isinstance(op.callee, Term)}
         kinds = kinds_of(body)
         for op in body.ops:
             callee = op.callee
@@ -91,7 +98,18 @@ def needs_rewriting(program: PPProgram) -> bool:
             if isinstance(callee, Term) and any(
                     isinstance(kinds[w], int) and w not in constant for w in op.args):
                 return True
+            if isinstance(callee, Flip) and _a_call(program, terms.get(op.args[0])):
+                return True
     return False
+
+
+def _a_call(program: PPProgram, term) -> bool:
+    """Whether a coin flip of `term`, a term or `None`, is a call of its program: a `prob`
+    term of a program that observes nothing."""
+    from pylea.pp.mean import observes_nothing
+
+    return (isinstance(term, Term) and term.kind == "prob"
+            and observes_nothing(program, term.body))
 
 
 class Rewritten(NamedTuple):
@@ -202,6 +220,8 @@ class _Body:
         self.changed = False
         self._j = -1
         self.kinds = kinds_of(writer.program.bodies[index])
+        # The term and arguments of each result of a term a coin flip of which is a call.
+        self._calls: dict[int, tuple[Term, tuple[int, ...]]] = {}
 
     # -- the interface ------------------------------------------------------------------
 
@@ -222,6 +242,9 @@ class _Body:
     def outputs(self, old: PPBody) -> tuple[list[int], tuple]:
         new: list[int] = []
         shape: list[int | None] = []
+        self._drop_unread_terms([self.wire.get(w) for w in old.outputs]
+                                + [v for w in old.outputs if w in self.selected
+                                   for v in self.selected[w].selector + self.selected[w].values])
         for w in old.outputs:
             s = self.selected.get(w)
             if s is None:
@@ -236,12 +259,33 @@ class _Body:
     # -- the steps ----------------------------------------------------------------------
 
     def emit(self, callee, args) -> tuple[int, ...]:
+        args = tuple(args)
+        if isinstance(callee, Flip) and args[0] in self._calls:
+            term, term_args = self._calls[args[0]]
+            self.changed = True
+            callee, args = term.body, term_args
         outs = self.b.emit(callee, args)
         self.origins.append(self._j)
+        if isinstance(callee, Term) and _a_call(self.w.program, callee):
+            self._calls[outs[0]] = (callee, args)
         if isinstance(callee, Prim) and callee.tag is Tag.CONST:
             value, n = callee.params
             self.constant.update((w, (value >> (n - 1 - i)) & 1) for i, w in enumerate(outs))
         return outs
+
+    def _drop_unread_terms(self, kept) -> None:
+        """Nothing, having removed every term of a program that observes nothing whose
+        result no step reads and the body does not return."""
+        read = {w for op in self.b.ops for w in op.args} | {w for w in kept if w is not None}
+        ops, origins = [], []
+        for op, j in zip(self.b.ops, self.origins):
+            if isinstance(op.callee, Term) and op.outs[0] in self._calls and op.outs[0] not in read:
+                self.changed = True
+                continue
+            ops.append(op)
+            origins.append(j)
+        self.b.ops[:] = ops
+        self.origins[:] = origins
 
     def bit(self, value: int) -> int:
         """A wire holding the constant bit `value`."""

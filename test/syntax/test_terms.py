@@ -200,7 +200,7 @@ def test_a_term_at_numbers_whose_program_elimination_refuses_names_the_term():
 
     @PP
     def outer() -> Bool:
-        return flip(prob(probit, 0.5))
+        return flip(1 - prob(probit, 0.5))
 
     with pytest.raises(ExactInferenceInfeasible,
                        match=r"probit at step 2 of 'outer' is a term at numbers whose program "

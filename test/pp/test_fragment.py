@@ -51,10 +51,11 @@ def test_a_term_whose_program_draws_an_uncovered_parameter_is_outside_naming_it(
     def mixed(x: Probability) -> Bool:
         return flip(x * Probability.beta(2, 3))
 
+    # A coin flip of the term itself would be a call of its program (pylea.pp.selections).
     for program in (probit, mixed):
         @PP
         def outer() -> Bool:
-            return flip(prob(program, Probability.beta(1, 1)))
+            return flip(1 - prob(program, Probability.beta(1, 1)))
 
         with pytest.raises(BatchedEvaluationInfeasible,
                            match=f"drawn inside the program of {program.name()} at step 2"):
@@ -69,7 +70,7 @@ def test_a_term_whose_program_draws_covered_parameters_is_inside():
 
     @PP
     def outer() -> Bool:
-        return flip(prob(shared, Probability.beta(1, 1)))
+        return flip(1 - prob(shared, Probability.beta(1, 1)))
 
     assert sampled(outer) == {"Probability.beta(1, 1) at step 1 of 'outer'": True}
 
@@ -87,7 +88,7 @@ def test_a_parameter_read_through_a_comparison_is_sampled():
 def test_a_parameter_reaching_the_argument_of_a_term_or_an_output_is_sampled():
     @PP
     def argument() -> Bool:
-        return flip(prob(coin, Probability.beta(2, 8)))
+        return flip(1 - prob(coin, Probability.beta(2, 8)))
 
     @PP
     def output() -> Real:

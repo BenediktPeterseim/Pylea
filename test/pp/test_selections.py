@@ -6,8 +6,8 @@ from typing import NamedTuple
 import numpy as np
 import pytest
 
-from pylea import (PP, Bool, Enum, ExactInferenceInfeasible, Probabilities, Probability,
-                   Real, flip, observe, prob)
+from pylea import (PP, Bool, Enum, ExactInferenceInfeasible, Phi, Probabilities,
+                   Probability, Real, flip, observe, prob)
 from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Normal, Uniform
 from pylea.pp.reference import parameters, semantics_at
 from pylea.pp.selections import MAX_SELECTOR_BITS, rewritten
@@ -211,3 +211,27 @@ def test_a_selection_by_too_many_bits_is_refused_naming_the_step():
     with pytest.raises(ExactInferenceInfeasible, match=r"<lambda> at step 3 of 'wide' reads a "
                                                        r"value that depends on 11 bits"):
         wide.eliminated()
+
+
+def test_a_coin_flip_of_a_term_of_a_program_observing_nothing_is_a_call_of_it():
+    @PP
+    def probit(x: Probability) -> Bool:
+        return flip(Phi(Real.normal(0, 1))) | flip(x)
+
+    @PP
+    def shared(x: Probability) -> Bool:
+        theta = Probability.beta(2, 3)
+        return flip(x) & flip(theta) & flip(theta)
+
+    @PP
+    def sampled() -> Bool:
+        return flip(prob(probit, Probability.beta(1, 1)))
+
+    @PP
+    def exact() -> Bool:
+        return flip(prob(shared, Probability.beta(1, 1)))
+
+    # 1 - (1 - E[Phi(Z)]) (1 - E[x]) = 0.75; E[x] E[theta**2] = 0.5 * 0.2.
+    estimate = prob(sampled, method="batched", rel_err=0.01, seed=0)
+    assert estimate.low <= 0.75 <= estimate.high
+    assert prob(exact, method="exact") == pytest.approx(0.1, rel=1e-14)
