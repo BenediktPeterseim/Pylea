@@ -41,8 +41,8 @@ from pylea.ir.program import Program
 from pylea.ir.reference import semantics
 from pylea.ir.prim import Tag
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
-                         PPBody, PPProgram, Scalar, Simplex, Term, kinds_of)
-from pylea.pp.priors import Prior
+                         PPBody, PPProgram, Row, Rows, Scalar, Simplex, Term, kinds_of)
+from pylea.pp.priors import Dirichlet, DirichletRows, Prior
 from pylea.pp.terms import exact_value
 
 
@@ -67,7 +67,7 @@ def parameters(prog: PPProgram) -> list[Prior]:
 def fixed(prog: PPProgram, values: Sequence) -> Program:
     """The DPP `prog` is with the draws fixed to `values`, one per entry of
     `parameters(prog)`: a number for a real parameter, a sequence of numbers for a point of
-    a simplex.
+    a simplex, and a sequence of such points, one per row, for a table.
 
     Raises `ValueError` for a wrong number of values, a value outside its prior's support,
     a probability outside ``[0, 1]`` read by a coin flip, a value that is not a real number
@@ -117,8 +117,7 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
                                              "a constant")
                         raws.append(known[a])
                     else:
-                        raws.append(tuple(map(float, a)) if isinstance(a, np.ndarray)
-                                    else float(a))
+                        raws.append(a.tolist() if isinstance(a, np.ndarray) else float(a))
                 value = exact_value(prog, callee, raws)
                 if value is None:               # the run has weight 0
                     (one,) = builder.emit(Prim.const(1, 1), ())
@@ -135,6 +134,8 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
             elif isinstance(callee, Constant):
                 value = callee.value
                 results = [np.array(value) if isinstance(value, tuple) else value]
+            elif isinstance(callee, Row):
+                results = [np.asarray(args[0])[callee.index]]
             elif isinstance(callee, Apply):
                 results = [callee.operation.evaluate(*args)]
             elif isinstance(callee, Component):
@@ -159,16 +160,24 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
                 results = builder.emit(Prim.flip(p), ())
             else:
                 assert isinstance(callee, Categorical)
-                column = np.zeros((2 ** callee.out_bits, 1))
-                for pattern, w in zip(callee.patterns, args[0]):
-                    column[pattern, 0] = w
-                results = builder.emit(Prim.from_matrix(column), ())
+                if callee.row_of:
+                    # A table over the parents' bits: the column of each pattern is its row.
+                    table = np.asarray(args[0])
+                    matrix = np.zeros((2 ** callee.out_bits, len(callee.row_of)))
+                    for q, r in enumerate(callee.row_of):
+                        matrix[list(callee.patterns), q] = table[r]
+                    results = builder.emit(Prim.from_matrix(matrix), args[1:])
+                else:
+                    column = np.zeros((2 ** callee.out_bits, 1))
+                    for pattern, w in zip(callee.patterns, args[0]):
+                        column[pattern, 0] = w
+                    results = builder.emit(Prim.from_matrix(column), ())
             env.update(zip(op.outs, results))
         return [env[w] for w in body.outputs]
 
     root = prog.main
     widths = [kinds_of(root)[w] for w in root.inputs]
-    if any(isinstance(kind, (Scalar, Simplex)) for kind in widths):
+    if any(isinstance(kind, (Scalar, Simplex, Rows)) for kind in widths):
         raise ValueError("fixed: the main body has a continuous input")
     inputs = [builder.fresh(kind) for kind in widths if isinstance(kind, int)]
     outputs = run(prog.root, dict(zip(root.inputs, inputs)))
@@ -179,9 +188,19 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
 def _checked(value, prior: Prior):
     """`value` as a float or an array of floats, or `ValueError` unless it is a value
     `prior` can draw."""
-    if prior.size:
+    if isinstance(prior, DirichletRows):
+        table = np.asarray(value, dtype=float)
+        allowed = np.array(prior.rows) > 0
+        if (table.shape != allowed.shape or np.any(table < 0) or np.any(table[~allowed] > 0)
+                or not np.allclose(table.sum(axis=1), 1.0)):
+            raise ValueError(f"fixed: {value!r} is not a table of {prior.count} points of "
+                             f"the simplex over {prior.size} elements, each 0 where its row "
+                             "allows no value")
+        return table
+    if isinstance(prior, Dirichlet):
         point = np.asarray(value, dtype=float)
-        if (point.shape != (prior.size,) or np.any(point < 0)
+        zero = [c == 0 for c in prior.concentrations]
+        if (point.shape != (prior.size,) or np.any(point < 0) or np.any(point[zero] > 0)
                 or not np.isclose(point.sum(), 1.0)):
             raise ValueError(f"fixed: {value!r} is not a point of the simplex over "
                              f"{prior.size} elements")

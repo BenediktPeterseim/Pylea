@@ -344,7 +344,7 @@ class TestEnumCptChecks:
 
     def test_a_lone_parent_type_is_refused_with_a_list_suggested(self):
         with pytest.raises(TypeError, match=r"such as \[Tri\]"):
-            Bin.cpt(Tri, {("a",): [1, 0], ("b",): [1, 0], ("c",): [1, 0]})
+            Bin.cpt(Tri, {("a",): [1, 0], ("b",): [1, 0], ("c",): [1, 0]})  # pyright: ignore[reportCallIssue, reportArgumentType]
 
     def test_a_row_for_a_parent_value_that_does_not_exist_is_refused(self):
         rows = {("a",): [1, 0], ("b",): [1, 0], ("c",): [1, 0], ("hail",): [0, 1]}
@@ -357,7 +357,7 @@ class TestEnumCptChecks:
 
     def test_rows_keyed_by_bare_values_are_refused_with_one_element_tuples_suggested(self):
         with pytest.raises(ValueError, match=r"such as \('a',\)"):
-            Bin.cpt([Tri], {"a": [1, 0], "b": [1, 0], "c": [1, 0]})
+            Bin.cpt([Tri], {"a": [1, 0], "b": [1, 0], "c": [1, 0]})  # pyright: ignore[reportCallIssue, reportArgumentType]
 
     def test_a_table_wider_than_the_dense_bound_is_refused_before_it_is_built(self):
         import itertools

@@ -293,3 +293,47 @@ def test_parameters_of_terms_inside_terms_get_their_gauss_rules():
 
     p = prob(nested, rel_err=0.03, seed=0)
     assert p.low <= 0.25 <= p.high
+
+
+# -- tables of parameters ------------------------------------------------------------------
+
+class Region(Enum):
+    elements = ("north", "south", "wales")      # 2 bits, one pattern encoding no element
+
+
+def _parties(region) -> tuple[str, ...]:
+    return ("con", "lab") if region == "north" else ("con", "lab", "lib")
+
+
+@PP
+def from_a_table() -> Party:
+    # No observation reads one draw alone, so that rule 2 absorbs none and each sample's
+    # table is the oracle's at the sample's values.
+    table = Party.cpt_prior([Region], [1, 2, 3], allowed=_parties)
+    region = Region.random([0.5, 0.25, 0.25])
+    vote = Party.cpt(table)(region)
+    observe((Party.cpt(table)("north") == "lab") | (vote == "lib"))
+    observe(flip(table[("south",)]["lib"]) | (vote == "con"))
+    return vote
+
+
+def test_each_batched_row_equals_the_oracle_at_that_samples_values():
+    part = everything_sampled(from_a_table).part(np.random.default_rng(3))
+    table = part.table * math.exp(part.log_scale)
+    rows = np.asarray(part.draws[0])
+    assert np.all(rows[:, 0, 2] == 0)                   # "lib" is not allowed in the north
+    for i in range(table.shape[1]):
+        np.testing.assert_allclose(table[:, i],
+                                   semantics_at(from_a_table.program(),
+                                                per_sample(part, i)).ravel(),
+                                   rtol=1e-12, atol=1e-300)
+
+
+def test_the_part_size_bounds_the_data_table_of_a_cpt():
+    probe = everything_sampled(from_a_table)
+    eligible = [p.index for p in probe.eliminator.params]
+    batched = Batched.sized(from_a_table.program(), from_a_table._describe,
+                            sampled=eligible, kappa=10, seconds=1e3)
+    # The data table of the draw whose parents are not known has 2 parent bits and 2
+    # output bits besides the sample index.
+    assert batched.index_bits == 10 - 4

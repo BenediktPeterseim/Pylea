@@ -67,6 +67,7 @@ parameters that have no Gauss rule.
 """
 from __future__ import annotations
 
+import itertools
 import math
 import numbers
 import sys
@@ -75,8 +76,8 @@ from collections.abc import Callable
 from typing import Any, ClassVar, Self, overload
 
 from pylea.pp.ir import (SCALAR, Apply, Categorical, Compare, Component, Constant, Draw,
-                         Flip, Map, Operation, Simplex, Term, phi)
-from pylea.pp.priors import Beta, Dirichlet, Gamma, LogNormal, Normal, Uniform
+                         Flip, Map, Operation, Row, Rows, Simplex, Term, phi)
+from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, LogNormal, Normal, Uniform
 from pylea.syntax.dpp import Bool
 from pylea.syntax.traced import Traced, active_definition
 from pylea.syntax.variable import (Continuous, Variable, is_bool, require_variable_type)
@@ -533,28 +534,58 @@ def _number(x) -> str:
     return repr(int(number)) if number.is_integer() and abs(number) < 1e15 else repr(number)
 
 
-class Probabilities(Continuous):
-    """A point of the probability simplex over the elements of an `Enum`: one probability
-    per element, summing to 1.
+def _elements_of(t) -> tuple:
+    """The values of the `Enum` or `Bool` `t`, in order: `elements`, or ``(False, True)``."""
+    if t is Bool:
+        return (False, True)
+    return tuple(t.elements)
 
-    The type over the `Enum` `E` is ``Probabilities[E]``; a variable of it is drawn with
+
+def _noun(t) -> str:
+    """What a message calls the values of `t`: an `Enum`'s elements, `Bool`'s values."""
+    return "values" if t is Bool else "elements"
+
+
+def _patterns_of(t) -> tuple[int, ...]:
+    """The bit pattern of each value of the `Enum` or `Bool` `t`, in order."""
+    return tuple(t._pattern(t.encoding()(e)) for e in _elements_of(t))
+
+
+class Probabilities(Continuous):
+    """A point of the probability simplex over the values of an `Enum` or of `Bool`: one
+    probability per value, summing to 1; or a table of such points, one per value of some
+    parents.
+
+    The type of a point over `E` is ``Probabilities[E]``; a variable of it is drawn with
     `dirichlet` and read by ``E.random(w)``, and ``w[e]`` is the `Probability` of the
-    element `e`.
+    value `e`.  The type of a table over `E` with parents ``P_1, ..., P_k`` is
+    ``Probabilities[E, P_1, ..., P_k]``; a variable of it is drawn with ``E.cpt_prior``
+    and read by ``E.cpt(t)(p_1, ..., p_k)``, and ``t[(v_1, ..., v_k)]`` is the row of the
+    parent values ``v_1, ..., v_k``, a ``Probabilities[E]``.  A point is the table without
+    parents.
     """
 
     over: ClassVar[type | None] = None
-    _types: ClassVar[dict[type, type[Probabilities]]] = {}
+    parents: ClassVar[tuple[type, ...]] = ()
+    _types: ClassVar[dict[tuple, type[Probabilities]]] = {}
 
-    def __class_getitem__(cls, element_type) -> type[Probabilities]:
-        found = Probabilities._types.get(element_type)
+    def __class_getitem__(cls, key) -> type[Probabilities]:
+        element_type, *parents = key if isinstance(key, tuple) else (key,)
+        found = Probabilities._types.get((element_type, *parents))
         if found is None:
-            if not (isinstance(element_type, type) and hasattr(element_type, "elements")
-                    and len(element_type.elements) >= 2):
-                raise TypeError(f"Probabilities[E] needs an Enum of at least two "
-                                f"elements; got {element_type!r}")
-            found = type(f"Probabilities[{element_type.__name__}]", (Probabilities,),
-                         {"over": element_type, "__module__": __name__})
-            Probabilities._types[element_type] = found
+            if not (element_type is Bool or (
+                    isinstance(element_type, type) and hasattr(element_type, "elements")
+                    and element_type.elements is not None
+                    and len(element_type.elements) >= 2)):
+                raise TypeError(f"Probabilities[E] needs an Enum of at least two elements, "
+                                f"or Bool; got {element_type!r}")
+            for i, parent in enumerate(parents):
+                require_variable_type(parent, f"Probabilities: parent {i + 1}")
+            name = ", ".join(t.__name__ for t in (element_type, *parents))
+            found = type(f"Probabilities[{name}]", (Probabilities,),
+                         {"over": element_type, "parents": tuple(parents),
+                          "__module__": __name__})
+            Probabilities._types[(element_type, *parents)] = found
         return found
 
     def __init__(self, definition: Traced, wire: int) -> None:
@@ -566,7 +597,19 @@ class Probabilities(Continuous):
     @classmethod
     def _size(cls) -> int:
         assert cls.over is not None
-        return len(cls.over.elements)
+        return len(_elements_of(cls.over))
+
+    @classmethod
+    def _rows(cls) -> int:
+        """The number of rows: of combinations of values of the parents."""
+        return math.prod(p.encoding().n_values() for p in cls.parents)
+
+    @classmethod
+    def _row_of(cls) -> tuple[int, ...]:
+        """The row each bit pattern of the parents reads, a pattern encoding no value of a
+        parent reading the row of its first value, as `pylea.syntax.enum.Enum.cpt` does."""
+        from pylea.syntax.enum import _value_rows
+        return tuple(int(r) for r in _value_rows(cls.parents)[0])
 
     def to_be_used_within(self) -> Traced:
         """The definition this variable belongs to."""
@@ -577,6 +620,8 @@ class Probabilities(Continuous):
 
     @classmethod
     def _wire_kinds(cls) -> tuple:
+        if cls.parents:
+            return (Rows(cls._rows(), cls._size()),)
         return (Simplex(cls._size()),)
 
     @classmethod
@@ -586,11 +631,12 @@ class Probabilities(Continuous):
 
     @classmethod
     def _accepted(cls, value, what: str) -> Probabilities:
-        """`value` where a `cls` is expected: a variable of `cls`, or a point of the
-        simplex given as a list of probabilities in the order of the elements or as a
-        mapping from element to probability, which becomes a constant.  Raises `TypeError`
-        for any other variable and `ValueError` for a point that is not one."""
-        if isinstance(value, Probabilities) and type(value).over is cls.over:
+        """`value` where a `cls` is expected: a variable of `cls`, or a constant: a point
+        of the simplex given as a list of probabilities in the order of the values or as a
+        mapping from value to probability, or for a table a mapping from a tuple of parent
+        values to such a point.  Raises `TypeError` for any other variable and `ValueError`
+        for a point that is not one."""
+        if isinstance(value, Probabilities) and type(value) is cls:
             return value
         if isinstance(value, (Variable, Continuous)) or not isinstance(value, (
                 list, tuple, dict)):
@@ -601,58 +647,69 @@ class Probabilities(Continuous):
     @classmethod
     def const(cls, value, what: str = "Probabilities.const") -> Probabilities:
         """The point `value` of the simplex as a constant of a PP: a list of probabilities
-        in the order of the elements, or a mapping from element to probability.  Raises
-        `ValueError` for a negative probability, probabilities not summing to 1, or a list
-        or mapping that does not match the elements."""
+        in the order of the values, or a mapping from value to probability; for a table, a
+        mapping from a tuple of parent values to such a point, one for every combination.
+        Raises `ValueError` for a negative probability, probabilities not summing to 1, a
+        list or mapping that does not match the values, or a row missing."""
         (constant,) = cls._point(value, what)
-        point = constant.value
-        assert isinstance(point, tuple)
-        return _recorded(constant, (), cls, f"{cls.__name__}({list(point)})", 0.0, 1.0)
+        shown = (f"{cls.__name__}(...)" if cls.parents
+                 else f"{cls.__name__}({list(constant.value)})")  # type: ignore[arg-type]
+        return _recorded(constant, (), cls, shown, 0.0, 1.0)
 
     @staticmethod
     def dirichlet(element_type, concentrations) -> Probabilities:
-        """A parameter drawn from the Dirichlet distribution over the elements of the
-        `Enum` `element_type`, with one concentration per element, in the order of its
-        elements, or a mapping from element to concentration.
+        """A parameter drawn from the Dirichlet distribution over the values of the `Enum`
+        or `Bool` `element_type`, with one concentration per value, in order, or a mapping
+        from value to concentration.
 
         Raises `ValueError` for a concentration that is not finite and positive, a
-        mapping missing an element or naming another, or a list of another length.
+        mapping missing a value or naming another, or a list of another length.
         """
         cls = Probabilities[element_type]
-        elements = tuple(element_type.elements)
-        if isinstance(concentrations, dict):
-            unknown = [k for k in concentrations if k not in elements]
-            missing = [e for e in elements if e not in concentrations]
-            if unknown or missing:
-                raise ValueError(f"Probabilities.dirichlet: the concentrations name "
-                                 f"{unknown} that are not elements of "
-                                 f"{element_type.__name__} and miss {missing}")
-            values = tuple(concentrations[e] for e in elements)
-        else:
-            values = tuple(concentrations)
-            if len(values) != len(elements):
-                raise ValueError(f"Probabilities.dirichlet: {element_type.__name__} has "
-                                 f"{len(elements)} elements; got {len(values)} "
-                                 "concentrations")
+        elements = _elements_of(element_type)
+        values = _per_element(concentrations, element_type, "Probabilities.dirichlet")
+        for e, c in zip(elements, values):
+            if is_bool(c) or not isinstance(c, numbers.Real) or not (
+                    math.isfinite(float(c)) and float(c) > 0):
+                raise ValueError(f"Probabilities.dirichlet: the concentration of {e!r} must "
+                                 f"be finite and positive; got {c!r}")
         prior = Dirichlet(values)
         label = (f"Probabilities.dirichlet({element_type.__name__}, "
                  f"[{', '.join(_number(c) for c in prior.concentrations)}])")
+        assert len(prior.concentrations) == len(elements)
         return _recorded(Draw(prior), (), cls, label, 0.0, 1.0)
 
-    def __getitem__(self, element) -> Probability:
-        """The probability of `element`, a `Probability`.  Raises `KeyError` for a value
-        that is not an element."""
-        over = type(self).over
+    def __getitem__(self, key) -> Any:
+        """For a point, the probability of the value `key`, a `Probability`; for a table,
+        the row of the parent values `key`, a tuple of one value per parent, a
+        ``Probabilities[E]``.  Raises `KeyError` for a value that is not one, and for a key
+        that names no row."""
+        cls = type(self)
+        over = cls.over
         assert over is not None
-        elements = list(over.elements)
-        if element not in elements:
-            raise KeyError(f"{element!r} is not an element of {over.__name__}")
-        index = elements.index(element)
+        if cls.parents:
+            from pylea.syntax.enum import _lookup, _value_rows
+            _, positions = _value_rows(cls.parents)
+            if not (isinstance(key, tuple) and len(key) == len(cls.parents)):
+                raise KeyError(f"a row of {cls.__name__} is named by a tuple of one value "
+                               f"per parent; got {key!r}")
+            row = 0
+            for value, position in zip(key, positions):
+                j = _lookup(position, value)
+                if j is None:
+                    raise KeyError(f"{key!r} names no row of {cls.__name__}")
+                row = row * len(position) + j
+            return _recorded(Row(row, cls._rows(), cls._size()), (self,),
+                             Probabilities[over], repr(key), 0.0, 1.0)
+        elements = list(_elements_of(over))
+        if key not in elements:
+            raise KeyError(f"{key!r} is not a value of {over.__name__}")
+        index = elements.index(key)
         return _recorded(Component(index, len(elements)), (self,), Probability,
-                         repr(element), 0.0, 1.0)
+                         repr(key), 0.0, 1.0)
 
     def map(self, f: Callable[..., Any], *others: Real | float, data_type: type):
-        """`f` applied to this point, as a mapping from element to probability, and to the
+        """`f` applied to this point, as a mapping from value to probability, and to the
         values of `others` alongside it; see `mapped`."""
         return mapped(f, self, *others, data_type=data_type)
 
@@ -660,37 +717,163 @@ class Probabilities(Continuous):
         """Nothing: a point of a simplex has no range of its own."""
 
     def _constants(self, value, what: str) -> tuple[Constant]:
-        """The op computing this variable set to `value`, one probability per element, in
-        the order of the elements or as a mapping from element to probability.  Raises
-        `ValueError` for a negative probability, probabilities not summing to 1, or a
-        mapping or list that does not match the elements."""
+        """The op computing this variable set to `value`, as `const` takes it.  Raises
+        `ValueError` as `const` does."""
         return type(self)._point(value, what)
 
     @classmethod
     def _point(cls, value, what: str) -> tuple[Constant]:
-        """The constant op of the point `value`, checked as `_constants` says."""
+        """The constant op of the point or table `value`, checked as `const` says."""
         over = cls.over
         assert over is not None
-        elements = list(over.elements)
-        if isinstance(value, dict):
-            if set(value) - set(elements):
-                raise ValueError(f"{what}: {sorted(map(repr, set(value) - set(elements)))} "
-                                 f"are not elements of {over.__name__}")
-            values = [value.get(e, 0.0) for e in elements]
-        else:
-            values = list(value)
-            if len(values) != len(elements):
-                raise ValueError(f"{what}: {over.__name__} has {len(elements)} elements; "
-                                 f"got {len(values)} probabilities")
-        point = tuple(float(v) for v in values)
-        if any(not (math.isfinite(v) and v >= 0) for v in point) or not math.isclose(
-                math.fsum(point), 1.0, rel_tol=1e-12):
-            raise ValueError(f"{what}: the probabilities must be non-negative and sum to 1; "
-                             f"got {point}")
-        return (Constant(point),)
+        if not cls.parents:
+            return (Constant(_checked_point(value, over, what)),)
+        from pylea.syntax.enum import _parent_rows
+        if not isinstance(value, dict):
+            raise ValueError(f"{what}: a table is a mapping from a tuple of parent values to "
+                             f"a point; got a {type(value).__name__}")
+        _, _, found = _parent_rows(what, list(cls.parents), value)
+        return (Constant(tuple(_checked_point(spec, over, f"{what}: row {key!r}")
+                               for _, key, spec in found)),)
 
     def __bool__(self) -> bool:
         raise TypeError("a continuous variable has no truth value while the PP is traced")
+
+
+def _checked_point(value, over, what: str) -> tuple[float, ...]:
+    """`value`, a list of probabilities in the order of the values of `over` or a mapping
+    from value to probability, as a point of the simplex.  Raises `ValueError` for a
+    negative probability, probabilities not summing to 1, or a list or mapping that does
+    not match the values."""
+    elements = list(_elements_of(over))
+    if isinstance(value, dict):
+        if set(value) - set(elements):
+            raise ValueError(f"{what}: {sorted(map(repr, set(value) - set(elements)))} "
+                             f"are not {_noun(over)} of {over.__name__}")
+        values = [value.get(e, 0.0) for e in elements]
+    else:
+        values = list(value)
+        if len(values) != len(elements):
+            raise ValueError(f"{what}: {over.__name__} has {len(elements)} {_noun(over)}; "
+                             f"got {len(values)} probabilities")
+    point = tuple(float(v) for v in values)
+    if any(not (math.isfinite(v) and v >= 0) for v in point) or not math.isclose(
+            math.fsum(point), 1.0, rel_tol=1e-12):
+        raise ValueError(f"{what}: the probabilities must be non-negative and sum to 1; "
+                         f"got {point}")
+    return point
+
+
+def _per_element(concentrations, element_type, where: str) -> tuple[float, ...]:
+    """One concentration per value of `element_type`, from a list in the order of its
+    values or a mapping from value to concentration.  Raises `ValueError` for a mapping
+    missing a value or naming another, or a list of another length."""
+    elements = _elements_of(element_type)
+    if isinstance(concentrations, dict):
+        unknown = [k for k in concentrations if k not in elements]
+        missing = [e for e in elements if e not in concentrations]
+        if unknown or missing:
+            raise ValueError(f"{where}: the concentrations name {unknown} that are not "
+                             f"{_noun(element_type)} of {element_type.__name__} and miss "
+                             f"{missing}")
+        return tuple(concentrations[e] for e in elements)
+    values = tuple(concentrations)
+    if len(values) != len(elements):
+        raise ValueError(f"{where}: {element_type.__name__} has {len(elements)} "
+                         f"{_noun(element_type)}; got {len(values)} concentrations")
+    return values
+
+
+def cpt_prior_of(child, parent_types, concentration, allowed=None) -> Probabilities:
+    """A table of parameters drawn from its prior: one row per combination of values of
+    `parent_types`, each drawn from the Dirichlet distribution over the values `allowed`
+    gives for it, the others having probability 0;
+    `pylea.syntax.enum.Enum.cpt_prior` and `pylea.syntax.dpp.Bool.cpt_prior` call this.
+
+    `concentration` is a number, the concentration of every allowed value, or one per
+    value, as a list in their order or a mapping from value to concentration.  `allowed`
+    is `None`, every value allowed in every row, or a function of the parents' values,
+    one argument per parent, returning the values its row allows.  Raises `ValueError` for
+    a concentration that is not finite and positive, a row allowing no value, and an
+    allowed value that is not one; `TypeError` for `parent_types` not a list of types.
+    """
+    from pylea.syntax.enum import _listed, _value_rows
+
+    where = f"{child.__name__}.cpt_prior"
+    if isinstance(parent_types, type) or not isinstance(parent_types, (list, tuple)):
+        shown = (parent_types.__name__ if isinstance(parent_types, type)
+                 else type(parent_types).__name__)
+        raise TypeError(f"{where}: parent_types must be a list of types, such as "
+                        f"[{shown}]; got {shown}")
+    parents = tuple(parent_types)
+    for i, t in enumerate(parents):
+        require_variable_type(t, f"{where}: parent_types[{i}]")
+    elements = _elements_of(child)
+    if isinstance(concentration, numbers.Real) and not is_bool(concentration):
+        per = (concentration,) * len(elements)
+    else:
+        per = _per_element(concentration, child, where)
+    for e, c in zip(elements, per):
+        if is_bool(c) or not isinstance(c, numbers.Real) or not (
+                math.isfinite(float(c)) and float(c) > 0):
+            raise ValueError(f"{where}: the concentration of {e!r} must be finite and "
+                             f"positive; got {c!r}")
+    _, positions = _value_rows(parents)
+    combinations = itertools.product(*(list(p) for p in positions))
+    rows = []
+    for values in combinations:
+        if allowed is None:
+            permitted = set(range(len(elements)))
+        else:
+            chosen = list(allowed(*values))
+            unknown = [v for v in chosen if v not in elements]
+            if unknown:
+                raise ValueError(f"{where}: allowed{values!r} gives {_listed(unknown)}, "
+                                 f"not values of {child.__name__}")
+            permitted = {elements.index(v) for v in chosen}
+            if not permitted:
+                raise ValueError(f"{where}: allowed{values!r} allows no value, so the "
+                                 "row has no distribution")
+        rows.append(tuple(float(c) if i in permitted else 0.0 for i, c in enumerate(per)))
+    names = ", ".join(t.__name__ for t in parents)
+    shown = (_number(concentration) if isinstance(concentration, numbers.Real)
+             else repr(concentration))
+    label = (f"{child.__name__}.cpt_prior([{names}], {shown}"
+             f"{', allowed=' + getattr(allowed, '__name__', 'allowed') if allowed else ''})")
+    cls = Probabilities[(child, *parents)]
+    prior = DirichletRows(tuple(rows)) if parents else Dirichlet(rows[0])
+    return _recorded(Draw(prior), (), cls, label, 0.0, 1.0)
+
+
+class _TableReader:
+    """``E.cpt(t)``: a draw of `E` from the row of the table `t` that the parents'
+    values choose, recorded when called with them."""
+
+    def __init__(self, child, table: Probabilities) -> None:
+        cls = type(table)
+        self._child = child
+        self._table = table
+        self._operation = _Operation(
+            (cls, *cls.parents), (child,),
+            Categorical(_patterns_of(child), child.nbits(),
+                        cls._row_of() if cls.parents else (), cls._rows()),
+            f"{child.__name__}.cpt")
+
+    def __call__(self, *parents):
+        definition = _definition(self._operation.label)
+        return _single(definition._record(self._operation, (self._table, *parents),
+                                          calls_a_definition=False))
+
+
+def cpt_of(child, table) -> _TableReader:
+    """``child.cpt(table)``: a callable drawing `child` from the row of `table` that its
+    arguments, the values of the table's parents, choose; `pylea.syntax.enum.Enum.cpt`
+    and `pylea.syntax.dpp.Bool.cpt` call this for a table.  Raises `TypeError` for a table
+    over another type."""
+    if not isinstance(table, Probabilities) or type(table).over is not child:
+        raise TypeError(f"{child.__name__}.cpt: the table must be a Probabilities"
+                        f"[{child.__name__}, ...]; got a {type(table).__name__}")
+    return _TableReader(child, table)
 
 
 @overload
@@ -840,7 +1023,10 @@ def mapped(f: Callable[..., Any], *args, data_type: type):
         elif isinstance(x, Probabilities):
             over = type(x).over
             assert over is not None
-            elements = tuple(over.elements)
+            if type(x).parents:
+                raise TypeError(f"map: {type(x).__name__} is a table; map a row of it, "
+                                "t[(v_1, ..., v_k)]")
+            elements = _elements_of(over)
             readers.append(lambda v, elements=elements: dict(zip(elements, map(float, v))))
             takes.append(Simplex(len(elements)))
         else:
@@ -866,14 +1052,14 @@ def mapped(f: Callable[..., Any], *args, data_type: type):
     if isinstance(data_type, type) and issubclass(data_type, Probabilities):
         if data_type.over is None:
             raise TypeError("map: Probabilities needs its Enum, as Probabilities[E]")
+        if data_type.parents:
+            raise TypeError(f"map: {data_type.__name__} is a table, which map does not give")
         target = data_type
 
         def to_point(*raw) -> tuple[float, ...]:
             value = f(*values(raw))
-            (constant,) = target._point(value, f"map: {name} returned {value!r}, which")
-            point = constant.value
-            assert isinstance(point, tuple)
-            return point
+            return _checked_point(value, target.over, f"map: {name} returned {value!r}, "
+                                  "which")
         prim = Map(to_point, tuple(takes), (Simplex(target._size()),), name)
         return _recorded(prim, xs, target, name, 0.0, 1.0)
     require_variable_type(data_type, "map: data_type")
@@ -1006,6 +1192,10 @@ def random_of(element_type, w: Probabilities):
     """The element of `element_type` drawn with the probabilities `w`;
     `pylea.syntax.enum.Enum.random` calls this for a continuous argument.  Raises
     `TypeError` where `w` is over another `Enum`."""
+    if type(w).parents:
+        raise TypeError(f"{element_type.__name__}.random: {type(w).__name__} is a table, "
+                        f"one row per value of its parents; draw from it with "
+                        f"{element_type.__name__}.cpt(table)(parents...)")
     if type(w).over is not element_type:
         raise TypeError(f"{element_type.__name__}.random: the probabilities are over "
                         f"{getattr(type(w).over, '__name__', None)}, not "

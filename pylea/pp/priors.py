@@ -15,6 +15,13 @@ of probabilistic risk assessment publish a failure rate.  `Dirichlet(concentrati
 the distribution on the simplex over ``len(concentrations)`` elements with density
 proportional to the product of ``w_i**(c_i - 1)``.
 
+`DirichletRows(rows)` is the prior of a table of parameters: independent Dirichlet
+distributions, one per row, each row's concentrations giving 0 to the elements the row
+does not allow, whose components are then 0.
+
+    >>> DirichletRows(((1.0, 1.0, 0.0), (2.0, 0.0, 3.0))).count
+    2
+
 `Uniform(low, high)` is the uniform distribution on ``[low, high]``, `Normal(mean, sd)`
 the normal distribution, and `LogNormal(median, error_factor)` the distribution of
 ``exp(Z)`` for a normal `Z` of mean ``log(median)``, where `error_factor` is the ratio of
@@ -94,13 +101,19 @@ class Gamma:
 
 @dataclass(frozen=True, slots=True)
 class Dirichlet:
-    """The Dirichlet distribution with `concentrations`, on the simplex over as many
-    elements, at least two.
+    """The Dirichlet distribution with the positive entries of `concentrations`, on the
+    face of the simplex over ``len(concentrations)`` elements, at least two, where the
+    components of the other entries, which are 0, are 0.  With one positive entry it is
+    that element's vertex.
 
         >>> Dirichlet((1.0,))
         Traceback (most recent call last):
           ...
         ValueError: Dirichlet: needs at least two concentrations; got 1
+        >>> Dirichlet((0.0, 0.0))
+        Traceback (most recent call last):
+          ...
+        ValueError: Dirichlet: every concentration is 0, so no element has probability
     """
 
     concentrations: tuple[float, ...]
@@ -110,8 +123,17 @@ class Dirichlet:
         if len(values) < 2:
             raise ValueError(f"Dirichlet: needs at least two concentrations; got "
                              f"{len(values)}")
-        object.__setattr__(self, "concentrations", tuple(
-            _positive(c, f"Dirichlet: concentration {i}") for i, c in enumerate(values)))
+        checked = tuple(_non_negative(c, f"Dirichlet: concentration {i}")
+                        for i, c in enumerate(values))
+        if not any(checked):
+            raise ValueError("Dirichlet: every concentration is 0, so no element has "
+                             "probability")
+        object.__setattr__(self, "concentrations", checked)
+
+    @property
+    def positive(self) -> tuple[int, ...]:
+        """The elements whose components are not always 0."""
+        return tuple(i for i, c in enumerate(self.concentrations) if c > 0)
 
     @property
     def size(self) -> int:
@@ -122,6 +144,66 @@ class Dirichlet:
     def support(self) -> tuple[float, float]:
         """The interval holding every component of a draw."""
         return (0.0, 1.0)
+
+
+@dataclass(frozen=True, slots=True)
+class DirichletRows:
+    """Independent Dirichlet distributions, one per row of a table: row `r` is the
+    Dirichlet distribution with the positive entries of ``rows[r]`` as concentrations, on
+    the face of the simplex over ``len(rows[r])`` elements where the others are 0.  A row
+    with one positive entry is that element's vertex.
+
+        >>> DirichletRows(((1.0, 0.0), (0.0, 0.0)))
+        Traceback (most recent call last):
+          ...
+        ValueError: DirichletRows: row 1 allows no element
+    """
+
+    rows: tuple[tuple[float, ...], ...]
+
+    def __post_init__(self) -> None:
+        rows = tuple(tuple(r) for r in self.rows)
+        if not rows:
+            raise ValueError("DirichletRows: needs at least one row")
+        size = len(rows[0])
+        if size < 2 or any(len(r) != size for r in rows):
+            raise ValueError(f"DirichletRows: every row needs the same number of "
+                             f"concentrations, at least two; got {[len(r) for r in rows]}")
+        checked = []
+        for i, r in enumerate(rows):
+            values = tuple(_non_negative(c, f"DirichletRows: row {i}, concentration {k}")
+                           for k, c in enumerate(r))
+            positive = sum(c > 0 for c in values)
+            if positive == 0:
+                raise ValueError(f"DirichletRows: row {i} allows no element")
+            checked.append(values)
+        object.__setattr__(self, "rows", tuple(checked))
+
+    @property
+    def size(self) -> int:
+        """The number of elements of the simplex each row is a point of."""
+        return len(self.rows[0])
+
+    @property
+    def count(self) -> int:
+        """The number of rows."""
+        return len(self.rows)
+
+    @property
+    def support(self) -> tuple[float, float]:
+        """The interval holding every component of every row."""
+        return (0.0, 1.0)
+
+
+def _non_negative(value, what: str) -> float:
+    """`value` as a float, or `TypeError` or `ValueError` naming `what` unless it is a finite
+    non-negative real number."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise TypeError(f"{what} must be a real number; got {value!r}")
+    number = float(value)
+    if not (math.isfinite(number) and number >= 0):
+        raise ValueError(f"{what} must be finite and non-negative; got {value!r}")
+    return number
 
 
 def _finite(value, what: str) -> float:
@@ -237,4 +319,4 @@ class LogNormal:
         return (0.0, math.inf)
 
 
-type Prior = Beta | Gamma | Dirichlet | Uniform | Normal | LogNormal
+type Prior = Beta | Gamma | Dirichlet | DirichletRows | Uniform | Normal | LogNormal

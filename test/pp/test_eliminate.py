@@ -469,3 +469,62 @@ def test_a_call_with_a_discrete_interface_is_analysed_once_and_keeps_its_factor(
     matrix, log_scale = twice.eliminated().matrix()
     total = float(np.sum(matrix)) * math.exp(log_scale)
     assert total == pytest.approx((2 / 5) ** 2, rel=1e-13)      # one factor per call
+
+
+# -- tables of parameters ------------------------------------------------------------------
+
+class Tri(Enum):
+    elements = ("a", "b", "c")
+
+
+_WEIGHTS = {"a": 0.5, "b": 0.3, "c": 0.2}
+_SEEN = {"a": (3, 1), "b": (0, 2), "c": (0, 0)}         # (true, false) observed per row
+
+
+def _posterior(row: str) -> tuple[float, float]:
+    """The Beta posterior of a row's probability of true: prior concentrations 2 for
+    false and 3 for true, updated by the observations of `_SEEN`."""
+    true, false = _SEEN[row]
+    return 3.0 + true, 2.0 + false
+
+
+def _observed_table() -> Probabilities:
+    table = Bool.cpt_prior([Tri], [2, 3])
+    for row, (true, false) in _SEEN.items():
+        for _ in range(true):
+            observe(Bool.cpt(table)(row))
+        for _ in range(false):
+            observe(~Bool.cpt(table)(row))
+    return table
+
+
+def test_a_cpt_with_parents_not_known_reads_every_row():
+    @PP
+    def one() -> Bool:
+        table = _observed_table()
+        return Bool.cpt(table)(Tri.random(_WEIGHTS))
+
+    expected = sum(w * a / (a + b) for row, w in _WEIGHTS.items()
+                   for a, b in [_posterior(row)])
+    assert prob(one, method="exact") == pytest.approx(expected, rel=1e-13)
+
+
+def test_eliminated_tables_equal_integration_over_their_rows():
+    @PP
+    def two() -> Bool:
+        table = _observed_table()
+        first = Bool.cpt(table)(Tri.random(_WEIGHTS))
+        second = Bool.cpt(table)(Tri.random(_WEIGHTS))
+        return first & second
+
+    def moment(q: str, r: str) -> float:
+        a, b = _posterior(q)
+        if q == r:
+            return a * (a + 1) / ((a + b) * (a + b + 1))
+        c, d = _posterior(r)
+        return a / (a + b) * c / (c + d)
+
+    expected = sum(_WEIGHTS[q] * _WEIGHTS[r] * moment(q, r) for q in Tri for r in Tri)
+    assert prob(two, method="exact") == pytest.approx(expected, rel=1e-13)
+    # Each row is read twice through parents not known, so it has a rule of two points.
+    assert "table(" in str(two.eliminated())

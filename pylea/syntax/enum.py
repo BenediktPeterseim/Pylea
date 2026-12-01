@@ -59,7 +59,8 @@ if TYPE_CHECKING:
     from pylea.syntax.continuous import Probabilities
 from pylea.ir.prim import Prim as _Prim
 from typing import (
-    TYPE_CHECKING, Any, ClassVar, Iterator, Mapping, Sequence, Self, TypeVar, overload,
+    TYPE_CHECKING, Any, Callable, ClassVar, Iterable, Iterator, Mapping, Sequence, Self,
+    TypeVar, overload,
 )
 
 if TYPE_CHECKING:
@@ -472,7 +473,7 @@ class Enum(Variable, metaclass=EnumMeta):
         return EncodedEnum
 
     @classmethod
-    def random(cls, probs: Mapping[object, float] | Sequence[float] | Probabilities
+    def random(cls, probs: Mapping[Any, float] | Sequence[float] | np.ndarray | Probabilities
                ) -> Self:
         """A random variable over this type, distributed according to `probs`.
 
@@ -547,6 +548,29 @@ class Enum(Variable, metaclass=EnumMeta):
         _require_elements(cls, f"{cls.__name__}.uniform")
         require_definition(f"{cls.__name__}.uniform()")
         return cls.random([1.0] * len(cls))
+
+    @classmethod
+    def cpt_prior(cls, parent_types: Sequence[type[Variable]],
+                  concentration: float | Sequence[float] | Mapping[Any, float],
+                  allowed: Callable[..., Iterable] | None = None) -> Probabilities:
+        """A table of parameters: one row of probabilities of this type's elements per
+        combination of values of the parents `parent_types`, each row drawn from a Dirichlet
+        distribution, independently.  ``cpt(table)`` draws from the row its arguments, the
+        parents' values, choose.  Must be called inside a `pylea.syntax.pp.PP`.
+
+        `concentration` is the Dirichlet concentration of every element, a number, or one
+        per element, as a list in their order or a mapping from element to concentration;
+        1 makes every row uniform on its simplex.  `allowed`, a function of the parents'
+        values, one argument per parent, gives the elements a row allows; the others have
+        probability 0 in that row, and the row is a Dirichlet draw over the allowed ones.
+
+        Raises `ValueError` for a concentration that is not finite and positive, a row
+        allowing no element and an allowed value that is no element; `TypeError` where
+        `parent_types` is not a list of types.
+        """
+        from pylea.syntax.continuous import cpt_prior_of
+        _require_elements(cls, f"{cls.__name__}.cpt_prior")
+        return cpt_prior_of(cls, parent_types, concentration, allowed)
 
     @overload
     def map(self, f, *others: Enum, data_type: None = None) -> Self: ...
@@ -732,13 +756,21 @@ class Enum(Variable, metaclass=EnumMeta):
         leaves += [leaves[0]] * ((1 << t.nbits()) - len(elements))
         return _select(self.bits(), leaves, output_type)
 
+    @overload
+    @classmethod
+    def cpt(cls, parent_types: Sequence[type[Variable]],
+            rows: Mapping[tuple, Mapping | Sequence[float] | np.ndarray]) -> Primitive: ...
+    @overload
+    @classmethod
+    def cpt(cls, parent_types: Probabilities, rows: None = None) -> Callable[..., Self]: ...
     @classmethod
     def cpt(
         cls,
-        parent_types: Sequence[type[Variable]],
-        rows: Mapping[tuple, Mapping | Sequence[float]],
-    ) -> Primitive:
-        """A conditional probability table as a single dense matrix.
+        parent_types: Sequence[type[Variable]] | Probabilities,
+        rows: Mapping[tuple, Mapping | Sequence[float] | np.ndarray] | None = None,
+    ) -> Primitive | Callable[..., Self]:
+        """A conditional probability table as a single dense matrix; or, given a table of
+        parameters, the draw from it.
 
         `parent_types` is the list of the parents' types, which may be any variable types.
         `rows` maps a tuple of parent values, one per parent in that order, to the child's
@@ -766,11 +798,25 @@ class Enum(Variable, metaclass=EnumMeta):
         Raises `TypeError` where `parent_types` is not a list or tuple of types, and
         `ValueError` for a row missing, a row for parent values that do not exist, a table
         too large, and every fault `Enum.random` refuses in a row.
+
+        Inside a `pylea.syntax.pp.PP`, ``cpt(t)`` of a table of parameters `t`, of type
+        ``Probabilities[E, P_1, ..., P_k]`` with `E` this type, as `cpt_prior` draws one, is
+        a callable taking the values of the parents ``P_1, ..., P_k`` and drawing from the
+        row they choose.  It has the semantics of ``a.match({v: E.random(t[v]) for v})``
+        for the parents' values `a`, as one step.
         """
         from pylea.syntax.dpp import Primitive
 
         where = f"{cls.__name__}.cpt"
         _require_elements(cls, where)
+        if isinstance(parent_types, Continuous):
+            from pylea.syntax.continuous import cpt_of
+            if rows is not None:
+                raise TypeError(f"{where}: a table of parameters takes no rows")
+            return cpt_of(cls, parent_types)  # type: ignore[return-value]
+        if rows is None:
+            raise TypeError(f"{where}: give the rows of the table, or a table of parameters "
+                            "drawn by cpt_prior")
         parents, row_of_column, found = _parent_rows(where, parent_types, rows)
         out_bits = cls.nbits()
         _require_table_fits(where, parents, out_bits)

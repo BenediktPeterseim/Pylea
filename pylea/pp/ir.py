@@ -1,8 +1,8 @@
 """The intermediate representation of PPs: the DPP IR with continuous wires and operations.
 
 A `PPBody` is a `pylea.ir.body.Body` whose wires each have a kind: a width in bits, as in
-a `Body`, `SCALAR`, a real number, or `Simplex(k)`, a point of the probability simplex
-over `k` elements.  Its ops call a `pylea.ir.prim.Prim`, which reads and writes one-bit
+a `Body`, `SCALAR`, a real number, `Simplex(k)`, a point of the probability simplex over
+`k` elements, or `Rows(r, k)`, a table of `r` such points, one per row.  Its ops call a `pylea.ir.prim.Prim`, which reads and writes one-bit
 wires as in a `Body`, another body by index, or one of the continuous operations:
 
     Draw(prior)                     ()            -> (x,)        a draw from a prior
@@ -11,6 +11,7 @@ wires as in a `Body`, another body by index, or one of the continuous operations
                                                                  log, Phi, minimum, maximum
     Component(index, size)          (w,)          -> (x,)        one component of a point
                                                                  of a simplex
+    Row(index, rows, size)          (t,)          -> (w,)        one row of a table
     Compare(relation)               (x, y)        -> (b,)        x < y, x <= y, x > y or
                                                                  x >= y
     Map(function, ...)              (x, ...)      -> (y, ...)    any function, into a
@@ -19,6 +20,9 @@ wires as in a `Body`, another body by index, or one of the continuous operations
     Flip()                          (p,)          -> (b,)        a coin flip of probability p
     Categorical(patterns, out_bits) (w,)          -> (b, ...)    a draw of element i with
                                                                  probability w[i]
+    Categorical(..., row_of, rows)  (t, a, ...)   -> (b, ...)    the same with the row of
+                                                                 the table t that the
+                                                                 parents' bits a choose
     Term(kind, body, ...)           (x, ...)      -> (y,)        prob, probability mass
                                                                  function or expectation of
                                                                  the program `body` at x
@@ -62,7 +66,7 @@ from enum import Enum
 from pylea.ir.body import ArityError, Body
 from pylea.ir.prim import Prim
 from pylea.ir.program import _check_acyclic, reachable
-from pylea.pp.priors import Prior
+from pylea.pp.priors import DirichletRows, Prior
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,9 +82,18 @@ class Simplex:
     size: int
 
 
+@dataclass(frozen=True, slots=True)
+class Rows:
+    """The kind of a wire holding a table of `count` points of the probability simplex
+    over `size` elements, one per row."""
+
+    count: int
+    size: int
+
+
 SCALAR = Scalar()
 
-type Kind = int | Scalar | Simplex
+type Kind = int | Scalar | Simplex | Rows
 
 
 def described(kind: Kind) -> str:
@@ -88,11 +101,15 @@ def described(kind: Kind) -> str:
 
         >>> described(SCALAR), described(Simplex(3)), described(2)
         ('a real number', 'a point of a simplex over 3 elements', '2 bits')
+        >>> described(Rows(4, 3))
+        'a table of 4 points of a simplex over 3 elements'
     """
     if isinstance(kind, Scalar):
         return "a real number"
     if isinstance(kind, Simplex):
         return f"a point of a simplex over {kind.size} elements"
+    if isinstance(kind, Rows):
+        return f"a table of {kind.count} points of a simplex over {kind.size} elements"
     return f"{kind} bit{'' if kind == 1 else 's'}"
 
 
@@ -177,10 +194,21 @@ class Draw:
 
 @dataclass(frozen=True, slots=True)
 class Constant:
-    """The number `value`, or the point `value` of a simplex where it is a tuple: no
-    argument, one continuous result."""
+    """The number `value`, the point `value` of a simplex where it is a tuple of numbers,
+    or the table `value` where it is a tuple of such points: no argument, one continuous
+    result."""
 
-    value: float | tuple[float, ...]
+    value: float | tuple[float, ...] | tuple[tuple[float, ...], ...]
+
+    @property
+    def gives(self) -> Kind:
+        """The kind of its result."""
+        value = self.value
+        if not isinstance(value, tuple):
+            return SCALAR
+        if value and isinstance(value[0], tuple):
+            return Rows(len(value), len(value[0]))
+        return Simplex(len(value))
 
     def written(self, args: list[str], label: str | None) -> str:
         return label or repr(self.value)
@@ -206,6 +234,18 @@ class Component:
     """Component `index` of a point of the simplex over `size` elements."""
 
     index: int
+    size: int
+
+    def written(self, args: list[str], label: str | None) -> str:
+        return f"{args[0]}[{label if label is not None else self.index}]"
+
+
+@dataclass(frozen=True, slots=True)
+class Row:
+    """Row `index` of a table of `rows` points of the simplex over `size` elements."""
+
+    index: int
+    rows: int
     size: int
 
     def written(self, args: list[str], label: str | None) -> str:
@@ -269,12 +309,34 @@ class Flip:
 class Categorical:
     """A draw of element `i` with the probability given by component `i` of its argument, a
     point of the simplex over ``len(patterns)`` elements, written as the bit pattern
-    ``patterns[i]`` on `out_bits` one-bit wires, most significant first."""
+    ``patterns[i]`` on `out_bits` one-bit wires, most significant first.
+
+    With `row_of` given, its arguments are a table of `rows` such points and the one-bit
+    wires of its parents, and the point is the row ``row_of[p]`` for the parents' bit
+    pattern `p`, read most significant first: a draw from a conditional probability table
+    whose rows are parameters.
+    """
 
     patterns: tuple[int, ...]
     out_bits: int
+    row_of: tuple[int, ...] = ()
+    rows: int = 1
+
+    def __post_init__(self) -> None:
+        if self.row_of:
+            n = len(self.row_of)
+            if n & (n - 1) or any(not 0 <= r < self.rows for r in self.row_of):
+                raise ValueError("Categorical: row_of needs one row, of fewer than `rows`, "
+                                 "per bit pattern of the parents")
+
+    @property
+    def parent_bits(self) -> int:
+        """The number of one-bit wires of the parents."""
+        return len(self.row_of).bit_length() - 1 if self.row_of else 0
 
     def written(self, args: list[str], label: str | None) -> str:
+        if self.row_of:
+            return f"{label or 'cpt'}({args[0]})({', '.join(args[1:])})"
         return f"{label or 'categorical'}({args[0]})"
 
 
@@ -338,9 +400,9 @@ class Term:
         return f"{self.kind}({', '.join([label or f'body#{self.body}'] + args)})"
 
 
-type Continuous = (Draw | Constant | Apply | Component | Compare | Map | Flip | Categorical
-                   | Term)
-_CONTINUOUS = (Draw, Constant, Apply, Component, Compare, Map, Flip, Categorical, Term)
+type Continuous = (Draw | Constant | Apply | Component | Row | Compare | Map | Flip
+                   | Categorical | Term)
+_CONTINUOUS = (Draw, Constant, Apply, Component, Row, Compare, Map, Flip, Categorical, Term)
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,20 +476,27 @@ def signature(callee: Prim | int | Continuous,
             kinds = kinds_of(b)
             return tuple(kinds[w] for w in b.inputs), tuple(kinds[w] for w in b.outputs)
         case Draw(prior):
+            if isinstance(prior, DirichletRows):
+                return (), (Rows(prior.count, prior.size),)
             return (), (SCALAR if prior.size == 0 else Simplex(prior.size),)
-        case Constant(value):
-            return (), (Simplex(len(value)) if isinstance(value, tuple) else SCALAR,)
+        case Constant():
+            return (), (callee.gives,)
         case Apply(operation):
             return (SCALAR,) * operation.arity, (SCALAR,)
         case Component(_, size):
             return (Simplex(size),), (SCALAR,)
+        case Row(_, rows, size):
+            return (Rows(rows, size),), (Simplex(size),)
         case Compare():
             return (SCALAR, SCALAR), (1,)
         case Map(_, takes, gives, _):
             return takes, gives
         case Flip():
             return (SCALAR,), (1,)
-        case Categorical(patterns, out_bits):
+        case Categorical(patterns, out_bits, row_of, rows):
+            if row_of:
+                return ((Rows(rows, len(patterns)),) + (1,) * callee.parent_bits,
+                        (1,) * out_bits)
             return (Simplex(len(patterns)),), (1,) * out_bits
         case Term(_, body, _, _):
             b = bodies[body]

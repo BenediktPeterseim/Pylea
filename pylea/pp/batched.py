@@ -54,12 +54,13 @@ from pylea.eval.interp import evaluate_by_column, evaluate_certified
 from pylea.ir.body import Body, BodyBuilder
 from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program, discardable, intern
-from pylea.pp.eliminate import (Linear, Opaque, Param, Point, Poly, _Eliminator, _Instance,
+from pylea.pp.eliminate import (Linear, Opaque, Param, Point, Poly, Table, _Eliminator,
+                                _Instance,
                                 _Lowering, _Site, _number_of)
 from pylea.pp.fragment import BatchedEvaluationInfeasible, analysis
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
-                         Operation, PPBody, PPProgram, Scalar, Simplex, Term, kinds_of)
-from pylea.pp.priors import Beta, Dirichlet, Gamma, LogNormal, Normal, Uniform
+                         Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term, kinds_of)
+from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, LogNormal, Normal, Uniform
 
 # A sample's mass may lie at most this far below the largest of its part, as a factor, for
 # the common scale of the evaluated array to keep its relative precision; a term whose
@@ -142,8 +143,11 @@ class Batched:
         kappa = DEFAULT_KAPPA if kappa is None else kappa
         probe = cls(program, describe, _PROBE_BITS, sampled, kappa)
         lowered = probe._program
+        # The bits of a data table besides the sample index: its outputs, and the parents
+        # of a draw from a table whose parents are not known.
         widest = max([len(program.main.outputs)] + [
-            prim.out_bits for b in lowered.structure.bodies for op in b.ops
+            prim.in_bits - _PROBE_BITS + prim.out_bits
+            for b in lowered.structure.bodies for op in b.ops
             if isinstance(prim := op.callee, Prim) and prim.tag is Tag.DATA])
         ceiling = max(PART_BITS_MIN, min(PART_BITS_MAX, kappa - widest))
         if lowered.site is None:
@@ -421,6 +425,9 @@ class _Lowered:
                     point = np.asarray(args[0])
                     others = np.delete(point, callee.index, axis=1).sum(axis=1)
                     values[op.outs[0]] = Real(point[:, callee.index], others)
+            elif isinstance(callee, Row):
+                if args[0] is not None:
+                    values[op.outs[0]] = np.asarray(args[0])[:, callee.index, :]
             elif isinstance(callee, Map) and all(a is not None for a in args):
                 result = _mapped(callee, args, self.N, where)
                 if not isinstance(callee.gives[0], int):
@@ -434,7 +441,8 @@ class _Lowered:
                 matrices[site.slots[j]] = weight[None, :]
             elif j in instance.data:
                 assert site is not None
-                matrices[site.slots[j]] = _data_matrix(callee, op, args, self.N, where)
+                matrices[site.slots[j]] = _data_matrix(callee, op, args, self.N, where,
+                                                       instance.rows.get(j))
         return values
 
     def numeric(self, instance: _Instance) -> bool:
@@ -459,6 +467,12 @@ class _Lowered:
         if isinstance(drawn, Real) and drawn.complement is not None:
             values.append(drawn.complement)
         positive = not isinstance(draw.prior, (Normal, Uniform))
+        if isinstance(draw.prior, (Dirichlet, DirichletRows)):
+            # The components of positive concentrations are positive; the others are 0.
+            rows = (draw.prior.rows if isinstance(draw.prior, DirichletRows)
+                    else (draw.prior.concentrations,))
+            allowed = np.array([[c > 0 for c in row] for row in rows])
+            values = [np.asarray(drawn).reshape(self.N, *allowed.shape)[:, allowed]]
         for v in values:
             if not np.isfinite(v).all() or (positive and (v == 0).any()):
                 raise BatchedEvaluationInfeasible(
@@ -484,18 +498,35 @@ class _Lowered:
             shape, rate = p.prior
             return Real(rng.standard_gamma(shape, self.N) / (rate + float(p.survived)))
         if isinstance(prior, Dirichlet):
-            rest = np.ones(self.N)
-            columns = []
-            for p in params:
-                v, c = _beta(p, rng, self.N)
-                columns.append(rest * v)
-                rest = rest * c
-            columns.append(rest)
-            return np.stack(columns, axis=1)
+            return self._point(params, prior.positive, prior.size, rng)
+        if isinstance(prior, DirichletRows):
+            rows = []
+            at = 0
+            for row in prior.rows:
+                support = tuple(i for i, c in enumerate(row) if c > 0)
+                n = len(support) - 1
+                rows.append(self._point(params[at:at + n], support, len(row), rng))
+                at += n
+            return np.stack(rows, axis=1)
         if isinstance(prior, Normal):
             return Real(prior.mean + prior.sd * rng.standard_normal(self.N))
         assert isinstance(prior, LogNormal)
         return Real(np.exp(prior.mu + prior.sigma * rng.standard_normal(self.N)))
+
+    def _point(self, sticks: tuple[Param, ...], support: tuple[int, ...], size: int,
+               rng: np.random.Generator) -> np.ndarray:
+        """Points of the simplex over `size` elements, one per sample, from the sticks of
+        a Dirichlet draw over the elements `support`, each component outside it 0."""
+        out = np.zeros((self.N, size))
+        rest = np.ones(self.N)
+        for k, element in enumerate(support):
+            if k < len(sticks):
+                v, c = _beta(sticks[k], rng, self.N)
+                out[:, element] = rest * v
+                rest = rest * c
+            else:
+                out[:, element] = rest
+        return out
 
     def _term(self, instance: _Instance, site: _Site, j: int, args: list,
               rng: np.random.Generator) -> tuple[Numeric, np.ndarray]:
@@ -542,6 +573,11 @@ def _constant(v, n: int) -> Numeric | None:
         if v.sticks:
             return None
         return np.tile(np.array([float(x) for x in v.value]), (n, 1))
+    if isinstance(v, Table):
+        if v.sticks():
+            return None
+        rows = np.array([[float(x) for x in point.value] for point in v.points])
+        return np.tile(rows, (n, 1, 1))
     number = _number_of(v) if isinstance(v, (Poly, Linear)) else None
     if number is None:
         return None
@@ -647,9 +683,12 @@ def _one_hot(patterns: np.ndarray, bits: int) -> np.ndarray:
     return matrix
 
 
-def _data_matrix(callee, op, args: list, n: int, where: Callable[[], str]) -> np.ndarray:
+def _data_matrix(callee, op, args: list, n: int, where: Callable[[], str],
+                 row: int | None = None) -> np.ndarray:
     """The matrix of the data table of a coin flip, a categorical draw or a comparison,
-    over the samples."""
+    over the samples.  A draw from a table reads the row `row` where its parents are known,
+    and otherwise has a column per sample and bit pattern of the parents, the sample's
+    bits most significant."""
     if isinstance(callee, Flip):
         (p,) = args
         assert isinstance(p, Real)
@@ -658,9 +697,17 @@ def _data_matrix(callee, op, args: list, n: int, where: Callable[[], str]) -> np
                              0.0, 1.0)
         return np.stack([complement, value])
     if isinstance(callee, Categorical):
-        (point,) = args
+        point = np.clip(np.asarray(args[0]), 0.0, 1.0)
+        if callee.row_of:
+            if row is not None:
+                point = point[:, row, :]
+            else:
+                chosen = point[:, list(callee.row_of), :]          # sample, parents, element
+                matrix = np.zeros((1 << callee.out_bits, n * len(callee.row_of)))
+                matrix[list(callee.patterns), :] = chosen.reshape(-1, chosen.shape[2]).T
+                return matrix
         matrix = np.zeros((1 << callee.out_bits, n))
-        matrix[list(callee.patterns), :] = np.clip(np.asarray(point), 0.0, 1.0).T
+        matrix[list(callee.patterns), :] = point.T
         return matrix
     assert isinstance(callee, Compare)
     x, y = args

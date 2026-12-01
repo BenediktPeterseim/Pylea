@@ -59,8 +59,8 @@ from pylea.ir.program import Program, intern
 from pylea.ir.reference import semantics
 from pylea.pp import gauss
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
-                         Operation, PPBody, PPProgram, Scalar, Simplex, Term, kinds_of)
-from pylea.pp.priors import Beta, Dirichlet, Gamma, Uniform
+                         Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term, kinds_of)
+from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, Uniform
 
 
 # -- parameters and the values of continuous wires --------------------------------------
@@ -175,13 +175,31 @@ class Linear:
 
 
 class Point:
-    """A point of a simplex: the stick parameters of a Dirichlet draw, or a constant."""
+    """A point of a simplex: the stick parameters of a Dirichlet draw over the elements
+    `support`, every other component being 0, or a constant."""
 
-    __slots__ = ("sticks", "value")
+    __slots__ = ("sticks", "value", "support")
 
-    def __init__(self, sticks: tuple[Param, ...] = (), value: tuple[Fraction, ...] = ()):
+    def __init__(self, sticks: tuple[Param, ...] = (), value: tuple[Fraction, ...] = (),
+                 support: tuple[int, ...] | None = None):
         self.sticks = sticks
         self.value = value
+        self.support: tuple[int, ...] = (
+            support if support is not None
+            else tuple(range(len(sticks) + 1)) if sticks else ())
+
+
+class Table:
+    """A table of points of a simplex, one per row, as a table draw gives."""
+
+    __slots__ = ("points",)
+
+    def __init__(self, points: tuple[Point, ...]):
+        self.points = points
+
+    def sticks(self) -> list[Param]:
+        """The stick parameters of every row, in the order of the rows."""
+        return [p for point in self.points for p in point.sticks]
 
 
 class Opaque:
@@ -199,7 +217,21 @@ class Opaque:
         self.params: list[Param] = list(found)
 
 
-type Value = Poly | Linear | Point | Opaque
+type Value = Poly | Linear | Point | Table | Opaque
+
+
+def _sticks_read(v: Point | Table) -> list[Param]:
+    """The stick parameters a categorical draw reading `v` reads: those of the point, or
+    of every row of the table."""
+    return list(v.sticks) if isinstance(v, Point) else v.sticks()
+
+
+def _constant_point(value) -> Point | Table:
+    """The constant `value` of a simplex, a tuple of numbers, or of a table, a tuple of
+    such points."""
+    if value and isinstance(value[0], tuple):
+        return Table(tuple(Point(value=tuple(Fraction(v) for v in row)) for row in value))
+    return Point(value=tuple(Fraction(v) for v in value))
 
 
 def _as_poly(v: Value) -> Poly | Opaque:
@@ -296,26 +328,33 @@ def _number_of(v: Value) -> Fraction | None:
     return None
 
 
-def _raw(v: Value) -> float | tuple[float, ...] | None:
-    """`v` as `pylea.pp.ir.Map` takes it, a float or a tuple of floats, where it is a
-    constant."""
+def _raw(v: Value) -> float | tuple | None:
+    """`v` as `pylea.pp.ir.Map` takes it, a float or a tuple of floats, or a tuple of such
+    tuples for a table, where it is a constant."""
     if isinstance(v, Point):
         return tuple(float(x) for x in v.value) if not v.sticks else None
+    if isinstance(v, Table):
+        return (None if v.sticks() else
+                tuple(tuple(float(x) for x in point.value) for point in v.points))
     number = _number_of(v)
     return None if number is None else float(number)
 
 
 def _component(point: Point, index: int) -> Poly:
-    """Component `index` of `point`: ``V_index (1 - V_0) ... (1 - V_{index - 1})`` for
-    sticks ``V``, the last stick being 1."""
+    """Component `index` of `point`: for the element at position `k` of its support,
+    ``V_k (1 - V_0) ... (1 - V_{k - 1})`` for sticks ``V``, the last stick being 1; 0 for
+    an element outside the support."""
     if not point.sticks:
         return Poly.const(point.value[index])
+    if index not in point.support:
+        return Poly.const(0)
+    position = point.support.index(index)
     result = Poly.const(1)
-    for k in range(index):
+    for k in range(position):
         result = result * (Poly.const(1) + Poly.atom((point.sticks[k], None)).scaled(
             Fraction(-1)))
-    if index < len(point.sticks):
-        result = result * Poly.atom((point.sticks[index], None))
+    if position < len(point.sticks):
+        result = result * Poly.atom((point.sticks[position], None))
     return result
 
 
@@ -407,8 +446,9 @@ class _Instance:
     wire, the parameters of each draw, the form of each coin flip, the point of each
     categorical draw, and the ops rule 2 removes."""
 
-    __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "removed",
-                 "calls", "log_factors", "constants", "zero", "data", "terms", "known")
+    __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "rows",
+                 "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
+                 "known")
 
     def __init__(self, body: int):
         self.body = body
@@ -416,7 +456,9 @@ class _Instance:
         self.draws: dict[int, tuple[Param, ...]] = {}
         self.flips: dict[int, Poly] = {}
         self.forms: dict[int, Form] = {}
-        self.categoricals: dict[int, Point] = {}
+        self.categoricals: dict[int, Point | Table] = {}
+        # The row each categorical draw from a table reads where its parents are known.
+        self.rows: dict[int, int] = {}
         # The bit pattern and width of each comparison and map into discrete wires whose
         # arguments are constants.
         self.constants: dict[int, tuple[int, int]] = {}
@@ -499,8 +541,8 @@ class _Eliminator:
                 values[op.outs[0]] = self._drawn(callee, index, j, instance)
             elif isinstance(callee, Constant):
                 value = callee.value
-                values[op.outs[0]] = (Point(value=tuple(Fraction(v) for v in value))
-                                      if isinstance(value, tuple) else Poly.const(value))
+                values[op.outs[0]] = (_constant_point(value) if isinstance(value, tuple)
+                                      else Poly.const(value))
             elif isinstance(callee, Apply):
                 args = [v for v in (values[w] for w in op.args) if v is not None]
                 assert len(args) == len(op.args)            # continuous wires have values
@@ -551,16 +593,32 @@ class _Eliminator:
                 else:
                     assert isinstance(point, Point)
                     values[op.outs[0]] = _component(point, callee.index)
+            elif isinstance(callee, Row):
+                table = values[op.args[0]]
+                if isinstance(table, Opaque):
+                    values[op.outs[0]] = Opaque(table.reason, [table])
+                else:
+                    assert isinstance(table, Table)
+                    values[op.outs[0]] = table.points[callee.index]
             elif isinstance(callee, Flip):
                 poly = self._covered(values[op.args[0]], index, j, instance)
                 if poly is not None:
                     instance.flips[j] = poly
             elif isinstance(callee, Categorical):
                 point = values[op.args[0]]
+                if callee.row_of:
+                    parents = [bits.get(w) for w in op.args[1:]]
+                    if all(b is not None for b in parents):
+                        pattern = 0
+                        for b in parents:
+                            pattern = (pattern << 1) | int(b)  # type: ignore[arg-type]
+                        instance.rows[j] = callee.row_of[pattern]
                 if isinstance(point, Opaque):
                     self._opaque_reader(point, index, j, instance)
+                elif isinstance(point, Table) and j in instance.rows:
+                    instance.categoricals[j] = point.points[instance.rows[j]]
                 else:
-                    assert isinstance(point, Point)
+                    assert isinstance(point, (Point, Table))
                     instance.categoricals[j] = point
         instance.values = {w: v for w, v in values.items() if v is not None}
         result = instance, [values.get(w) for w in body.outputs]
@@ -600,7 +658,7 @@ class _Eliminator:
                      if term.kind == "probability_mass_function"
                      else min(term.values) if term.values else 0.0)
         if isinstance(value, tuple):
-            return Point(value=tuple(Fraction(v) for v in value))
+            return _constant_point(value)
         return Poly.const(Fraction(value))
 
     def _term_per_sample(self, term: Term, args: tuple[int, ...], values: dict,
@@ -665,6 +723,11 @@ class _Eliminator:
             instance.draws[j] = params
             return (Poly.const(Fraction(prior.low)) + Poly.atom((params[0], None)).scaled(
                 Fraction(prior.high) - Fraction(prior.low)))
+        if isinstance(prior, DirichletRows):
+            points = [self._dirichlet(row, f"row {r} of {where}")
+                      for r, row in enumerate(prior.rows)]
+            instance.draws[j] = tuple(p for point in points for p in point.sticks)
+            return Table(tuple(points))
         if not isinstance(prior, (Beta, Gamma, Dirichlet)):
             params = (self._param("sampled", prior, where),)
             instance.draws[j] = params
@@ -679,11 +742,22 @@ class _Eliminator:
             instance.draws[j] = params
             return Linear(Fraction(0), {params[0]: Fraction(1)})
         assert isinstance(prior, Dirichlet)
-        params = tuple(self._param("beta", stick, f"stick {k + 1} of {where}")
+        point = self._dirichlet(prior.concentrations, where)
+        instance.draws[j] = point.sticks
+        return point
+
+    def _dirichlet(self, concentrations: tuple[float, ...], where: str) -> Point:
+        """The point a Dirichlet draw with `concentrations` gives: a stick parameter per
+        positive concentration but the last, the components of the zero ones being 0; a
+        vertex where one is positive."""
+        support = tuple(i for i, c in enumerate(concentrations) if c > 0)
+        if len(support) == 1:
+            return Point(value=tuple(Fraction(int(i == support[0]))
+                                     for i in range(len(concentrations))))
+        sticks = tuple(self._param("beta", stick, f"stick {k + 1} of {where}")
                        for k, stick in enumerate(gauss.dirichlet_sticks(
-                           prior.concentrations)))
-        instance.draws[j] = params
-        return Point(sticks=params)
+                           tuple(concentrations[i] for i in support))))
+        return Point(sticks=sticks, support=support)
 
     def _param(self, kind: str, prior, where: str) -> Param:
         param = Param(len(self.params), kind, prior, where)
@@ -743,7 +817,7 @@ class _Eliminator:
             for j, poly in instance.flips.items():
                 self._observed_flip(instance, body, j, poly)
             for j, point in instance.categoricals.items():
-                if point.sticks:
+                if isinstance(point, Point) and point.sticks:
                     self._observed_categorical(instance, body, j, point)
 
     def bases(self, top: _Instance) -> None:
@@ -795,7 +869,7 @@ class _Eliminator:
                     p.degree += d
             for j, point in instance.categoricals.items():
                 if j not in instance.removed:
-                    for p in point.sticks:
+                    for p in _sticks_read(point):
                         p.degree += 1
         for p in self.params:
             if p.kind == "gamma" and p.degree > _MAX_GAMMA_DEGREE:
@@ -832,8 +906,9 @@ class _Eliminator:
                         self._sample(poly.params())
                         instance.data[j] = instance.flips.pop(j)
                 for j, point in list(instance.categoricals.items()):
-                    if j not in instance.removed and any(p.sampled for p in point.sticks):
-                        self._sample(point.sticks)
+                    read = _sticks_read(point)
+                    if j not in instance.removed and any(p.sampled for p in read):
+                        self._sample(read)
                         instance.data[j] = instance.categoricals.pop(j)
             if self._changed:
                 continue
@@ -899,10 +974,14 @@ class _Eliminator:
         if len(observed) != 1 or observed[0] not in callee.patterns:
             return False
         element = callee.patterns.index(observed[0])
+        if element not in point.support:
+            # An element of probability 0: the coin flip stays, and gives the run weight 0.
+            return False
+        position = point.support.index(element)
         for k, stick in enumerate(point.sticks):
-            if k < element:
+            if k < position:
                 stick.observed_false += 1
-            elif k == element:
+            elif k == position:
                 stick.observed_true += 1
         instance.removed.add(j)
         instance.removed.update(self._cone(body, j))
@@ -1181,14 +1260,25 @@ class _Lowering:
                 assert site is not None
                 site.slots[j] = len(self.slots)
                 self.slots.append((site, j))
+                # A draw from a table whose parents are not known reads them beside the
+                # sample index.
+                parents = (tuple(wires[w] for w in op.args[1:])
+                           if isinstance(callee, Categorical) and callee.row_of
+                           and j not in instance.rows else ())
                 outs = builder.emit(Prim.data_table(
-                    site.slots[j], self.index_bits, len(op.outs) if j in instance.data else 0,
-                    discardable=j in instance.data), sample)
+                    site.slots[j], self.index_bits + len(parents),
+                    len(op.outs) if j in instance.data else 0,
+                    discardable=j in instance.data), sample + parents)
                 wires.update(zip(op.outs, outs))
             elif isinstance(callee, Flip):
                 (wires[op.outs[0]],) = self._flip(builder, instance.forms[j], index)
             elif isinstance(callee, Categorical):
-                outs = self._categorical(builder, callee, instance.categoricals[j], index)
+                read = instance.categoricals[j]
+                if isinstance(read, Table):
+                    outs = self._from_table(builder, callee, read,
+                                            tuple(wires[w] for w in op.args[1:]), index)
+                else:
+                    outs = self._categorical(builder, callee, read, index)
                 wires.update(zip(op.outs, outs))
         if instance.zero:
             (one,) = builder.emit(Prim.const(1, 1), ())
@@ -1240,31 +1330,74 @@ class _Lowering:
 
     def _categorical(self, builder: BodyBuilder, callee: Categorical, point: Point,
                      index: dict[Param, tuple[int, ...]]) -> tuple[int, ...]:
-        size = len(callee.patterns)
+        """The wires of a categorical draw from `point`: one column where its sticks have
+        one point each, otherwise a chain of coin flips, the `k`-th reading stick `k`,
+        choosing the first true one."""
         if not point.sticks or all(not p.index_bits for p in point.sticks):
             column = np.zeros((1 << callee.out_bits, 1))
-            for e, pattern in enumerate(callee.patterns):
-                if point.sticks:
-                    probability = 1.0
-                    for k, p in enumerate(point.sticks):
-                        u, c = self._points(p, 0)
-                        if k < e:
-                            probability *= c
-                        elif k == e:
-                            probability *= u
-                    column[pattern, 0] = probability
-                else:
-                    column[pattern, 0] = float(point.value[e])
+            column[list(callee.patterns), 0] = self._mean(point, len(callee.patterns))
             return builder.emit(Prim.from_matrix(column), ())
-        # A chain of coin flips, the k-th reading stick k, selecting the first true one.
-        chosen = builder.emit(Prim.const(callee.patterns[size - 1], callee.out_bits), ())
-        for k in range(size - 2, -1, -1):
+        support = point.support
+        chosen = builder.emit(Prim.const(callee.patterns[support[-1]], callee.out_bits), ())
+        for k in range(len(support) - 2, -1, -1):
             p = point.sticks[k]
             form = Form([p], [1], {(0,): Fraction(0), (1,): Fraction(1)})
             (coin,) = self._flip(builder, form, index)
-            element = builder.emit(Prim.const(callee.patterns[k], callee.out_bits), ())
+            element = builder.emit(Prim.const(callee.patterns[support[k]], callee.out_bits),
+                                   ())
             chosen = builder.emit(Prim.ite(callee.out_bits), (coin, *element, *chosen))
         return chosen
+
+    def _mean(self, point: Point, size: int) -> np.ndarray:
+        """The probability of each of the `size` elements under `point` with every stick at
+        the first point of its rule: the mean where the rule has one point."""
+        if not point.sticks:
+            return np.array([float(v) for v in point.value])
+        out = np.zeros(size)
+        rest = 1.0
+        for k, element in enumerate(point.support):
+            if k < len(point.sticks):
+                u, c = self._points(point.sticks[k], 0)
+                out[element] = rest * u
+                rest *= c
+            else:
+                out[element] = rest
+        return out
+
+    def _from_table(self, builder: BodyBuilder, callee: Categorical, table: Table,
+                    parents: tuple[int, ...],
+                    index: dict[Param, tuple[int, ...]]) -> tuple[int, ...]:
+        """The wires of a draw from the row of `table` that the bits `parents` choose.
+        The rows whose sticks have one point each form one table over the parents; each
+        other row is drawn as `_categorical` draws it, and the parents choose among the
+        draws by a tree of selections, as `pylea.syntax.enum.Enum.match` chooses."""
+        size = len(callee.patterns)
+        plain = Categorical(callee.patterns, callee.out_bits)
+        wide = {r for r, point in enumerate(table.points)
+                if any(p.index_bits for p in point.sticks)}
+        means = np.zeros((1 << callee.out_bits, len(callee.row_of)))
+        for q, r in enumerate(callee.row_of):
+            if r not in wide:
+                means[list(callee.patterns), q] = self._mean(table.points[r], size)
+            else:
+                means[callee.patterns[0], q] = 1.0      # never chosen below
+        if not wide:
+            return builder.emit(Prim.from_matrix(means), parents)
+        from_means = builder.emit(Prim.from_matrix(means), parents)
+        drawn = {r: self._categorical(builder, plain, table.points[r], index)
+                 for r in sorted(wide)}
+        leaves = [drawn[r] if r in wide else from_means for r in callee.row_of]
+
+        def chosen(bits: tuple[int, ...], leaves: list) -> tuple[int, ...]:
+            if not bits:
+                return leaves[0]
+            half = len(leaves) // 2
+            low, high = chosen(bits[1:], leaves[:half]), chosen(bits[1:], leaves[half:])
+            if low == high:
+                return low
+            return builder.emit(Prim.ite(callee.out_bits), (bits[0], *high, *low))
+
+        return chosen(parents, leaves)
 
 
 def _read_params(v: Value) -> list[Param]:
@@ -1280,8 +1413,8 @@ def _params_of(values) -> list[Param]:
             found.update((p, None) for p in v.params())
         elif isinstance(v, Linear):
             found.update((p, None) for p in sorted(v.coefficients, key=lambda q: q.index))
-        elif isinstance(v, Point):
-            found.update((p, None) for p in v.sticks)
+        elif isinstance(v, (Point, Table)):
+            found.update((p, None) for p in _sticks_read(v))
     return list(found)
 
 

@@ -223,6 +223,7 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
     """
     from pylea.pp.batched import Real as PerSample
     from pylea.pp.certified import prepared
+    from pylea.syntax.continuous import _elements_of
     from pylea.syntax.method import at_values, query_target, report_missed_target, resolve
     from pylea.syntax.variable import Continuous
 
@@ -233,6 +234,11 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
             f"distribution needs a PP with one continuous output; {f.name()!r} returns "
             f"{', '.join(t.__name__ for t in outputs) or 'nothing'}.  The distribution of "
             "a discrete output is probability_mass_function.")
+    if getattr(outputs[0], "parents", ()):
+        raise ValueError(
+            f"distribution: {f.name()!r} returns {outputs[0].__name__}, a table, whose "
+            "rows have distributions of their own; return a row, t[(v_1, ..., v_k)], or "
+            "a component of one.")
     abs_err = float(abs_err)
     if not 0.0 < abs_err < 0.5:
         raise ValueError(f"abs_err must lie strictly between 0 and 0.5; got {abs_err!r}")
@@ -251,7 +257,7 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
     rng = np.random.default_rng(contract.seed)
     ledger = Certificate(contract.confidence)
     over = getattr(output, "over", None)
-    elements = None if over is None else tuple(over.elements)
+    elements = None if over is None else _elements_of(over)
     count = 1 if elements is None else len(elements)
     bands = [_Band(ledger.share(f"the band of component {k}", 1.0 / count),
                    batched.equal_weights, rng) for k in range(count)]

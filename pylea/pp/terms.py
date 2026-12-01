@@ -23,14 +23,14 @@ from collections.abc import Sequence
 import numpy as np
 
 from pylea.ir.prim import Prim
-from pylea.pp.ir import (Constant, PPBodyBuilder, PPProgram, Scalar, Simplex, Term,
+from pylea.pp.ir import (Constant, PPBodyBuilder, PPProgram, Rows, Scalar, Simplex, Term,
                          kinds_of)
 
 
 def at_arguments(prog: PPProgram, term: Term, args: Sequence) -> PPProgram:
     """The program of `term`, whose bodies are those of `prog`, with its inputs set to
-    `args`: a float for a real input, a sequence of floats for a point of a simplex, and
-    0 or 1 for a one-bit input."""
+    `args`: a float for a real input, a sequence of floats for a point of a simplex, a
+    sequence of such points for a table, and 0 or 1 for a one-bit input."""
     bodies = list(prog.bodies)
     builder = PPBodyBuilder(bodies)
     callee = bodies[term.body]
@@ -42,6 +42,9 @@ def at_arguments(prog: PPProgram, term: Term, args: Sequence) -> PPProgram:
             (x,) = builder.emit(Constant(float(value)), ())
         elif isinstance(kind, Simplex):
             (x,) = builder.emit(Constant(tuple(float(v) for v in value)), ())
+        elif isinstance(kind, Rows):
+            (x,) = builder.emit(Constant(tuple(tuple(float(v) for v in row)
+                                               for row in value)), ())
         else:
             assert kind == 1, kind
             (x,) = builder.emit(Prim.const(int(value), 1), ())
