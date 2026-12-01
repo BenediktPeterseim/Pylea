@@ -250,9 +250,11 @@ def test_a_pp_outside_the_fragment_raises_naming_the_step():
 
     @PP
     def computed() -> Bool:
-        return flip(1 - prob(probit, Probability.beta(1, 1)))
+        t = prob(probit, Probability.beta(1, 1))
+        return flip(t.map(lambda v: v * v, data_type=Probability))
 
-    with pytest.raises(BatchedEvaluationInfeasible, match="probit at step 2 of 'computed'"):
+    with pytest.raises(BatchedEvaluationInfeasible, match="reads a value computed from a term "
+                                                          "estimated by sampling"):
         prob(computed)
 
 

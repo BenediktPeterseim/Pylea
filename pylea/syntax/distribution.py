@@ -45,6 +45,16 @@ many.  A weight far below 1 at every sample, as observations of many coin flips 
 makes both wide: the half width falls like ``1 / sqrt(N E[w])`` for `N` samples of mean
 weight ``E[w]``.
 
+**Terms estimated by sampling.**  Where the output is computed from a term that each
+sample estimates within an interval (`pylea.pp.batched.Bounded`), the output lies between
+a lower and an upper end at each sample, except with probability ``eta``
+(`pylea.pp.batched.Batched.eta`).  The distribution function of the upper ends is then at
+most that of the output plus ``eta``, and that of the lower ends at least it minus
+``eta``: the band of the upper ends gives the lower curve, that of the lower ends the
+upper, each with half the budget and widened by ``eta`` (`_NestedBand`).  This needs every
+sample's weight to be 1 at both ends; a PP whose weights depend on such a term raises
+`pylea.pp.fragment.BatchedEvaluationInfeasible`.
+
 [1] Industry-average performance for components and initiating events at U.S. commercial
 nuclear power plants: 2020 update.  Idaho National Laboratory, INL/EXT-21-65055, 2021.
 """
@@ -119,6 +129,54 @@ class _Band:
             gaps = np.concatenate([[high[0]], high[1:] - low[:-1], [1 - low[-1]]])
             width = min(width, float(gaps.max()))
         return width / 2
+
+
+class _NestedBand:
+    """The band of the distribution function of an output known within ends at each
+    sample: the lower curve from the band of the upper ends, the upper from that of the
+    lower ends, each widened by `eta`, as the module docstring says."""
+
+    def __init__(self, budget: Budget, rng: np.random.Generator, eta: float):
+        self.upper_ends = _Band(Budget(budget.delta / 2), True, rng)
+        self.lower_ends = _Band(Budget(budget.delta / 2), True, rng)
+        self.eta = eta
+        self.grid = None
+
+    @property
+    def values(self) -> list[np.ndarray]:
+        return self.upper_ends.values + self.lower_ends.values
+
+    def add(self, low: np.ndarray, high: np.ndarray, weights: np.ndarray) -> None:
+        self.upper_ends.add(high, weights)
+        self.lower_ends.add(low, weights)
+
+    def at(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        point_high, low, _ = self.upper_ends.at(t)
+        point_low, _, high = self.lower_ends.at(t)
+        low = np.clip(low - self.eta, 0.0, 1.0)
+        high = np.clip(high + self.eta, 0.0, 1.0)
+        return np.clip((point_high + point_low) / 2, low, high), low, high
+
+    def _widths(self) -> tuple[float, float]:
+        """The largest width of the band over every value it has seen, and the largest gap
+        between the empirical distribution functions of the lower and upper ends."""
+        candidates = np.concatenate([[-np.inf], np.unique(np.concatenate(self.values))])
+        _, low, high = self.at(candidates)
+        point_high, _, _ = self.upper_ends.at(candidates)
+        point_low, _, _ = self.lower_ends.at(candidates)
+        return float((high - low).max()), float((point_low - point_high).max())
+
+    @property
+    def half_width(self) -> float:
+        """The largest half width of the band over every value it has seen."""
+        return self._widths()[0] / 2
+
+    @property
+    def stalled(self) -> bool:
+        """Whether the rest of the band's width is within a quarter of the gap between the
+        curves of the two ends, which more samples do not narrow."""
+        width, gap = self._widths()
+        return gap > 0 and width - gap <= gap / 4
 
 
 class Distribution:
@@ -259,29 +317,39 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
     over = getattr(output, "over", None)
     elements = None if over is None else _elements_of(over)
     count = 1 if elements is None else len(elements)
-    bands = [_Band(ledger.share(f"the band of component {k}", 1.0 / count),
-                   batched.equal_weights, rng) for k in range(count)]
-    met = False
+    nested = batched.eta > 0
+    bands: list = [_NestedBand(ledger.share(f"the band of component {k}", 1.0 / count), rng,
+                               batched.eta) if nested else
+                   _Band(ledger.share(f"the band of component {k}", 1.0 / count),
+                         batched.equal_weights, rng) for k in range(count)]
+    met = stalled = False
     while True:
         part = batched.part(rng)
         weights = np.minimum(part.table.sum(axis=0) * math.exp(
             part.log_scale - batched.log_mass_bound), 1.0)
         (y,) = part.outputs
-        if elements is None:
-            assert isinstance(y, PerSample)
-            columns = [y.value]
+        if nested:
+            _nested_columns(bands, y, part, weights, batched, elements)
         else:
-            columns = list(np.asarray(y).T)
-        for band, column in zip(bands, columns):
-            band.add(np.asarray(column, dtype=float), weights)
+            if elements is None:
+                assert isinstance(y, PerSample)
+                columns = [y.value]
+            else:
+                columns = list(np.asarray(y).T)
+            for band, column in zip(bands, columns):
+                band.add(np.asarray(column, dtype=float), weights)
         met = all(band.half_width <= abs_err for band in bands)
-        if met or (contract.max_time is not None
+        stalled = nested and not met and any(band.stalled for band in bands)
+        if met or stalled or (contract.max_time is not None
                    and time.perf_counter() - started >= contract.max_time):
             break
     elapsed = time.perf_counter() - started
     n = sum(v.size for v in bands[0].values)
     trace = (f"batched evaluation: parts of {1 << batched.index_bits} samples, {n} "
              "samples",)
+    if nested and stalled:
+        trace += ("stopped: the intervals of the terms estimated by sampling limit the "
+                  "width",)
 
     def made(band: _Band, bounds: tuple[float, float], mean) -> Distribution:
         return Distribution(band, bounds=bounds, confidence=contract.confidence,
@@ -311,6 +379,34 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
     report_missed_target(result, contract, "distribution", met,
                          f"a band of half width {max(b.half_width for b in bands):.3g}")
     return result
+
+
+def _nested_columns(bands: list, y, part, weights: np.ndarray, batched, elements) -> None:
+    """Nothing, having added a part's lower and upper ends of the output to `bands`, each a
+    `_NestedBand`, where every sample's weight is 1 at the point and at both ends;
+    `pylea.pp.fragment.BatchedEvaluationInfeasible` otherwise."""
+    from pylea.pp.batched import Bounded, Real as PerSample
+    from pylea.pp.fragment import BatchedEvaluationInfeasible
+
+    totals = [weights]
+    if part.bounds is not None:
+        totals += [np.minimum(table.sum(axis=0) * math.exp(scale - batched.log_mass_bound),
+                              1.0) for table, scale in part.bounds]
+    if any(not np.all(total == 1.0) for total in totals):
+        raise BatchedEvaluationInfeasible(
+            "distribution: the samples' weights depend on observations or on a term "
+            "estimated by sampling; the band of an output computed from such a term is "
+            "computed where every weight is 1")
+    if isinstance(y, Bounded):
+        low, high = np.asarray(y.low, dtype=float), np.asarray(y.high, dtype=float)
+    else:
+        value = y.value if isinstance(y, PerSample) else np.asarray(y)
+        low = high = np.asarray(value, dtype=float)
+    if elements is None:
+        bands[0].add(low, high, weights)
+        return
+    for k, band in enumerate(bands):
+        band.add(low[:, k], high[:, k], weights)
 
 
 def _mean(pp, contract, kwargs) -> Estimate:

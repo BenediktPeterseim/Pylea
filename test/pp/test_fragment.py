@@ -42,7 +42,7 @@ def test_a_term_reading_a_variable_drawn_with_numbers_is_computed_per_sample():
     assert estimate.low <= 0.3 + 0.7 * 0.1 <= estimate.high
 
 
-def test_a_term_whose_program_draws_an_uncovered_parameter_is_outside_naming_it():
+def test_a_term_whose_program_draws_a_sampled_parameter_is_nested():
     @PP
     def probit(x: Probability) -> Bool:
         return flip(Phi(Real.normal(0, 1))) | flip(x)
@@ -57,9 +57,8 @@ def test_a_term_whose_program_draws_an_uncovered_parameter_is_outside_naming_it(
         def outer() -> Bool:
             return flip(1 - prob(program, Probability.beta(1, 1)))
 
-        with pytest.raises(BatchedEvaluationInfeasible,
-                           match=f"drawn inside the program of {program.name()} at step 2"):
-            analysis(outer.program(), outer._describe)
+        _, top, _, _ = analysis(outer.program(), outer._describe)
+        assert len(top.nested) == 1
 
 
 def test_a_term_whose_program_draws_covered_parameters_is_inside():

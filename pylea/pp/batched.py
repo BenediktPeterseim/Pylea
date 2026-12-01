@@ -88,6 +88,12 @@ PART_SECONDS = 1.0
 # The part size of the probe `Batched.sized` times.
 _PROBE_BITS = 4
 
+# A nested term (`pylea.pp.eliminate._Instance.nested`): the inner samples per outer
+# sample, in bits, and the probability, per sample, that an interval of one of its nested
+# terms misses the term's value, which the certificates add to their intervals' ends.
+INNER_BITS = 10
+NESTED_ETA = 1e-6
+
 
 @dataclass
 class Real:
@@ -98,7 +104,18 @@ class Real:
     complement: np.ndarray | None = None
 
 
-type Numeric = Real | np.ndarray        # a real per sample, or a point per sample (N, k)
+@dataclass
+class Bounded:
+    """A value per sample known to lie within bounds: a nested term's estimate, or a value
+    computed from one by interval arithmetic.  `point` is a `Real`, or a point per sample
+    ``(N, k)``, and `low` and `high` arrays of its shape."""
+
+    point: Real | np.ndarray
+    low: np.ndarray
+    high: np.ndarray
+
+
+type Numeric = Real | np.ndarray | Bounded   # a real or a point per sample (N, k), or bounds
 
 
 @dataclass
@@ -115,6 +132,9 @@ class Part:
     log_scale: float
     outputs: list[Numeric | None]
     draws: list[Numeric | None]
+    # Where a term is nested: the table with every entry that depends on one at its lower
+    # end and at its upper end, each with its log scale.
+    bounds: tuple[tuple[np.ndarray, float], tuple[np.ndarray, float]] | None = None
 
 
 class Batched:
@@ -168,6 +188,17 @@ class Batched:
             for b in lowered.structure.bodies for op in b.ops
             if isinstance(prim := op.callee, Prim) and prim.tag is Tag.DATA])
         ceiling = max(PART_BITS_MIN, min(PART_BITS_MAX, kappa - widest))
+        # A nested term's program is contracted over the part's samples and the inner
+        # samples of each.
+        for site, j in lowered.slots:
+            if j in site.instance.nested:
+                inner = lowered._term_program(site, j).structure
+                widest_inner = max([len(inner.bodies[inner.root].outputs)] + [
+                    prim.in_bits - _PROBE_BITS - INNER_BITS + prim.out_bits
+                    for b in inner.bodies for op in b.ops
+                    if isinstance(prim := op.callee, Prim) and prim.tag is Tag.DATA])
+                ceiling = max(PART_BITS_MIN,
+                              min(ceiling, kappa - INNER_BITS - widest_inner))
         if lowered.site is None:
             return cls(program, describe, ceiling, sampled, kappa)    # parts cost nothing
         cost = lowered.predicted_cost()
@@ -203,6 +234,17 @@ class Batched:
         structure = self._program.structure
         return discardable(structure)[structure.root]
 
+    @property
+    def inner_samples(self) -> int:
+        """The inner samples per sample of a nested term."""
+        return 1 << INNER_BITS
+
+    @property
+    def eta(self) -> float:
+        """The probability, per sample, that an interval of a nested term misses the
+        term's value; 0 where no term is nested."""
+        return NESTED_ETA if self._program.nested_count else 0.0
+
     def part(self, rng: np.random.Generator) -> Part:
         """One part of samples, drawn from `rng`.  Where the output is a selection, its
         value at each sample is the value at a pattern of the selector bits drawn with the
@@ -210,6 +252,10 @@ class Batched:
         weight times an event of the value has the mean of the mixture's."""
         part = self._program.evaluate(rng, {})
         (bits,) = self._selected if len(self._selected) == 1 else (None,)
+        if bits is not None and part.bounds is not None:
+            raise BatchedEvaluationInfeasible(
+                "a continuous output that depends on a discrete variable and on a term "
+                "estimated by sampling is not computed")
         return part if bits is None else _drawn_pattern(part, bits, rng)
 
     def program(self, rng: np.random.Generator) -> Program:
@@ -407,6 +453,9 @@ class _Lowered:
         table.append(builder.finish(index, outputs))
         self.structure = intern(Program(tuple(table), len(table) - 1))
         self.slots = lowering.slots
+        # The nested terms a sample computes, each a slot.
+        self.nested_count = sum(1 for site, j in self.slots if j in site.instance.nested)
+        self._bound: float | None = None
         # The analysis of each term computed per sample, lowered in turn, by site and op.
         self.terms: dict[tuple[int, int], _Lowered] = {}
         self._numeric: dict[int, bool] = {}
@@ -415,12 +464,21 @@ class _Lowered:
 
     # -- one part ---------------------------------------------------------------------
 
+    @property
+    def log_mass_bound(self) -> float:
+        """`Batched.log_mass_bound` of this program."""
+        if self._bound is None:
+            self._bound = _log_mass_bound(self.structure)
+        return self._bound
+
     def data(self, rng: np.random.Generator, arguments: dict[Param, Numeric]
              ) -> tuple[dict[int, np.ndarray], list[Numeric | None]]:
         """The matrix of every `DATA` table for one part, by slot, and the values of the
         main body's continuous outputs: samples drawn from `rng`, the parameters of kind
-        ``"argument"`` given by `arguments`."""
+        ``"argument"`` given by `arguments`.  The lower and upper matrices of each table
+        depending on a nested term go to `self.bounds`."""
         matrices: dict[int, np.ndarray] = {}
+        self.bounds: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._draws: list[Numeric | None] = []
         self._choice_bits = self.choices.drawn(rng, self.N)
         top = self.top
@@ -434,14 +492,23 @@ class _Lowered:
 
     def evaluate(self, rng: np.random.Generator, arguments: dict[Param, Numeric]) -> Part:
         """One part: the table over the discrete outputs per sample and the continuous
-        outputs' values."""
+        outputs' values; where a term is nested, the tables at the lower and upper ends of
+        the entries depending on one too."""
         matrices, outputs = self.data(rng, arguments)
-        plans, root = self._plans(matrices)
-        result = evaluate_certified(plans, root)
-        table = result.array
-        if not self.reads:
-            table = np.repeat(table, self.N, axis=1)
-        return Part(table, result.log_scale, outputs, self._draws)
+
+        def contracted(matrices) -> tuple[np.ndarray, float]:
+            plans, root = self._plans(matrices)
+            result = evaluate_certified(plans, root)
+            table = result.array
+            if not self.reads:
+                table = np.repeat(table, self.N, axis=1)
+            return table, result.log_scale
+        table, log_scale = contracted(matrices)
+        bounds = None
+        if self.bounds:
+            bounds = (contracted({**matrices, **{s: lo for s, (lo, _) in self.bounds.items()}}),
+                      contracted({**matrices, **{s: hi for s, (_, hi) in self.bounds.items()}}))
+        return Part(table, log_scale, outputs, self._draws, bounds)
 
     def by_column(self, rng: np.random.Generator, arguments: dict[Param, Numeric]
                   ) -> np.ndarray:
@@ -501,8 +568,9 @@ class _Lowered:
         lowered = self.terms.get(key)
         if lowered is None:
             _term, sub, sub_top = site.instance.terms[j]
-            lowered = self.terms[key] = _Lowered(sub, sub_top, self.index_bits,
-                                                 sub_top.known, self.kappa)
+            bits = self.index_bits + (INNER_BITS if j in site.instance.nested else 0)
+            lowered = self.terms[key] = _Lowered(sub, sub_top, bits, sub_top.known,
+                                                 self.kappa)
         return lowered
 
     def _plans(self, matrices: dict[int, np.ndarray]) -> tuple[dict, int]:
@@ -573,15 +641,26 @@ class _Lowered:
                     values[op.outs[0]] = drawn
             elif isinstance(callee, Apply):
                 if all(a is not None for a in args):
-                    values[op.outs[0]] = _applied(callee.operation, args, where)
+                    values[op.outs[0]] = (
+                        _bounded_applied(callee.operation, args, where)
+                        if any(isinstance(a, Bounded) for a in args)
+                        else _applied(callee.operation, args, where))
             elif isinstance(callee, Component):
-                if args[0] is not None:
-                    point = np.asarray(args[0])
-                    others = np.delete(point, callee.index, axis=1).sum(axis=1)
-                    values[op.outs[0]] = Real(point[:, callee.index], others)
+                if isinstance(args[0], Bounded):
+                    b = args[0]
+                    values[op.outs[0]] = Bounded(
+                        _component(np.asarray(b.point), callee.index),
+                        b.low[:, callee.index], b.high[:, callee.index])
+                elif args[0] is not None:
+                    values[op.outs[0]] = _component(np.asarray(args[0]), callee.index)
             elif isinstance(callee, Row):
                 if args[0] is not None:
                     values[op.outs[0]] = np.asarray(args[0])[:, callee.index, :]
+            elif isinstance(callee, (Map, Term)) and any(isinstance(a, Bounded) for a in args):
+                raise BatchedEvaluationInfeasible(
+                    f"{where()} reads a value computed from a term estimated by sampling, "
+                    "which bounds it only within an interval; nothing bounds a map or a "
+                    "term of such a value")
             elif isinstance(callee, Map) and all(a is not None for a in args):
                 result = _mapped(callee, args, self.N, where)
                 if not isinstance(callee.gives[0], int):
@@ -589,10 +668,21 @@ class _Lowered:
                 elif j in instance.data:
                     assert site is not None
                     matrices[site.slots[j]] = _one_hot(np.asarray(result), len(op.outs))
+            elif isinstance(callee, Term) and j in instance.nested:
+                assert site is not None
+                values[op.outs[0]], weight = self._nested_term(instance, site, j, args, rng)
+                matrices[site.slots[j]] = weight[0][None, :]
+                self.bounds[site.slots[j]] = (weight[1][None, :], weight[2][None, :])
             elif isinstance(callee, Term):
                 assert site is not None
                 values[op.outs[0]], weight = self._term(instance, site, j, args, rng)
                 matrices[site.slots[j]] = weight[None, :]
+            elif j in instance.data and any(isinstance(a, Bounded) for a in args):
+                assert site is not None
+                point, low, high = _bounded_matrices(callee, op, args, self.N, where,
+                                                     instance.rows.get(j))
+                matrices[site.slots[j]] = point
+                self.bounds[site.slots[j]] = (low, high)
             elif j in instance.data:
                 assert site is not None
                 matrices[site.slots[j]] = _data_matrix(callee, op, args, self.N, where,
@@ -642,6 +732,7 @@ class _Lowered:
         if not all(p.sampled for p in params):
             return None
         drawn = self._sampled(draw.prior, params, rng)
+        assert not isinstance(drawn, Bounded)
         values = [drawn.value] if isinstance(drawn, Real) else [drawn]
         if isinstance(drawn, Real) and drawn.complement is not None:
             values.append(drawn.complement)
@@ -707,6 +798,80 @@ class _Lowered:
                 out[:, element] = rest
         return out
 
+    def _nested_term(self, instance: _Instance, site: _Site, j: int, args: list,
+                     rng: np.random.Generator
+                     ) -> tuple[Bounded, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """The bounds per sample of the nested term at op `j`, and the weight its run has,
+        at the point and at the lower and upper ends.  ``2**INNER_BITS`` inner samples per
+        sample of its program, at the sample's arguments, give each sample an empirical
+        Bernstein interval (`pylea.sample.certify.eb_bounds`) holding the term's value with
+        probability at least ``1 - eta``, `eta` its share of `NESTED_ETA`.  Where its
+        program observes something, the interval is the quotient of those of its numerator
+        and of its total, each with half the share, and the weight's lower end is 0 where
+        the total's interval reaches 0."""
+        from pylea.pp.mean import observes_nothing
+
+        term, _, sub_top = instance.terms[j]
+        lowered = self._term_program(site, j)
+        program = self.e.program.bodies[term.body]
+        m = 1 << INNER_BITS
+        arguments: dict = {}
+        for w, a in zip(program.inputs, args):
+            v = sub_top.values.get(w)
+            if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
+                assert a is not None and not isinstance(a, Bounded)
+                arguments[v.params[0]] = _repeated(a, m)
+        matrices, _ = lowered.data(rng, arguments)
+        plans, root = lowered._plans(matrices)
+        result = evaluate_certified(plans, root)
+        masses = np.minimum(result.array * math.exp(result.log_scale
+                                                    - lowered.log_mass_bound), 1.0)
+        if not lowered.reads:
+            masses = np.repeat(masses, lowered.N, axis=1)
+        masses = masses.reshape(masses.shape[0], self.N, m)
+        outside = np.ones(masses.shape[0], dtype=bool)
+        outside[list(term.patterns)] = False
+        if (masses[outside] > 0).any():
+            raise ValueError(f"{self.e.describe(instance.body, j)}: its program puts "
+                             "probability on bit patterns that encode no value of its "
+                             "output")
+        observes = not observes_nothing(self.e.program, term.body)
+        least, span = 0.0, 1.0                  # the range of an expectation's values
+        if term.kind == "prob":
+            numerators = [masses[1]]
+        elif term.kind == "probability_mass_function":
+            numerators = [masses[q] for q in term.patterns]
+        else:
+            v = np.asarray(term.values, dtype=float)
+            least, span = float(v.min()), float(v.max() - v.min())
+            scale = (v - least) / span if span > 0 else np.zeros_like(v)
+            numerators = [np.tensordot(scale, masses[list(term.patterns)], axes=1)]
+        share = NESTED_ETA / self.nested_count / (len(numerators) + int(observes))
+        if observes:
+            total, total_low, total_high = _inner_interval(masses.sum(axis=0), share)
+        else:
+            total = total_low = total_high = np.ones(self.N)
+        known = total_low > 0
+        points, lows, highs = [], [], []
+        for x in numerators:
+            mean, low, high = _inner_interval(x, share)
+            low = np.where(known, low / np.where(known, total_high, 1.0), 0.0)
+            high = np.where(known, np.minimum(1.0, high / np.where(known, total_low, 1.0)),
+                            1.0)
+            point = np.where(total > 0, mean / np.where(total > 0, total, 1.0), 0.5)
+            points.append(np.clip(point, low, high))
+            lows.append(low)
+            highs.append(high)
+        weight = ((total > 0).astype(float), known.astype(float), np.ones(self.N))
+        if term.kind == "prob":
+            (p,), (low,), (high,) = points, lows, highs
+            return Bounded(Real(p, 1.0 - p), low, high), weight
+        if term.kind == "probability_mass_function":
+            return Bounded(np.stack(points, axis=1), np.stack(lows, axis=1),
+                           np.stack(highs, axis=1)), weight
+        (p,), (low,), (high,) = points, lows, highs
+        return Bounded(Real(least + span * p), least + span * low, least + span * high), weight
+
     def _term(self, instance: _Instance, site: _Site, j: int, args: list,
               rng: np.random.Generator) -> tuple[Numeric, np.ndarray]:
         """The value per sample of the term at op `j`, and the weight its run has: 0 where
@@ -732,6 +897,121 @@ class _Lowered:
             total = table.sum(axis=0)
             return Real(values, table[0] / np.where(total > 0, total, 1.0)), weight
         return Real(values), weight
+
+
+def _component(point: np.ndarray, index: int) -> Real:
+    """Component `index` of a point per sample, with the sum of the others as complement."""
+    others = np.delete(point, index, axis=1).sum(axis=1)
+    return Real(point[:, index], others)
+
+
+def _repeated(a: Numeric, m: int) -> Numeric:
+    """`a` with each sample's value repeated `m` times, for the inner samples of a nested
+    term."""
+    if isinstance(a, Real):
+        return Real(np.repeat(a.value, m),
+                    None if a.complement is None else np.repeat(a.complement, m))
+    return np.repeat(np.asarray(a), m, axis=0)
+
+
+def _inner_interval(x: np.ndarray, delta: float
+                    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """For each row of `x`, values in ``[0, 1]`` of the inner samples of one sample: their
+    mean and the empirical Bernstein interval of their expectation at failure probability
+    `delta`."""
+    from pylea.sample.certify import eb_bounds
+
+    m = x.shape[1]
+    mean = x.mean(axis=1)
+    low, high = eb_bounds(m, mean, x.var(axis=1, ddof=1), delta)
+    return mean, low, high
+
+
+def _ends(a: Numeric) -> tuple[np.ndarray, np.ndarray]:
+    """The lower and upper ends of `a`: its bounds, or its values twice."""
+    if isinstance(a, Bounded):
+        return a.low, a.high
+    value = a.value if isinstance(a, Real) else np.asarray(a)
+    return value, value
+
+
+def _bounded_applied(operation: Operation, args: list, where: Callable[[], str]) -> Bounded:
+    """`operation` of values per sample of which some are `Bounded`: the point from the
+    points, and the ends by interval arithmetic, the functions other than the four
+    operations of arithmetic being monotone."""
+    from scipy.special import ndtr
+
+    points = [a.point if isinstance(a, Bounded) else a for a in args]
+    (l0, h0), *rest = [_ends(a) for a in args]
+    l1, h1 = rest[0] if rest else (l0, h0)      # the second ends, unread by one argument
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        match operation:
+            case Operation.ADD:
+                low, high = l0 + l1, h0 + h1
+            case Operation.SUB:
+                low, high = l0 - h1, h0 - l1
+            case Operation.MUL:
+                corners = np.stack([l0 * l1, l0 * h1, h0 * l1, h0 * h1])
+                low, high = corners.min(axis=0), corners.max(axis=0)
+            case Operation.DIV:
+                corners = np.stack([l0 / l1, l0 / h1, h0 / l1, h0 / h1])
+                spans_zero = (l1 <= 0) & (h1 >= 0)
+                low = np.where(spans_zero, -np.inf, corners.min(axis=0))
+                high = np.where(spans_zero, np.inf, corners.max(axis=0))
+            case Operation.NEG:
+                low, high = -h0, -l0
+            case Operation.EXP:
+                low, high = np.exp(l0), np.exp(h0)
+            case Operation.LOG:
+                low, high = np.log(np.maximum(l0, 0.0)), np.log(np.maximum(h0, 0.0))
+            case Operation.PHI:
+                low, high = ndtr(l0), ndtr(h0)
+            case Operation.MIN:
+                low, high = np.minimum(l0, l1), np.minimum(h0, h1)
+            case Operation.MAX:
+                low, high = np.maximum(l0, l1), np.maximum(h0, h1)
+            case _:
+                raise AssertionError(operation)
+    try:
+        point = _applied(operation, points, where)
+    except ValueError:
+        # A point estimate at which the operation has no value, though the value may lie
+        # elsewhere within the ends: the middle of the ends stands for it.
+        middle = np.where(np.isfinite(low) & np.isfinite(high), (low + high) / 2,
+                          np.where(np.isfinite(low), low, high))
+        point = Real(middle)
+    point = Real(np.clip(point.value, low, high), point.complement)
+    return Bounded(point, low, high)
+
+
+def _bounded_matrices(callee, op, args: list, n: int, where: Callable[[], str],
+                      row: int | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The matrix of the data table of a coin flip, a categorical draw or a comparison
+    reading `Bounded` values, at the points and at the lower and upper ends of its entries:
+    a coin flip of ``p`` in ``[l, h]`` has the rows ``1 - h, l`` at the lower end and
+    ``1 - l, h`` at the upper; a comparison whose ends do not decide it has both rows 0 at
+    the lower end and 1 at the upper."""
+    points = [a.point if isinstance(a, Bounded) else a for a in args]
+    point = _data_matrix(callee, op, points, n, where, row)
+    if isinstance(callee, Flip):
+        low_p, high_p = _ends(args[0])
+        low = np.clip(np.stack([1.0 - high_p, low_p]), 0.0, 1.0)
+        high = np.clip(np.stack([1.0 - low_p, high_p]), 0.0, 1.0)
+        return point, low, high
+    if isinstance(callee, Categorical):
+        low_w, high_w = _ends(args[0])
+        return (point, _data_matrix(callee, op, [low_w], n, where, row),
+                _data_matrix(callee, op, [high_w], n, where, row))
+    assert isinstance(callee, Compare)
+    (lx, hx), (ly, hy) = _ends(args[0]), _ends(args[1])
+    if callee.relation in ("<", "<="):
+        true = callee.evaluate(hx, ly)  # type: ignore[arg-type]
+        false = ~callee.evaluate(lx, hy)  # type: ignore[arg-type]
+    else:
+        true = callee.evaluate(lx, hy)  # type: ignore[arg-type]
+        false = ~callee.evaluate(hx, ly)  # type: ignore[arg-type]
+    true, false = np.asarray(true, dtype=float), np.asarray(false, dtype=float)
+    return point, np.stack([false, true]), np.stack([1.0 - true, 1.0 - false])
 
 
 def _with_data(plan: Plan, matrices: dict[int, np.ndarray]) -> Plan:
@@ -873,6 +1153,7 @@ def _applied(operation: Operation, args: list, where: Callable[[], str]) -> Real
 
 def _raw(a: Numeric, i: int):
     """The value of `a` at sample `i`, as `pylea.pp.ir.Map` takes it."""
+    assert not isinstance(a, Bounded)       # a map of a bounded value is refused
     if isinstance(a, Real):
         return float(a.value[i])
     return tuple(float(x) for x in a[i])

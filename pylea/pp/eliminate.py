@@ -529,7 +529,7 @@ class _Instance:
                  "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
                  "known", "contexts", "facts", "call_contexts", "moved", "absorbed",
                  "accounted", "weighty", "count", "given", "choice_of", "choice_factors",
-                 "shared", "sampled_choices")
+                 "shared", "sampled_choices", "nested")
 
     def __init__(self, body: int):
         self.body = body
@@ -556,6 +556,9 @@ class _Instance:
         # The constant bit each discrete input is known to hold, or None.
         self.known: tuple[int | None, ...] = ()
         self.terms: dict[int, tuple[Term, _Eliminator, _Instance]] = {}
+        # For the batched evaluation: the terms of `terms` whose programs draw parameters
+        # that are sampled, which each sample estimates by sampling them (nested).
+        self.nested: set[int] = set()
         self.removed: set[int] = set()
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
@@ -849,11 +852,12 @@ class _Eliminator:
                          bits: dict[int, int], body: int, j: int,
                          instance: _Instance) -> Opaque:
         """The opaque value of `term`, read with arguments that are not all numbers.  In
-        the batched evaluation the term is computed exactly at each sample: its continuous
-        arguments are sampled, its discrete arguments are constants, as the rewrite of
-        selections (`pylea.pp.selections`) leaves them, and its program must eliminate every
-        parameter it draws; otherwise `pylea.pp.fragment.BatchedEvaluationInfeasible` names
-        the reason."""
+        the batched evaluation its continuous arguments are sampled and its discrete
+        arguments are constants, as the rewrite of selections (`pylea.pp.selections`) leaves
+        them; the term is computed exactly at each sample where its program eliminates
+        every parameter it draws, and is *nested* otherwise: each sample estimates it by
+        sampling those parameters (`pylea.pp.batched`).  A nested term inside the program
+        of a nested term raises `pylea.pp.fragment.BatchedEvaluationInfeasible`."""
         read = [values[w] for w in args if values.get(w) is not None]
         opaque = Opaque(f"a {term.kind} term", read)
         if not self.sampling:
@@ -883,14 +887,13 @@ class _Eliminator:
         top, _ = sub.analyse(term.body, inputs, [bits.get(w) for w in args])
         sub.decide(top)
         sub.classify(top, [])
-        inside = [p for p in sub.params if p.sampled and p.kind != "argument"]
-        if inside:
-            raise BatchedEvaluationInfeasible(
-                f"{inside[0].where}, drawn inside the program of {self.describe(body, j)}, "
-                "is read together with an argument of the term, or through an operation "
-                "the Gauss rules do not cover; the batched evaluation computes a term "
-                "exactly at each sample, which needs every parameter its program draws "
-                "eliminated")
+        if any(p.sampled and p.kind != "argument" for p in sub.params):
+            if any(inner.nested for inner in sub._instances(top)):
+                raise BatchedEvaluationInfeasible(
+                    f"{self.describe(body, j)} is a term whose program has a term estimated "
+                    "by sampling and draws parameters that are sampled itself; the batched "
+                    "evaluation estimates terms by sampling at one depth only")
+            instance.nested.add(j)
         instance.terms[j] = (term, sub, top)
         return opaque
 
