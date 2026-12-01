@@ -157,6 +157,13 @@ class Choice:
         self.instance = instance
         self.wire = wire
 
+    @property
+    def once(self) -> bool:
+        """Whether its call stands for one call only, so that the batched evaluation can
+        draw it once per sample: not a call that calls with a discrete interface share,
+        nor in a record that occurs several times."""
+        return not self.instance.shared and self.instance.count == 1
+
 
 # An atom is a basis of the polynomials: (param, None) for a Beta parameter or a stick,
 # (param, t) for exp(-t lam) of a Gamma rate.
@@ -599,6 +606,7 @@ class _Eliminator:
         # do not cover is sampled rather than refused.
         self.sampling = sampling
         self._changed = False
+        self._analysed_root = False
         self.params: list[Param] = []
         # The analysis of each PP body called with no continuous input and returning no
         # continuous output: it depends on the body alone, so every such call shares it.
@@ -647,7 +655,9 @@ class _Eliminator:
         instance.known = known
         instance.contexts = contexts
         instance.count = 1 if closed else count
-        instance.shared = closed
+        # The main body is called once, whatever its interface.
+        instance.shared = closed and self._analysed_root
+        self._analysed_root = True
         if not closed and choices:
             instance.choice_of = {w: c for w, c in zip(body.inputs, choices) if c is not None}
         for j, op in enumerate(body.ops):
@@ -783,6 +793,14 @@ class _Eliminator:
                 else:
                     assert isinstance(point, (Point, Table))
                     instance.categoricals[j] = point
+        # An observation of an output whose bit the call knows, such as an input it
+        # returns, is a factor 1 or 0.
+        for w, context in zip(body.outputs, contexts):
+            bit = found.bits.get(w, bits.get(w))
+            if context is not READ and context is not UNREAD and bit is not None:
+                instance.accounted.add(w)
+                if bit != context:
+                    instance.zero = True
         instance.values = {w: v for w, v in values.items() if v is not None}
         result = instance, [values.get(w) for w in body.outputs]
         if closed:
@@ -849,7 +867,9 @@ class _Eliminator:
         for w in args:
             # A choosing variable is drawn per sample before the parameters, so a term may
             # read it as it reads them.
-            if isinstance(kinds[w], int) and w not in bits and w not in instance.choice_of:
+            choice = instance.choice_of.get(w)
+            if isinstance(kinds[w], int) and w not in bits and (
+                    choice is None or not choice.once):
                 raise BatchedEvaluationInfeasible(
                     f"{self.describe(body, j)} has a discrete argument that the PP computes, "
                     "so its value is a continuous variable computed from a discrete one, "
@@ -1015,6 +1035,27 @@ class _Eliminator:
                            for inner, _ in records if inner is not None)
         return list(found.values())
 
+    def _callees_first(self, top: _Instance) -> list[_Instance]:
+        """`top` and every call below it, each distinct one once, every call before all
+        of its callers, which a call whose analysis several calls share has."""
+        order: list[_Instance] = []
+        done: set[int] = set()
+        stack: list[tuple[_Instance, bool]] = [(top, False)]
+        while stack:
+            instance, expanded = stack.pop()
+            if expanded:
+                order.append(instance)
+                continue
+            if id(instance) in done:
+                continue
+            done.add(id(instance))
+            stack.append((instance, True))
+            below = list(instance.calls.values()) + [
+                inner for records in instance.given.values()
+                for inner, _ in records if inner is not None]
+            stack.extend((inner, False) for inner in below if id(inner) not in done)
+        return order
+
     def decide(self, top: _Instance) -> None:
         """Rule 2 for every coin flip and categorical draw whose result a cone pins, every
         cone whose steps all became absorbed or were passed into a call removed with its
@@ -1022,7 +1063,7 @@ class _Eliminator:
         instances = self._instances(top)
         for instance in instances:
             self._absorb(instance)
-        for instance in reversed(instances):            # callees first
+        for instance in self._callees_first(top):
             self._live(instance)
 
     def _contexts_of_calls(self, instance: _Instance, body: PPBody) -> None:
@@ -1034,7 +1075,8 @@ class _Eliminator:
         found = instance.facts
         out_context = {w: instance.contexts[i] for i, w in enumerate(body.outputs)}
         for c, cone in enumerate(found.cones):
-            if len(cone.producers) == 1:
+            # A cone reading a choosing variable stays: the call does not see the choice.
+            if len(cone.producers) == 1 and not cone.choices:
                 (p,) = cone.producers
                 if p >= 0 and isinstance(callee := body.ops[p].callee, int) and isinstance(
                         self.program.bodies[callee], PPBody):
@@ -1108,6 +1150,11 @@ class _Eliminator:
         choices."""
         choices = [instance.choice_of[w] for w in cone.choices]
         n = len(choices)
+        if self.sampling and not all(c.once for c in choices):
+            # The batched evaluation draws a choosing variable once per sample, which a
+            # call standing for several calls cannot hold: its observations stay as
+            # weights.
+            return
         plans = []
         for p in cone.producers:
             wires = self._wires_of(body, p)
@@ -1626,7 +1673,16 @@ class _Lowering:
                     index[p] = chosen + self._drawn_by_choice(builder, p, chosen)
                     pending.remove(p)
 
-        for j, op in enumerate(body.ops):
+        # A choosing variable's draw reads nothing, so it is lowered first: the rules of
+        # the parameters whose updates depend on it need it wherever they are read.
+        first = [j for j, op in enumerate(body.ops)
+                 if isinstance(op.callee, Prim) and op.callee.in_bits == 0 and op.outs
+                 and all(instance.choice_of.get(w) is not None
+                         and instance.choice_of[w].instance is instance for w in op.outs)]
+        firsts = set(first)
+        order = first + [j for j in range(len(body.ops)) if j not in firsts]
+        for j in order:
+            op = body.ops[j]
             draw_pending()
             if j in instance.removed:
                 continue
@@ -1658,6 +1714,7 @@ class _Lowering:
                 child, outgoing = self.lower(inner, passed, below)
                 args = list(sample) if below is not None else []
                 args.extend(read(j, w) for w in op.args if isinstance(kinds[w], int))
+                _require_indices(passed, index)
                 for p in passed:
                     args.extend(index[p])
                 outs = builder.emit(child, tuple(args))
@@ -1790,6 +1847,7 @@ class _Lowering:
                             builder.emit(Prim.from_matrix(row), (out,))
                 continue
             passed = _wide(_params_of(continuous))
+            _require_indices(passed, index)
             indices = [w for p in passed for w in index[p]]
             if not self.reads_index(inner):
                 child, _ = self.lower(inner, passed)
@@ -1842,6 +1900,7 @@ class _Lowering:
     def _flip(self, builder: BodyBuilder, form: Form,
               index: dict[Param, tuple[int, ...]]) -> tuple[int, ...]:
         wide = [p for p in form.params if p.index_bits]
+        _require_indices(wide, index)
         if not wide:
             true, false = form.at([self._points(p, 0) for p in form.params])
             return builder.emit(Prim.from_matrix(np.array([[false], [true]])), ())
@@ -1930,6 +1989,18 @@ class _Lowering:
             return builder.emit(Prim.ite(callee.out_bits), (bits[0], *high, *low))
 
         return chosen(parents, leaves)
+
+
+def _require_indices(params, index: dict) -> None:
+    """Nothing, or `ExactInferenceInfeasible` where a parameter of `params` has no index
+    yet: one whose updates depend on a choosing variable a call returns after a step that
+    reads the parameter."""
+    for p in params:
+        if p not in index:
+            raise ExactInferenceInfeasible(
+                f"elimination of parameters: the updates of {p.where} depend on a choosing "
+                "variable a call returns after a step that reads the parameter; draw the "
+                "variable before that step")
 
 
 def _observed_here(instance: _Instance, body: PPBody, w: int) -> bool:

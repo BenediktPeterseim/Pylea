@@ -23,12 +23,13 @@ outputs:
 
 The records are columns, a mapping from column name to the values, such as a dict of lists
 or a pandas `DataFrame`, or a sequence of records, each a mapping or a named tuple.  A
-column names an input of `f` as `pylea.syntax.traced.Traced.names` does, ``p.field`` for a
-field of a record parameter, or an output: a field of a returned record, or the identifier
-returned.  A column naming neither raises, naming the closest names, since its data would
-otherwise be left out without a word.
+column names an input of `f` by its parameter's name, ``p.field`` for a field of a record
+parameter, or an output: a field of a returned record, or any name
+`pylea.syntax.traced.Traced.names` gives the variable returned but those of inputs; two
+columns naming one output raise.  A column naming neither raises, naming the closest
+names, since its data would otherwise be left out without a word.
 
-* A missing value, `None`, a float NaN or pandas' `NA`, of an output leaves that output
+* A missing value, `None`, a NaN or pandas' `NA`, of an output leaves that output
   unobserved in that record: it is marginalised, which assumes it is missing at random.
 * A missing value of an input raises, since a program has no distribution for its inputs.
 * `count` names a column of the number of times each record occurs, non-negative
@@ -48,16 +49,18 @@ from __future__ import annotations
 
 import difflib
 import math
+import numbers
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from pylea.syntax.variable import Continuous
+from pylea.syntax.variable import Continuous, is_bool
 
 
 def given(f, records, count: str | None = None):
     """The program `f` observed on `records`, as the module docstring describes; `f` is a
-    DPP or a PP.  Raises `ValueError` for a column naming no input or output of `f`, a
-    missing value of an input, a value that is not one of its column's type, a column of
+    DPP or a PP.  Raises `ValueError` for a column naming no input or output of `f`, two
+    columns naming one output, a missing value of an input, a value that is not one of its
+    column's type or, for a continuous input, lies outside the input's range, a column of
     a continuous output, a record parameter with columns for some of its fields only, and
     a count that is not a non-negative integer; `TypeError` for records of another form.
     """
@@ -77,11 +80,19 @@ def given(f, records, count: str | None = None):
 
     input_names = list(f._input_names())
     input_types = list(f.input_types())
-    output_names = _output_names(f, _record_fields)
+    input_variables = list(f.input_variables())
     output_types = list(f.output_types())
-    unknown = [c for c in columns if c not in input_names and c not in output_names]
+    names_of_outputs = _names_of_outputs(f, _record_fields)
+    output_names: list[str | None] = []
+    for names in names_of_outputs:
+        given_names = [c for c in names if c in columns]
+        if len(given_names) > 1:
+            raise ValueError(f"{where}: the columns {', '.join(map(repr, given_names))} name "
+                             "the same output; give one of them")
+        output_names.append(given_names[0] if given_names else None)
+    known = list(dict.fromkeys(input_names + [c for names in names_of_outputs for c in names]))
+    unknown = [c for c in columns if c not in known]
     if unknown:
-        known = input_names + [n for n in output_names if n is not None]
         hints = []
         for c in unknown:
             close = difflib.get_close_matches(c, known, n=3)
@@ -108,7 +119,7 @@ def given(f, records, count: str | None = None):
         if multiplicity[r] == 0:
             continue
         inputs: list[int | float | None] = []
-        for name, t in zip(input_names, input_types):
+        for name, t, x in zip(input_names, input_types, input_variables):
             if name not in columns:
                 inputs.extend([None] * t._n_wires())
                 continue
@@ -117,7 +128,7 @@ def given(f, records, count: str | None = None):
                 raise ValueError(f"{where}: record {r} has no value of the input {name!r}; "
                                  "a program has no distribution for its inputs, so draw the "
                                  "variable inside it and observe it instead")
-            inputs.extend(_wire_values(value, t, f"{where}: record {r}, {name!r}"))
+            inputs.extend(_wire_values(value, t, f"{where}: record {r}, {name!r}", x))
         outputs: list[int | None] = []
         for name, t in zip(output_names, output_types):
             value = columns[name][r] if name in columns else None
@@ -148,7 +159,7 @@ def given(f, records, count: str | None = None):
             free_types.append(t)
     made = PP._from_program(PPProgram(tuple(bodies), len(bodies) - 1), tuple(free_types),
                             (), where, parameter_names=tuple(free_names),
-                            parameter_shapes=tuple(free_shapes))
+                            parameter_shapes=tuple(free_shapes), labels_from=f)
     if isinstance(f, DPP):
         return made.eliminated()
     return made
@@ -178,17 +189,17 @@ def _columns(records, where: str) -> tuple[dict[str, list], int]:
 
 
 def _missing(value) -> bool:
-    """Whether `value` stands for a missing value: `None`, a float NaN or pandas' `NA`."""
+    """Whether `value` stands for a missing value: `None`, a NaN of any type of real
+    number, such as a float or a NumPy scalar, or pandas' `NA`."""
     if value is None:
         return True
-    if isinstance(value, float) and math.isnan(value):
+    if isinstance(value, numbers.Real) and math.isnan(float(value)):
         return True
     return type(value).__name__ == "NAType"
 
 
 def _count(value, where: str, r: int) -> int:
     """The count `value` of record `r`, a non-negative integer."""
-    import numbers
     number = float(value) if isinstance(value, numbers.Real) else math.nan
     if isinstance(value, bool) or not (number.is_integer() and number >= 0):
         raise ValueError(f"{where}: record {r} has the count {value!r}; a count is the "
@@ -197,13 +208,18 @@ def _count(value, where: str, r: int) -> int:
     return int(number)
 
 
-def _wire_values(value, t, what: str) -> list:
+def _wire_values(value, t, what: str, variable=None) -> list:
     """The values of the wires of a variable of type `t` holding `value`: its bits, most
-    significant first, or the number for a continuous type."""
+    significant first, or, for a continuous type, the number, which must lie in the range
+    of `variable`, the input it is the value of."""
     if issubclass(t, Continuous):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not \
-                math.isfinite(float(value)):
-            raise ValueError(f"{what}: {value!r} is not a finite number")
+        assert variable is not None             # a continuous output raised before
+        if is_bool(value) or not isinstance(value, numbers.Real):
+            raise ValueError(f"{what}: {value!r} is not a real number")
+        low, high = variable.range
+        if not (math.isfinite(float(value)) and low <= float(value) <= high):
+            raise ValueError(f"{what}: {value!r} is not a finite number within the range "
+                             f"[{low}, {high}] of the input")
         return [float(value)]
     try:
         pattern = t._pattern(t.encoding()(value))
@@ -213,11 +229,22 @@ def _wire_values(value, t, what: str) -> list:
     return [(pattern >> (n - 1 - i)) & 1 for i in range(n)]
 
 
-def _output_names(f, record_fields) -> list[str | None]:
-    """The name of each output of `f`: the fields of a returned record, nested ones as
-    ``field.sub``, and otherwise the identifier returned, `None` where it has none."""
+def _names_of_outputs(f, record_fields) -> list[list[str]]:
+    """The names of each output of `f`: for a field of a returned record its name, nested
+    ones as ``field.sub``; for any other output each name of the variable returned, as
+    `pylea.syntax.traced.Traced.names` gives them, the identifier returned first, except
+    the names of inputs, which name the inputs."""
+    try:
+        named = f._named_variables()
+    except ValueError:                  # made from a program, so its variables have no names
+        named = {}
+    inputs = set(f._input_names())
+    by_wires: dict[tuple[int, ...], list[str]] = {}
+    for name, x in named.items():
+        if name not in inputs:
+            by_wires.setdefault(x._wires(), []).append(name)
     labels = list(f._output_names())
-    names: list[str | None] = []
+    variables = f.output_variables()
 
     def fields_of(prefix: str, shape) -> list[str]:
         fields = record_fields(shape)
@@ -226,15 +253,18 @@ def _output_names(f, record_fields) -> list[str | None]:
         return [n for field, t in fields
                 for n in fields_of(f"{prefix}.{field}" if prefix else field, t)]
 
+    names: list[list[str]] = []
     at = 0
     for shape in f._output_shapes():
-        fields = record_fields(shape)
-        if fields is None:
-            names.append(labels[at] if at < len(labels) else None)
+        if record_fields(shape) is None:
+            label = labels[at] if at < len(labels) else None
+            found = [label] if label is not None and label not in inputs else []
+            found.extend(n for n in by_wires.get(variables[at]._wires(), []) if n not in found)
+            names.append(found)
             at += 1
         else:
             flat = fields_of("", shape)
-            names.extend(flat)
+            names.extend([n] for n in flat)
             at += len(flat)
     return names
 

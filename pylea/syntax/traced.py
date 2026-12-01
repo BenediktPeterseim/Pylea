@@ -951,7 +951,8 @@ class Traced(ABC):
                       parameter_names: tuple[str, ...] = (),
                       output_names: tuple[str | None, ...] = (),
                       parameter_shapes: tuple | None = None,
-                      output_shapes: tuple | None = None) -> Self:
+                      output_shapes: tuple | None = None,
+                      labels_from: Traced | None = None) -> Self:
         """A definition of this kind standing for `program`, with the given interface and
         name.
 
@@ -964,6 +965,8 @@ class Traced(ABC):
         must carry one wire per bit the types declare, and `ValueError` says so where it
         does not.  `output_names` labels the outputs, by position; its variables have no
         names, unless a transformation gives it those of the definition it was made from.
+        `labels_from`, a definition whose program's bodies are the first of `program`'s, at
+        the same positions, gives those bodies its labels, its main body its name.
 
         The variables are made between `_declare` and `_complete`, since `Bool` refuses a
         definition that is complete.  None of the state tracing needs is set up: a
@@ -994,10 +997,16 @@ class Traced(ABC):
         self._complete(variables(input_types, body.inputs),
                        variables(output_types, body.outputs),
                        _Recording(body, (), {}, {}, (), (), frozenset(), frozenset()))
-        self.__assembly = _Assembly(program, {}, {}, {}, {program.root: tuple(
-            x._wires()
-            for x in self.input_variables() + self.output_variables()
-            if len(x._wires()) > 1)})
+        groups = {program.root: tuple(x._wires()
+                                      for x in self.input_variables() + self.output_variables()
+                                      if len(x._wires()) > 1)}
+        if labels_from is None:
+            self.__assembly = _Assembly(program, {}, {}, {}, groups)
+        else:
+            old = labels_from._assembled()
+            self.__assembly = _Assembly(
+                program, {old.program.root: labels_from.name(), **old.body_names},
+                dict(old.op_names), dict(old.op_groups), {**old.wire_groups, **groups})
         self.__output_names = output_names
         self.__labels = {}
         self._new_caches()

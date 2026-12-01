@@ -9,7 +9,11 @@ eligible for a Gauss rule.  `Batched` prepares a PP for parts of ``N = 2**k`` sa
    Where the updates depend on a choosing variable (`pylea.pp.eliminate`), the choosing
    variables are drawn per sample first, from their exact posterior given the observations
    rule 2 absorbed, and the parameters from their priors updated for each sample's
-   choice; the variables' draws are then `DATA` tables over the index.
+   choice; the variables' draws are then `DATA` tables over the index.  A choosing
+   variable drawn in a call standing for several calls, one that calls with a discrete
+   interface share or a record that occurs several times, is not drawn per sample, since
+   one draw would serve all of them: its observations stay weights, which the contraction
+   sums in each call.
 2. The PP is lowered to a DPP program with a hidden input, the sample index of `k`
    one-bit wires.  Each op that turns sampled values into discrete ones (a coin flip, a
    categorical draw, a comparison, a `map` into a discrete type) becomes a `DATA` table
@@ -219,9 +223,11 @@ class _Choices:
     from their priors updated for each sample's values, and the factors, which the
     distribution of the choices holds, are left out.  A choosing variable's draw becomes a
     data table over the sample index (`pylea.pp.eliminate._Instance.sampled_choices`).
+    Each is drawn in a call standing for one call only (`pylea.pp.eliminate.Choice.once`),
+    since elimination leaves the others' observations as weights.
 
-    Raises `BatchedEvaluationInfeasible` where a choosing variable is drawn in a call that
-    several calls share, or where they span more than ``2**20`` patterns together."""
+    Raises `BatchedEvaluationInfeasible` where they span more than ``2**20`` patterns
+    together."""
 
     def __init__(self, eliminator: _Eliminator, top: _Instance) -> None:
         factors: list[tuple[list[Choice], np.ndarray]] = []
@@ -231,7 +237,8 @@ class _Choices:
                                 instance.count * np.asarray(logs, dtype=float)))
         for p in eliminator.params:
             if p.conditional:
-                factors.append((list(p.choices), _choice_logs(p)))
+                # The same updates for each of its copies, one per call its call stands for.
+                factors.append((list(p.choices), p.count * _choice_logs(p)))
         used = {c for choices, _ in factors for c in choices}
         for instance in eliminator._instances(top):
             body = eliminator.program.bodies[instance.body]
@@ -241,11 +248,8 @@ class _Choices:
         # The variables: each draw of choosing variables, its bits in order.
         variables: dict[tuple[int, int], tuple[_Instance, int, list[Choice]]] = {}
         for choice in used:
+            assert choice.once
             origin = choice.instance
-            if origin.shared and origin is not top:
-                raise BatchedEvaluationInfeasible(
-                    "a variable choosing between structures is drawn in a call that several "
-                    "calls share; the batched evaluation draws it per sample in one call")
             body = eliminator.program.bodies[origin.body]
             j = next(k for k, op in enumerate(body.ops) if choice.wire in op.outs)  # type: ignore[union-attr]
             if (id(origin), j) not in variables:

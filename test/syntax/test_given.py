@@ -208,12 +208,13 @@ def test_a_column_of_a_continuous_output_raises_naming_an_interval_observation()
         level.given({"halved": [0.25]})
 
 
-def test_a_continuous_input_takes_numbers():
-    @PP
-    def dies(dose: Probability, slope: Probability) -> Bool:
-        died = flip(slope * dose)
-        return died
+@PP
+def dies(dose: Probability, slope: Probability) -> Bool:
+    died = flip(slope * dose)
+    return died
 
+
+def test_a_continuous_input_takes_numbers():
     @PP
     def fitted() -> Bool:
         slope = Probability.beta(1, 1)
@@ -223,6 +224,58 @@ def test_a_continuous_input_takes_numbers():
     # Likelihood u * u * (1 - u / 2) against Beta(1, 1): E[u**3 (1 - u/2)] / E[u**2 (1 - u/2)].
     expected = (1 / 4 - 1 / 10) / (1 / 3 - 1 / 8)
     assert prob(fitted, method="exact") == pytest.approx(expected, rel=1e-13)
+
+
+def test_a_continuous_input_takes_numpy_scalars():
+    plain = dies.given({"dose": [1.0, 0.5], "died": [True, False]})
+    scalars = dies.given({"dose": [np.int64(1), np.float32(0.5)], "died": [True, False]})
+    assert scalars.program() == plain.program()
+
+
+def test_a_continuous_input_outside_its_range_raises():
+    with pytest.raises(ValueError, match=r"record 1, 'dose': 1.5 is not a finite number "
+                                         r"within the range \[0.0, 1.0\] of the input"):
+        dies.given({"dose": [0.5, 1.5], "died": [True, False]})
+
+
+def test_a_nan_of_any_real_type_is_a_missing_output():
+    expected = answer.given({"kind": ["a", "b"], "lucky": [True, None]})
+    for nan in (float("nan"), np.float64("nan"), np.float32("nan")):
+        found = answer.given({"kind": ["a", "b"], "lucky": [True, nan]})
+        assert found.program() == expected.program()
+
+
+def test_any_name_of_the_variable_returned_names_its_output():
+    @PP
+    def toss(bias: Probability) -> Bool:
+        heads = flip(bias)
+        shown = heads
+        return shown
+
+    by_first = toss.given({"heads": [True, False]})
+    assert toss.given({"shown": [True, False]}).program() == by_first.program()
+    with pytest.raises(ValueError, match=r"the columns 'heads', 'shown' name the same output"):
+        toss.given({"heads": [True], "shown": [True]})
+
+
+def test_an_output_returning_an_input_is_observed_under_its_own_name():
+    @PP
+    def echo(x: Bool, bias: Probability) -> tuple[Bool, Bool]:
+        heads = flip(bias)
+        same = x
+        return same, heads
+
+    def fitted(records):
+        @PP
+        def model() -> Bool:
+            bias = Probability.beta(1, 1)
+            echo.given(records)(bias)
+            return flip(bias)
+        return model
+
+    assert prob(fitted({"x": [True], "same": [True], "heads": [True]})) == pytest.approx(2 / 3)
+    with pytest.raises(ZeroDivisionError):
+        prob(fitted({"x": [True], "same": [False], "heads": [True]}))
 
 
 def test_complete_records_give_the_dirichlet_multinomial_marginal_likelihood():

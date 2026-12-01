@@ -631,6 +631,49 @@ def test_a_call_observed_in_two_ways_is_analysed_once_for_each():
     assert prob(calls, method="exact") == pytest.approx(0.75, rel=1e-15)
 
 
+def test_an_observation_of_a_call_and_a_choosing_variable_keeps_its_weight():
+    @PP
+    def own(theta: Probability) -> Bool:
+        heads = flip(theta)
+        return heads
+
+    @PP
+    def matched() -> Bool:
+        theta = Probability.beta(1, 1)
+        s = flip(0.9)
+        observe(own(theta) == s)
+        return flip(theta)
+
+    # Likelihood 0.9 theta + 0.1 (1 - theta) under Beta(1, 1).
+    expected = (0.05 + 0.8 / 3) / 0.5
+    assert prob(matched, method="exact") == pytest.approx(expected, rel=1e-14)
+
+
+def test_a_call_shared_by_two_callers_weighs_the_run_in_each():
+    @PP
+    def agrees(k: Bool) -> None:
+        theta = Probability.beta(2, 1)
+        observe(flip(theta) == k)
+
+    @PP
+    def direct(k: Bool) -> None:
+        agrees(k)
+
+    @PP
+    def computed(k: Bool) -> None:
+        agrees(k & k)
+
+    @PP
+    def both() -> Bool:
+        k = flip(0.5)
+        direct(k)
+        computed(k)
+        return k
+
+    # Each call of agrees weighs k = 1 by 2/3 and k = 0 by 1/3.
+    assert prob(both, method="exact") == pytest.approx(0.8, rel=1e-14)
+
+
 def test_partial_evaluation_preserves_the_semantics():
     @PP
     def answer(p: Probability, q: Probability, w: Probabilities[Party]

@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 from scipy.special import betaln
 
-from pylea import (PP, Bool, Enum, Probabilities, Probability, distribution, flip, prob,
-                   probability_mass_function)
+from pylea import (PP, Bool, Enum, Probabilities, Probability, distribution, flip, observe,
+                   prob, probability_mass_function)
 
 # R's datasets::Titanic (R. J. M. Dawson, 1995): the people aboard by class, sex, age and
 # survival.
@@ -221,3 +221,124 @@ def test_a_choosing_variable_a_call_returns_is_followed():
     for x in (0.4, 0.46, 0.52):
         estimate = found.cdf(x)
         assert estimate.low <= beta(77, 90).cdf(x) <= estimate.high
+
+
+# A choosing variable in a call standing for several calls: a record occurring several
+# times, or a call with a discrete interface, which calls share.
+
+
+def test_a_choosing_variable_of_a_repeated_record_is_a_variable_per_occurrence():
+    @PP
+    def visit(k: Bool, phi: Probability) -> tuple[Bool, Bool, Bool]:
+        s = flip(0.5)
+        theta = Probability.beta(2, 1)
+        y = s.match({True: flip(theta), False: Bool.const(True)})
+        v = s | k
+        z = flip(phi)
+        return y, v, z
+
+    @PP
+    def visits() -> Bool:
+        k = flip(0.5)
+        phi = Probability.beta(1, 1)
+        visit.given({"y": [True], "v": [True], "z": [True], "n": [3]}, count="n")(k, phi)
+        return k
+
+    # Per occurrence, k = 1 weighs 0.5 * 2/3 + 0.5 = 5/6 and k = 0 weighs 0.5 * 2/3 = 1/3.
+    expected = (5 / 6) ** 3 / ((5 / 6) ** 3 + (1 / 3) ** 3)
+    assert prob(visits, method="exact") == pytest.approx(expected, rel=1e-14)
+    for seed in range(2):
+        estimate = prob(visits, method="batched", rel_err=0.01, seed=seed)
+        assert estimate.low <= expected <= estimate.high
+
+
+def test_a_parameter_of_a_repeated_record_updated_per_choice_is_one_per_occurrence():
+    @PP
+    def visit(t: Bool, phi: Probability) -> Bool:
+        q = Probability.beta(2, 1)
+        y = t.match({True: flip(q), False: flip(phi)})
+        return y
+
+    @PP
+    def visits() -> Bool:
+        t = flip(0.5)
+        phi = Probability.beta(1, 1)
+        visit.given({"y": [True], "n": [3]}, count="n")(t, phi)
+        return t
+
+    # t = 1: each occurrence draws its own q, of mean 2/3; t = 0: E[phi**3] = 1/4.
+    expected = (2 / 3) ** 3 / ((2 / 3) ** 3 + 1 / 4)
+    assert prob(visits, method="exact") == pytest.approx(expected, rel=1e-14)
+    for seed in range(2):
+        estimate = prob(visits, method="batched", rel_err=0.01, seed=seed)
+        assert estimate.low <= expected <= estimate.high
+
+
+def test_a_choosing_variable_of_a_shared_call_leaves_its_observations_as_weights():
+    @PP
+    def chosen() -> Bool:
+        t1, t2 = Probability.beta(2, 1), Probability.beta(1, 2)
+        s = flip(0.3)
+        y = s.match({True: flip(t1), False: flip(t2)})
+        observe(y)
+        return s
+
+    @PP
+    def agreeing() -> Bool:
+        phi = Probability.beta(1, 1)
+        k = chosen()
+        observe(k.match({True: flip(phi), False: ~flip(phi)}))
+        return flip(phi)
+
+    # P(s) = 0.3 * 2/3 / (0.3 * 2/3 + 0.7 * 1/3) = 6/13, so phi has likelihood
+    # 6/13 phi + 7/13 (1 - phi) and posterior mean (2 * 6/13 + 7/13) / 3.
+    expected = 19 / 39
+    assert prob(agreeing, method="exact") == pytest.approx(expected, rel=1e-14)
+    estimate = prob(agreeing, method="batched", rel_err=0.01, seed=0)
+    assert estimate.low <= expected <= estimate.high
+
+
+def test_a_choosing_variable_drawn_after_a_reader_of_the_parameter_it_updates():
+    @PP
+    def late() -> Bool:
+        theta = Probability.beta(1, 1)
+        x = flip(theta)
+        s = flip(0.5)
+        y = s.match({True: flip(theta), False: Bool.const(True)})
+        observe(y)
+        return x
+
+    # (0.5 E[theta**2] + 0.5 E[theta]) / (0.5 E[theta] + 0.5) = (1/6 + 1/4) / (3/4).
+    expected = 5 / 9
+    assert prob(late, method="exact") == pytest.approx(expected, rel=1e-14)
+    estimate = prob(late, method="batched", rel_err=0.01, seed=0)
+    assert estimate.low <= expected <= estimate.high
+
+
+def test_a_term_reading_a_choosing_variable_of_a_repeated_record_is_refused():
+    from pylea.pp.fragment import BatchedEvaluationInfeasible
+
+    @PP
+    def event(s: Bool, mu: Probability) -> Bool:
+        a = s.match({True: flip(mu), False: flip(0.2)})
+        return a
+
+    @PP
+    def visit(phi: Probability) -> Bool:
+        s = flip(0.5)
+        theta = Probability.beta(2, 1)
+        y = s.match({True: flip(theta), False: Bool.const(True)})
+        p = prob(event, s, phi)
+        seen = y & flip(p)  # pyright: ignore[reportArgumentType]
+        return seen
+
+    @PP
+    def visits() -> Bool:
+        phi = Probability.beta(1, 1)
+        visit.given({"seen": [True], "n": [2]}, count="n")(phi)
+        return flip(phi)
+
+    with pytest.raises(BatchedEvaluationInfeasible,
+                       match=r"event at step 6 of 'visit' has a discrete argument that the PP "
+                             r"computes"):
+        prob(visits, method="batched", rel_err=0.05, seed=0)
