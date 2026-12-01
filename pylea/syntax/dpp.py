@@ -60,7 +60,8 @@ from collections.abc import Iterable as _IterableABC, Mapping, Sequence
 import numbers
 import sys
 from fractions import Fraction
-from pylea.syntax.variable import DataType, Variable, as_variable, is_bool
+from pylea.syntax.variable import (Continuous, DataType, Variable, as_variable, is_bool,
+                                   selects_continuous)
 from pylea.syntax.traced import Traced, _overridden, _shown
 from pylea.syntax.compiled import Compiled, DEFAULT_KAPPA, check_compile_options
 from pylea.syntax.encoding import BitEncoded, Encoding
@@ -74,6 +75,7 @@ if TYPE_CHECKING:
     from pylea.syntax.continuous import Probabilities
 
 _T = TypeVar('_T', bound=Variable)
+_C = TypeVar('_C', bound=Continuous)
 
 def _is_variable_type(value) -> bool:
     """Whether `value` is a `Variable` subclass."""
@@ -903,11 +905,40 @@ class Bool(Variable):
         return result
 
     @overload
+    def map(self, f, *others, data_type: None = None) -> Bool: ...
+    @overload
+    def map(self, f, *others, data_type: type[_T]) -> _T: ...
+    @overload
+    def map(self, f, *others, data_type: type[_C]) -> _C: ...
+    def map(self, f, *others, data_type=None):
+        """`f` applied to this variable, and to `others` alongside it, as
+        `pylea.syntax.enum.Enum.map` does: `f` receives `True` or `False` for a `Bool`, and
+        the result is a `Bool` unless `data_type` says otherwise.
+
+            >>> from pylea import Enum, flip, prob
+            >>> class Die(Enum):
+            ...     elements = [1, 2, 3, 4, 5, 6]
+            >>> @DPP
+            ... def lucky() -> Bool:
+            ...     doubled = flip(0.5)
+            ...     return doubled.map(lambda d, x: (2 * x if d else x) >= 6, Die.uniform())
+            >>> round(prob(lucky), 6)
+            0.416667
+        """
+        from pylea.syntax.enum import _mapped_values
+        return _mapped_values(f, (self,) + others, data_type, Bool, "map")
+
+    @overload
     def match(self, match_dict: dict[bool, _T], data_type: None = None) -> _T: ...
     @overload
     def match(self, match_dict: dict, data_type: type[_T]) -> _T: ...
-    def match(self, match_dict: dict[bool, Variable],
-              data_type: type[Variable] | None = None) -> Variable:
+    @overload
+    def match(self, match_dict: dict[bool, _C | float], data_type: None = None) -> _C: ...
+    @overload
+    def match(self, match_dict: dict, data_type: type[_C]) -> _C: ...
+    def match(self, match_dict: dict,
+              data_type: type[Variable] | type[Continuous] | None = None
+              ) -> Variable | Continuous:
         """The value `match_dict` gives for this `Bool`, selected inside the DPP.
 
         `match_dict` has exactly the keys `True` and `False`, each mapping to the variable
@@ -923,6 +954,27 @@ class Bool(Variable):
             >>> round(prob(noisy), 6)
             0.3
 
+        Inside a PP the values may be continuous variables, with numbers among them; the
+        result is then a continuous variable, the value chosen, of `data_type` or of the
+        narrowest class holding the values (`pylea.syntax.continuous.selected`):
+
+            >>> from pylea import PP, Real
+            >>> @PP
+            ... def mixture() -> Bool:
+            ...     wide = flip(0.3)
+            ...     x = wide.match({True: Real.normal(0.0, 3.0), False: Real.normal(0.0, 1.0)})
+            ...     return x > 2.0
+            >>> print(mixture)
+            @PP
+            def mixture() -> Bool:
+                wide = flip(0.3)
+                w1 = Real.normal(0, 3)
+                w2 = Real.normal(0, 1)
+                x = wide.match({False: w2, True: w1})
+                w4 = 2
+                w5 = x > w4
+                return w5
+
         Raises `ValueError` for a missing or other key, where the output type cannot be
         determined, and for a value the output type cannot hold; `TypeError` where
         `data_type` is not a `Variable` subclass or a value is a variable of another type.
@@ -933,9 +985,6 @@ class Bool(Variable):
         such selections, as a sum of amounts each contributed or not, therefore stays a
         circuit of the width of one amount.
         """
-        if data_type is not None and not _is_variable_type(data_type):
-            raise TypeError(f"match: data_type must be a subclass of Variable, such as "
-                            f"Bool; got {data_type!r}")
         others = [key for key in match_dict if not is_bool(key)]
         if others:
             raise ValueError(f"match on a Bool takes the keys True and False only; got "
@@ -945,6 +994,14 @@ class Bool(Variable):
 
         then_val = match_dict[True]
         else_val = match_dict[False]
+        if selects_continuous((then_val, else_val), data_type):
+            from pylea.syntax.continuous import selected
+            return selected(self, [else_val, then_val], ("False", "True"), data_type,
+                            "match")
+        if data_type is not None and not (isinstance(data_type, type)
+                                          and issubclass(data_type, Variable)):
+            raise TypeError(f"match: data_type must be a subclass of Variable, such as "
+                            f"Bool; got {data_type!r}")
 
         output_type = data_type
         if output_type is None:

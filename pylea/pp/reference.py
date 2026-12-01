@@ -12,6 +12,13 @@ it with `pylea.ir.reference.semantics`.  `parameters` lists the
 priors of the draws in the order `fixed` takes their values: the order in which a walk of
 the main body meets them, entering each call of a PP body where it stands.
 
+A continuous value that depends on discrete variables, a `match` of continuous values
+(`pylea.pp.ir.Select`), a `map` with discrete arguments or a term whose discrete argument
+is not a constant, is held as its value at each bit pattern of the wires it depends on,
+and each discrete step reading it becomes a table over those wires: a coin flip has a
+column per pattern.  So the oracle computes such PPs without rewriting them, at a cost
+exponential in the number of those wires.
+
     >>> from pylea.ir.prim import Prim
     >>> from pylea.pp.ir import Draw, Flip, PPBodyBuilder, PPProgram
     >>> from pylea.pp.priors import Beta
@@ -43,10 +50,31 @@ from pylea.ir.program import Program
 from pylea.ir.reference import semantics
 from pylea.ir.prim import Tag
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip,
-                         Given, Map, PPBody, PPProgram, Row, Rows, Scalar, Simplex, Term,
-                         kinds_of)
+                         Given, Map, PPBody, PPProgram, Row, Rows, Scalar, Select, Simplex,
+                         Term, kinds_of)
 from pylea.pp.priors import Dirichlet, DirichletRows, Prior
 from pylea.pp.terms import exact_value
+
+
+# The most discrete wires a continuous value of the oracle may depend on.
+_LIFTED_BITS = 16
+
+
+class _Lifted:
+    """A continuous value depending on the discrete wires `wires` of the flat body: its
+    value at each of their bit patterns, read most significant first."""
+
+    __slots__ = ("wires", "values")
+
+    def __init__(self, wires: tuple[int, ...], values: list) -> None:
+        self.wires = wires
+        self.values = values
+
+    def at(self, bits: dict[int, int]) -> Any:
+        pattern = 0
+        for w in self.wires:
+            pattern = (pattern << 1) | bits[w]
+        return self.values[pattern]
 
 
 def parameters(prog: PPProgram) -> list[Prior]:
@@ -97,6 +125,134 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
     if len(values) != count:
         raise ValueError(f"fixed: the PP has {count} draws; got {len(values)} values")
 
+    def depends(callee, wires: tuple[int, ...], args: list, kinds) -> bool:
+        """Whether the op reads or computes a continuous value that depends on discrete
+        variables."""
+        if isinstance(callee, (Prim, int, Given, Draw, Constant)):
+            return False
+        if isinstance(callee, Select) or isinstance(callee, Map) and any(
+                isinstance(k, int) for k in callee.takes):
+            return True
+        if any(isinstance(a, _Lifted) for a in args):
+            return True
+        return isinstance(callee, Term) and any(
+            isinstance(kinds[w], int) and a not in known for w, a in zip(wires, args))
+
+    def lifted(callee, args: list, arg_kinds: list) -> list[Any]:
+        """The results of an op reading values that depend on discrete wires, computed at
+        each bit pattern of those wires: a continuous result as a `_Lifted`, a discrete one
+        as a table over the wires."""
+        wires: list[int] = []
+        for a, kind in zip(args, arg_kinds):
+            if isinstance(kind, int):
+                if a not in known and a not in wires:
+                    wires.append(a)
+            elif isinstance(a, _Lifted):
+                wires.extend(w for w in a.wires if w not in wires)
+        k = len(wires)
+        if k > _LIFTED_BITS:
+            raise ValueError(f"fixed: a value depends on {k} discrete wires, more than the "
+                             f"{_LIFTED_BITS} the oracle enumerates")
+
+        def at(pattern: int) -> list[Any]:
+            bit = {w: (pattern >> (k - 1 - i)) & 1 for i, w in enumerate(wires)}
+            return [(known[a] if a in known else bit[a]) if isinstance(kind, int)
+                    else a.at(bit) if isinstance(a, _Lifted) else a
+                    for a, kind in zip(args, arg_kinds)]
+
+        def raw(a: Any, kind) -> Any:
+            if isinstance(kind, int):
+                return a
+            return a.tolist() if isinstance(a, np.ndarray) else float(a)
+
+        def table(columns: list[np.ndarray]) -> list[Any]:
+            """The outputs of the table with these columns, one per pattern."""
+            return list(builder.emit(Prim.from_matrix(np.stack(columns, axis=1)),
+                                     tuple(wires)))
+
+        def deterministic(patterns: list[int], n: int) -> list[Any]:
+            if k == 0:
+                outs = builder.emit(Prim.const(patterns[0], n), ())
+                known.update((w, (patterns[0] >> (n - 1 - i)) & 1)
+                             for i, w in enumerate(outs))
+                return list(outs)
+            columns = []
+            for q in patterns:
+                column = np.zeros(1 << n)
+                column[q] = 1.0
+                columns.append(column)
+            return table(columns)
+
+        def continuous(values: list) -> list[Any]:
+            return [values[0] if k == 0 else _Lifted(tuple(wires), values)]
+
+        per = [at(q) for q in range(1 << k)]
+        if isinstance(callee, Apply):
+            return continuous([callee.operation.evaluate(*xs) for xs in per])
+        if isinstance(callee, Component):
+            return continuous([float(xs[0][callee.index]) for xs in per])
+        if isinstance(callee, Row):
+            return continuous([np.asarray(xs[0])[callee.index] for xs in per])
+        if isinstance(callee, Select):
+            def chosen(xs: list) -> Any:
+                pattern = 0
+                for b in xs[:callee.bits]:
+                    pattern = (pattern << 1) | b
+                return xs[callee.bits + pattern]
+            return continuous([chosen(xs) for xs in per])
+        if isinstance(callee, Map):
+            results = [callee.function(*(raw(a, kind) for a, kind in zip(xs, arg_kinds)))
+                       for xs in per]
+            kind = callee.gives[0]
+            if isinstance(kind, int):
+                assert all(isinstance(r, int) for r in results)
+                return deterministic(results, len(callee.gives))  # type: ignore[arg-type]
+            return continuous([np.array(r) if isinstance(kind, Simplex) else r
+                               for r in results])
+        if isinstance(callee, Compare):
+            return deterministic([int(callee.evaluate(float(xs[0]), float(xs[1])))
+                                  for xs in per], 1)
+        if isinstance(callee, Flip):
+            columns = []
+            for xs in per:
+                p = float(xs[0])
+                if not 0.0 <= p <= 1.0:
+                    raise ValueError(f"fixed: a coin flip reads the probability {p}")
+                columns.append(np.array([1.0 - p, p]))
+            return table(columns)
+        if isinstance(callee, Categorical):
+            columns = []
+            for xs in per:
+                point = np.asarray(xs[0])
+                if callee.row_of:
+                    parents = 0
+                    for b in xs[1:]:
+                        parents = (parents << 1) | b
+                    point = point[callee.row_of[parents]]
+                column = np.zeros(1 << callee.out_bits)
+                column[list(callee.patterns)] = point
+                columns.append(column)
+            return table(columns)
+        assert isinstance(callee, Term)
+        values: list[Any] = []
+        zero: list[bool] = []
+        for xs in per:
+            value = exact_value(prog, callee, [raw(a, kind) for a, kind in zip(xs, arg_kinds)])
+            zero.append(value is None)
+            if value is None:                   # the run has weight 0 at this pattern
+                value = (tuple(1.0 / len(callee.patterns) for _ in callee.patterns)
+                         if callee.kind == "probability_mass_function"
+                         else min(callee.values))
+            values.append(np.array(value) if isinstance(value, tuple) else value)
+        if any(zero):
+            if k == 0:
+                (one,) = builder.emit(Prim.const(1, 1), ())
+                builder.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,))
+            else:
+                builder.emit(Prim.from_matrix(np.array([[0.0 if z else 1.0 for z in zero]])),
+                             tuple(wires))
+        return continuous(values)
+
     def run(i: int, env: dict[int, Any]) -> list[Any]:
         """The outputs of body `i`, given its inputs in `env`: for a discrete wire the
         wire of the flat body holding it, for a continuous one its value."""
@@ -108,8 +264,10 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
         for op in body.ops:
             args: list[Any] = [env[w] for w in op.args]
             callee = op.callee
-            if isinstance(callee, Prim):
-                results: Sequence[Any] = builder.emit(callee, args)
+            if depends(callee, op.args, args, kinds):
+                results: Sequence[Any] = lifted(callee, args, [kinds[w] for w in op.args])
+            elif isinstance(callee, Prim):
+                results = builder.emit(callee, args)
                 if callee.tag is Tag.CONST:
                     value, n = callee.params
                     known.update((w, (value >> (n - 1 - i)) & 1)

@@ -61,6 +61,19 @@ continuous variables.  The comparisons ``<``, ``<=``, ``>`` and ``>=`` give `Boo
 A division by 0, the logarithm of 0 and a `map` value its declared type cannot hold are
 not values of a PP; computing one raises `ValueError`.
 
+**A continuous value that depends on a discrete one.**  A prior takes numbers, so a draw
+never depends on a discrete variable; a value does through `match` with continuous values,
+which selects the value its selector chooses (`selected`), and through `map` with discrete
+arguments, whose function receives their values (`mapped`):
+
+    >>> @PP
+    ... def mixture() -> Bool:
+    ...     wide = flip(0.3)
+    ...     x = wide.match({True: Real.normal(0.0, 3.0), False: Real.normal(0.0, 1.0)})
+    ...     return x > 2.0
+    >>> mixture.names()["x"].__name__
+    'Real'
+
 Besides the priors above, `Real.uniform` draws from an interval, which elimination covers
 where the interval lies within ``[0, 1]``, and `Real.normal` and `Rate.lognormal` draw
 parameters that have no Gauss rule.
@@ -94,7 +107,7 @@ from collections.abc import Callable
 from typing import Any, ClassVar, Self, overload
 
 from pylea.pp.ir import (SCALAR, Apply, Categorical, Compare, Component, Constant, Draw,
-                         Flip, Map, Operation, Row, Rows, Simplex, Term, phi)
+                         Flip, Map, Operation, Row, Rows, Select, Simplex, Term, phi)
 from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, LogNormal, Normal, Uniform
 from pylea.syntax.dpp import Bool
 from pylea.syntax.traced import Traced, active_definition
@@ -484,7 +497,8 @@ class Real(Continuous):
         """The event that this variable is at least `other`."""
         return _compared(">=", self, other)
 
-    def map(self, f: Callable[..., Any], *others: Real | float, data_type: type):
+    def map(self, f: Callable[..., Any], *others: Real | Probabilities | Variable | float,
+            data_type: type):
         """`f` applied to this variable's value, and to those of `others` alongside it; see
         `mapped`."""
         return mapped(f, self, *others, data_type=data_type)
@@ -726,7 +740,8 @@ class Probabilities(Continuous):
         return _recorded(Component(index, len(elements)), (self,), Probability,
                          repr(key), 0.0, 1.0)
 
-    def map(self, f: Callable[..., Any], *others: Real | float, data_type: type):
+    def map(self, f: Callable[..., Any], *others: Real | Probabilities | Variable | float,
+            data_type: type):
         """`f` applied to this point, as a mapping from value to probability, and to the
         values of `others` alongside it; see `mapped`."""
         return mapped(f, self, *others, data_type=data_type)
@@ -999,9 +1014,11 @@ def mapped(f: Callable[..., Any], *args, data_type: type):
     """`f` applied to the values of `args`, recorded as one step of the PP, with a result of
     type `data_type`.
 
-    Each argument is a real variable, a `Probabilities` variable or a number; `f` receives
-    a float for a real argument and a mapping from element to probability for a
-    `Probabilities` one, and returns a value of `data_type`: a number for `Real`,
+    Each argument is a real variable, a `Probabilities` variable, a number or a discrete
+    variable; `f` receives a float for a real argument, a mapping from element to
+    probability for a `Probabilities` one, and the value of a discrete one (an element of
+    its `Enum`, a `bool`, a bit pattern encoding no value counting as the first value),
+    and returns a value of `data_type`: a number for `Real`,
     `Probability` or `Rate`, a mapping from element to probability, or a list in the
     order of the elements, for ``Probabilities[E]``, and a value of the type for a discrete
     type such as `pylea.syntax.dpp.Bool` or an `pylea.syntax.enum.Enum`.  `f` is called
@@ -1031,12 +1048,26 @@ def mapped(f: Callable[..., Any], *args, data_type: type):
     """
     if not callable(f):
         raise TypeError(f"map: f must be a function; got {type(f).__name__}")
-    xs = tuple(x if isinstance(x, Continuous) else _operand(x, "map") for x in args)
-    readers: list[Callable[[Any], Any]] = []
+    xs = tuple(x if isinstance(x, (Continuous, Variable)) else _operand(x, "map")
+               for x in args)
+    # Per argument, the number of wires it takes and how its values become f's argument.
+    readers: list[tuple[int, Callable[[Any], Any]]] = []
     takes: list = []
     for x in xs:
-        if isinstance(x, Real):
-            readers.append(float)
+        if isinstance(x, Variable):
+            decoded = type(x).encoding().decoded()
+            first = next(iter(decoded.values()))
+            n = type(x).nbits()
+
+            def element(bits, decoded=decoded, first=first, n=n):
+                pattern = 0
+                for bit in bits:
+                    pattern = (pattern << 1) | int(bit)
+                return decoded.get(pattern, first)
+            readers.append((n, element))
+            takes.extend((1,) * n)
+        elif isinstance(x, Real):
+            readers.append((1, lambda raw: float(raw[0])))
             takes.append(SCALAR)
         elif isinstance(x, Probabilities):
             over = type(x).over
@@ -1045,15 +1076,20 @@ def mapped(f: Callable[..., Any], *args, data_type: type):
                 raise TypeError(f"map: {type(x).__name__} is a table; map a row of it, "
                                 "t[(v_1, ..., v_k)]")
             elements = _elements_of(over)
-            readers.append(lambda v, elements=elements: dict(zip(elements, map(float, v))))
+            readers.append((1, lambda raw, elements=elements: dict(
+                zip(elements, map(float, raw[0])))))
             takes.append(Simplex(len(elements)))
         else:
-            raise TypeError(f"map: an argument must be a continuous variable or a number; "
-                            f"got {type(x).__name__}")
+            raise TypeError(f"map: an argument must be a variable or a number; got "
+                            f"{type(x).__name__}")
     name = getattr(f, "__name__", "f")
 
     def values(raw) -> list:
-        return [read(v) for read, v in zip(readers, raw)]
+        out, at = [], 0
+        for width, read in readers:
+            out.append(read(raw[at:at + width]))
+            at += width
+        return out
 
     if isinstance(data_type, type) and issubclass(data_type, Real):
         low, high = data_type._bounds
@@ -1094,6 +1130,60 @@ def mapped(f: Callable[..., Any], *args, data_type: type):
     definition = _definition("map")
     operation = _Operation(tuple(type(x) for x in xs), (discrete,), prim, name)
     return _single(definition._record(operation, xs, calls_a_definition=False))
+
+
+def selected(selector: Variable, values: list, keys: tuple[str, ...], data_type,
+             where: str):
+    """The value `selector` chooses among `values`, recorded as one step of the PP, as
+    `pylea.syntax.dpp.Bool.match` and `pylea.syntax.enum.Enum.match` write it for
+    continuous values: `values` holds one value per bit pattern of the selector's type, in
+    order, a pattern that encodes no value holding the first value, and `keys` how a
+    listing writes the patterns that encode one.
+
+    The result is of `data_type` where given, and otherwise of the class of the values:
+    for real variables and numbers the narrowest of `Probability`, `Rate` and `Real`
+    holding all of their ranges, for `Probabilities` variables their one class.  Its range
+    is the smallest interval holding the values' ranges.  Raises `TypeError` for values of
+    several classes, for a discrete value, and for a `data_type` that is not continuous;
+    `ValueError` for a value outside `data_type`.
+    """
+    if data_type is not None and not (isinstance(data_type, type)
+                                      and issubclass(data_type, Continuous)):
+        raise TypeError(f"{where}: the values are continuous, so data_type must be a "
+                        f"continuous type; got {data_type!r}")
+    if any(isinstance(v, Variable) for v in values):
+        raise TypeError(f"{where}: the values mix continuous and discrete variables")
+    def bounds(v) -> tuple[float, float]:
+        if isinstance(v, Real):
+            return v.range
+        if is_bool(v) or not isinstance(v, numbers.Real):
+            raise TypeError(f"{where}: expected a real number or a continuous variable; "
+                            f"got {type(v).__name__}")
+        return float(v), float(v)
+
+    cls: Any
+    if data_type is not None:
+        cls = data_type
+    elif all(isinstance(v, Real) or not isinstance(v, Continuous) for v in values):
+        ranges = [bounds(v) for v in values]
+        cls = _class_of(min(r[0] for r in ranges), max(r[1] for r in ranges))
+    else:
+        classes = list(dict.fromkeys(type(v) for v in values if isinstance(v, Continuous)))
+        if len(classes) > 1:
+            raise TypeError(f"{where}: the values are of several types, "
+                            f"{', '.join(c.__name__ for c in classes)}; give data_type")
+        cls = classes[0]
+    if issubclass(cls, Probabilities) and cls.over is None:
+        raise TypeError(f"{where}: Probabilities needs its Enum, as Probabilities[E]")
+    chosen = [cls._accepted(v, f"{where}: a value") for v in values]
+    reals = [v for v in chosen if isinstance(v, Real)]
+    if reals:
+        low = min(v.range[0] for v in reals)
+        high = max(v.range[1] for v in reals)
+    else:
+        low, high = 0.0, 1.0
+    prim = Select(type(selector).nbits(), cls._wire_kinds()[0], keys)
+    return _recorded(prim, (selector, *chosen), cls, "match", low, high)
 
 
 class _TermOperation:

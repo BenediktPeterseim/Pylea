@@ -219,6 +219,13 @@ class Continuous(ABC):
     __hash__ = object.__hash__
 
 
+def selects_continuous(values, data_type) -> bool:
+    """Whether a `match` with `values` and `data_type` selects among continuous values: one
+    of the values is a continuous variable, or `data_type` is a continuous type."""
+    return any(isinstance(v, Continuous) for v in values) or (
+        isinstance(data_type, type) and issubclass(data_type, Continuous))
+
+
 class Variable(ABC):
     """A random variable of some `DataType`, held as a fixed-width tuple of `Bool`s."""
 

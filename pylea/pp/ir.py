@@ -15,9 +15,14 @@ by index, or one of the continuous operations:
     Row(index, rows, size)          (t,)          -> (w,)        one row of a table
     Compare(relation)               (x, y)        -> (b,)        x < y, x <= y, x > y or
                                                                  x >= y
-    Map(function, ...)              (x, ...)      -> (y, ...)    any function, into a
+    Map(function, ...)              (x, ...)      -> (y, ...)    any function of
+                                                                 continuous and discrete
+                                                                 arguments, into a
                                                                  continuous or a discrete
                                                                  kind
+    Select(bits, kind, keys)        (s, x, ...)   -> (y,)        the value the selector's
+                                                                 bits s choose among
+                                                                 x_0, ..., x_(2**bits - 1)
     Flip()                          (p,)          -> (b,)        a coin flip of probability p
     Categorical(patterns, out_bits) (w,)          -> (b, ...)    a draw of element i with
                                                                  probability w[i]
@@ -32,7 +37,8 @@ by index, or one of the continuous operations:
 
 `Flip` and `Categorical` are the discrete primitives whose probabilities are continuous
 arguments: they turn a parameter into discrete variables.  `Compare` and a `Map` into
-discrete wires are functions from continuous values to discrete ones.  A `Term` names
+discrete wires are functions from continuous values to discrete ones; a `Map` with
+discrete arguments and a `Select` are continuous values that depend on discrete ones.  A `Term` names
 the body of its program as a call does, so `PPBody.callees` and `PPBody.with_callees`
 include it, but it is not a call: its value is the normalised semantics of that program,
 a deterministic function of the arguments, and no names enter it.  A `PPProgram` holds PP bodies
@@ -283,6 +289,29 @@ _RELATIONS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": opera
 
 
 @dataclass(frozen=True, slots=True)
+class Select:
+    """The value its selector chooses: its arguments are the selector's `bits` one-bit
+    wires, read most significant first, then one value of `kind` per bit pattern, the
+    value at position `p` being the one pattern `p` chooses.  `keys` are how a listing
+    writes the patterns that encode a value of the selector's type, in order.
+
+        >>> Select(1, SCALAR, ("False", "True")).written(["s", "x", "y"], None)
+        's.match({False: x, True: y})'
+    """
+
+    bits: int
+    kind: Kind
+    keys: tuple[str, ...]
+
+    def written(self, args: list[str], label: str | None) -> str:
+        values = args[len(args) - (1 << self.bits):]
+        selector = args[:len(args) - (1 << self.bits)]
+        shown = selector[0] if len(selector) == 1 else f"({', '.join(selector)})"
+        cases = ", ".join(f"{k}: {v}" for k, v in zip(self.keys, values))
+        return f"{shown}.match({{{cases}}})"
+
+
+@dataclass(frozen=True, slots=True)
 class Map:
     """``function`` of its arguments, of the kinds `takes`, with results of the kinds
     `gives`.  `function` takes a float for a real argument and a tuple of floats for a
@@ -447,10 +476,10 @@ class Given:
                 f"{len(self.records)} distinct)")
 
 
-type Continuous = (Draw | Constant | Apply | Component | Row | Compare | Map | Flip
-                   | Categorical | Term | Given)
-_CONTINUOUS = (Draw, Constant, Apply, Component, Row, Compare, Map, Flip, Categorical, Term,
-               Given)
+type Continuous = (Draw | Constant | Apply | Component | Row | Compare | Map | Select
+                   | Flip | Categorical | Term | Given)
+_CONTINUOUS = (Draw, Constant, Apply, Component, Row, Compare, Map, Select, Flip,
+               Categorical, Term, Given)
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,6 +568,8 @@ def signature(callee: Prim | int | Continuous,
             return (SCALAR, SCALAR), (1,)
         case Map(_, takes, gives, _):
             return takes, gives
+        case Select(bits, kind, _):
+            return (1,) * bits + (kind,) * (1 << bits), (kind,)
         case Flip():
             return (SCALAR,), (1,)
         case Categorical(patterns, out_bits, row_of, rows):

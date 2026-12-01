@@ -51,7 +51,7 @@ from pylea.syntax.dpp import Bool
 from pylea.syntax.encoding import Encoding, BitEncoded
 from pylea.syntax.variable import (
     Continuous, Variable, as_variable, reads_as, require_definition, require_variable_type,
-    _prefixed,
+    selects_continuous, _prefixed,
 )
 from typing import TYPE_CHECKING
 
@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from pylea.syntax.dpp import Primitive
 
 _T = TypeVar('_T', bound=Variable)
+_C = TypeVar('_C', bound=Continuous)
 
 # The most bits, inputs and output together, of a table that `map`, `cpt` or a constant
 # `match` builds densely: ``2**20`` float64 entries are 8 MiB.
@@ -316,6 +317,54 @@ def _deterministic_table(input_types, output_patterns: np.ndarray,
 def _table_fits(in_bits: int, out_bits: int) -> bool:
     """Whether a table over `in_bits` input and `out_bits` output bits may be built."""
     return in_bits + out_bits <= _TABLE_BITS
+
+
+
+def _mapped_values(f, inputs: tuple, data_type, own_type: type[Variable], where: str):
+    """`map` of `pylea.syntax.dpp.Bool` and `Enum`: `f` applied to the values of
+    `inputs`, of type `data_type`, or `own_type` where that is `None`.  A table over the
+    inputs where every input and the result are discrete; inside a PP, where one of them
+    is continuous or a number, one step of the PP (`pylea.syntax.continuous.mapped`)."""
+    from pylea.syntax.dpp import Primitive
+
+    if any(not isinstance(x, Variable) for x in inputs) or (
+            isinstance(data_type, type) and issubclass(data_type, Continuous)):
+        from pylea.syntax.continuous import mapped
+        return mapped(f, *inputs, data_type=data_type if data_type is not None else own_type)
+    if data_type is not None:
+        require_variable_type(data_type, f"{where}: data_type")
+    output_type: type[Variable] = data_type if data_type is not None else own_type
+
+    input_types = tuple(type(x) for x in inputs)
+    total_in = sum(t.nbits() for t in input_types)
+    out_bits = output_type.nbits()
+    if not _table_fits(total_in, out_bits):
+        raise ValueError(
+            f"{where}: the inputs and the output span {total_in} + {out_bits} bits, so its "
+            f"table would have 2**{total_in + out_bits} entries, more than the "
+            f"2**{_TABLE_BITS} a table may have.")
+
+    def pattern_of(value) -> int:
+        try:
+            return output_type._pattern(output_type.encoding()(value))
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"{where}: f returned {value!r}, which {output_type.__name__} cannot "
+                "hold.") from None
+
+    values = [list(t.encoding().decoded().values()) for t in input_types]
+    patterns = np.fromiter(
+        (pattern_of(f(*arguments)) for arguments in itertools.product(*values)),
+        dtype=np.int64)
+    written = getattr(f, "__name__", None)
+    made = Primitive(
+        input_types=input_types,
+        output_types=(output_type,),
+        name=f"_MAP_{output_type.__name__}_",
+        prim=_Prim.from_matrix(_deterministic_table(input_types, patterns, out_bits)),
+        label=None if written in (None, "<lambda>") else written,
+    )
+    return made(*inputs)  # type: ignore[return-value]
 
 
 class EnumMeta(ABCMeta):
@@ -573,11 +622,14 @@ class Enum(Variable, metaclass=EnumMeta):
         return cpt_prior_of(cls, parent_types, concentration, allowed)
 
     @overload
-    def map(self, f, *others: Enum, data_type: None = None) -> Self: ...
+    def map(self, f, *others: Variable | Continuous | float,
+            data_type: None = None) -> Self: ...
     @overload
-    def map(self, f, *others: Enum, data_type: type[_T]) -> _T: ...
-    def map(self, f, *others: Enum,
-            data_type: type[Variable] | None = None) -> Variable:
+    def map(self, f, *others: Variable | Continuous | float, data_type: type[_T]) -> _T: ...
+    @overload
+    def map(self, f, *others: Variable | Continuous | float, data_type: type[_C]) -> _C: ...
+    def map(self, f, *others: Variable | Continuous | float,
+            data_type: type[Variable] | type[Continuous] | None = None):
         """`f` applied to this variable, and to `others` alongside it, inside the DPP.
 
         `f` is an ordinary Python function of one value per variable, called once per
@@ -605,60 +657,43 @@ class Enum(Variable, metaclass=EnumMeta):
             >>> probability_mass_function(raised)[6]
             0.5
 
-        The call is recorded as one table over all the inputs.  Every input must be an
-        `Enum`, and the inputs and the output together may span at most 20 bits;
-        `TypeError` and `ValueError` say otherwise.  A bit pattern of an input that encodes
-        no element is mapped as the first element, which `Enum.match` also does.  Must be
-        called inside an active DPP definition.
+        The call is recorded as one table over all the inputs.  Every input must be a
+        discrete variable, and the inputs and the output together may span at most 20
+        bits; `TypeError` and `ValueError` say otherwise.  A bit pattern of an input that
+        encodes no value is mapped as its first value, which `Enum.match` also does.  Must
+        be called inside an active definition.
+
+        Inside a PP, `others` may also be continuous variables or numbers and `data_type`
+        a continuous type; the call is then one step of the PP
+        (`pylea.syntax.continuous.mapped`), and its result depends on this variable:
+
+            >>> from pylea import PP, Real
+            >>> class Size(Enum):
+            ...     elements = ["small", "large"]
+            >>> def scaled(size, v):
+            ...     return v if size == "small" else 2 * v
+            >>> @PP
+            ... def exceeds() -> Bool:
+            ...     size = Size.uniform()
+            ...     u = Real.uniform(0.0, 1.0)
+            ...     x = size.map(scaled, u, data_type=Real)
+            ...     return x > 1.5
+            >>> exceeds.names()["x"].__name__
+            'Real'
         """
-        from pylea.syntax.dpp import Primitive
-
-        inputs: tuple[Enum, ...] = (self,) + others
-        for i, x in enumerate(inputs):
-            if not isinstance(x, Enum):
-                raise TypeError(
-                    f"map: every input must be an Enum variable; input {i} is a "
-                    f"{type(x).__name__}.")
-        if data_type is not None:
-            require_variable_type(data_type, "map: data_type")
-        output_type: type[Variable] = data_type if data_type is not None else type(self)
-
-        input_types = tuple(type(x) for x in inputs)
-        total_in = sum(t.nbits() for t in input_types)
-        out_bits = output_type.nbits()
-        if not _table_fits(total_in, out_bits):
-            raise ValueError(
-                f"map: the inputs and the output span {total_in} + {out_bits} bits, so its "
-                f"table would have 2**{total_in + out_bits} entries, more than the "
-                f"2**{_TABLE_BITS} a table may have.")
-
-        def pattern_of(value) -> int:
-            try:
-                return output_type._pattern(output_type.encoding()(value))
-            except (TypeError, ValueError):
-                raise ValueError(
-                    f"map: f returned {value!r}, which {output_type.__name__} cannot "
-                    "hold.") from None
-
-        values = [t.elements for t in input_types]
-        patterns = np.fromiter(
-            (pattern_of(f(*arguments)) for arguments in itertools.product(*values)),
-            dtype=np.int64)
-        written = getattr(f, "__name__", None)
-        made = Primitive(
-            input_types=input_types,
-            output_types=(output_type,),
-            name=f"_MAP_{output_type.__name__}_",
-            prim=_Prim.from_matrix(_deterministic_table(input_types, patterns, out_bits)),
-            label=None if written in (None, "<lambda>") else written,
-        )
-        return made(*inputs)  # type: ignore[return-value]
+        return _mapped_values(f, (self,) + others, data_type, type(self), "map")
 
     @overload
     def match(self, match_dict: dict[Any, _T], data_type: None = None) -> _T: ...
     @overload
     def match(self, match_dict: dict, data_type: type[_T]) -> _T: ...
-    def match(self, match_dict: dict, data_type: type[Variable] | None = None) -> Variable:
+    @overload
+    def match(self, match_dict: dict[Any, _C | float], data_type: None = None) -> _C: ...
+    @overload
+    def match(self, match_dict: dict, data_type: type[_C]) -> _C: ...
+    def match(self, match_dict: dict,
+              data_type: type[Variable] | type[Continuous] | None = None
+              ) -> Variable | Continuous:
         """The value `match_dict` gives for this variable, selected inside the DPP.
 
         `match_dict` has one key for every element of this type, mapping it to a variable
@@ -713,9 +748,17 @@ class Enum(Variable, metaclass=EnumMeta):
         if absent:
             raise ValueError(f"{where}: no value for {_listed(absent)}; give one for every "
                              f"element of {t.__name__}")
+        if selects_continuous(chosen, data_type):
+            # One value per bit pattern, a pattern encoding no element choosing the first.
+            from pylea.syntax.continuous import selected
+            per_pattern = [chosen[i] for i in range(len(elements))]
+            per_pattern += [chosen[0]] * ((1 << t.nbits()) - len(elements))
+            return selected(self, per_pattern, tuple(repr(e) for e in elements), data_type,
+                            where)
 
         if data_type is not None:
             require_variable_type(data_type, f"{where}: data_type")
+            assert issubclass(data_type, Variable)
             output_type: type[Variable] = data_type
         else:
             found = list(dict.fromkeys(type(v) for v in chosen if isinstance(v, Variable)))

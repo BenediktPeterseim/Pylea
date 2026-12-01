@@ -77,8 +77,8 @@ from pylea.ir.program import Program, discardable, intern
 from pylea.pp import gauss
 from pylea.pp.partial import READ, UNREAD, DppTables, Facts, facts
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Given,
-                         Map, Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term,
-                         kinds_of)
+                         Map, Operation, PPBody, PPProgram, Row, Scalar, Select, Simplex,
+                         Term, kinds_of)
 from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, Uniform
 
 
@@ -731,6 +731,9 @@ class _Eliminator:
                 else:
                     instance.constants[j] = (int(callee.evaluate(float(a), float(b))), 1)
                     bits[op.outs[0]] = instance.constants[j][0]
+            elif isinstance(callee, Select) or isinstance(callee, Map) and any(
+                    isinstance(k, int) for k in callee.takes):
+                self._discrete_dependence(index, j)
             elif isinstance(callee, Map):
                 args = [values[w] for w in op.args]
                 raws = [_raw(v) for v in args if v is not None]
@@ -934,6 +937,17 @@ class _Eliminator:
                                     chosen)
             records.append((inner, c))
         instance.given[j] = records
+
+    def _discrete_dependence(self, body: int, j: int) -> None:
+        """`ExactInferenceInfeasible`, or in the batched evaluation
+        `pylea.pp.fragment.BatchedEvaluationInfeasible`, for the step at `j` of `body`, a
+        continuous value computed from a discrete variable: a `match` of continuous values
+        or a `map` with a discrete argument."""
+        message = (f"{self.describe(body, j)} is a continuous value computed from a discrete "
+                   "variable, which neither elimination nor the batched evaluation computes")
+        if self.sampling:
+            raise BatchedEvaluationInfeasible(message)
+        raise ExactInferenceInfeasible(f"elimination of parameters: {message}")
 
     def _drawn(self, draw: Draw, body: int, j: int, instance: _Instance) -> Value:
         where = self.describe(body, j)
