@@ -22,15 +22,26 @@ def one_of(x: Bool) -> Bool:
     return x | flip(0.1)
 
 
-def test_a_continuous_value_computed_from_a_coin_flip_is_outside_naming_it():
+def test_a_continuous_value_computed_from_a_coin_flip_of_a_parameter_is_outside_naming_it():
     @PP
     def computed() -> Bool:
-        return flip(prob(one_of, flip(0.5)))
+        return flip(prob(one_of, flip(Probability.beta(1, 1))))
 
     with pytest.raises(BatchedEvaluationInfeasible,
-                       match=r"one_of at step 2 of 'computed' has a discrete argument that "
+                       match=r"one_of at step 3 of 'computed' has a discrete argument that "
                              r"the PP computes"):
         analysis(computed.program(), computed._describe)
+
+
+def test_a_term_reading_a_variable_drawn_with_numbers_is_computed_per_sample():
+    # The coin flip of 0.3 is drawn per sample, before the parameters; the term is 1 where
+    # it is true and 0.1 where it is false.
+    @PP
+    def computed() -> Bool:
+        return flip(prob(one_of, flip(0.3)))
+
+    estimate = prob(computed, method="batched", rel_err=0.02, seed=0)
+    assert estimate.low <= 0.3 + 0.7 * 0.1 <= estimate.high
 
 
 def test_a_term_whose_program_draws_an_uncovered_parameter_is_outside_naming_it():

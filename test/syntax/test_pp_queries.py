@@ -250,7 +250,7 @@ def test_a_pp_outside_the_fragment_raises_naming_the_step():
 
     @PP
     def computed() -> Bool:
-        return flip(prob(one_of, flip(0.5)))
+        return flip(prob(one_of, flip(Probability.beta(1, 1))))
 
     with pytest.raises(BatchedEvaluationInfeasible, match="has a discrete argument that the "
                                                           "PP computes"):

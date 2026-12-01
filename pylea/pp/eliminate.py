@@ -503,7 +503,8 @@ class _Instance:
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "rows", "reading",
                  "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
                  "known", "contexts", "facts", "call_contexts", "moved", "absorbed",
-                 "accounted", "weighty", "count", "given", "choice_of", "choice_factors")
+                 "accounted", "weighty", "count", "given", "choice_of", "choice_factors",
+                 "shared", "sampled_choices")
 
     def __init__(self, body: int):
         self.body = body
@@ -561,6 +562,11 @@ class _Instance:
         # The factors of cones rule 2 absorbed per pattern of the choosing wires they
         # read: the wires and the logarithm of the factor at each pattern.
         self.choice_factors: list[tuple[tuple[int, ...], list[float]]] = []
+        # Whether calls with a discrete interface share this analysis.
+        self.shared = False
+        # For the batched evaluation: the draws of choosing variables drawn per sample from
+        # their posterior, which become data tables over the sample index.
+        self.sampled_choices: set[int] = set()
 
 
 class _Eliminator:
@@ -623,6 +629,7 @@ class _Eliminator:
         instance.known = known
         instance.contexts = contexts
         instance.count = 1 if closed else count
+        instance.shared = closed
         if not closed and choices:
             instance.choice_of = {w: c for w, c in zip(body.inputs, choices) if c is not None}
         for j, op in enumerate(body.ops):
@@ -816,7 +823,9 @@ class _Eliminator:
         program = self.program.bodies[term.body]
         kinds = kinds_of(self.program.bodies[body])
         for w in args:
-            if isinstance(kinds[w], int) and w not in bits:
+            # A choosing variable is drawn per sample before the parameters, so a term may
+            # read it as it reads them.
+            if isinstance(kinds[w], int) and w not in bits and w not in instance.choice_of:
                 raise BatchedEvaluationInfeasible(
                     f"{self.describe(body, j)} has a discrete argument that the PP computes, "
                     "so its value is a continuous variable computed from a discrete one, "
@@ -1038,8 +1047,7 @@ class _Eliminator:
             if c in instance.moved:
                 continue
             if cone.choices:
-                if not self.sampling:
-                    self._absorb_by_choice(instance, body, cone)
+                self._absorb_by_choice(instance, body, cone)
                 continue
             for p in cone.producers:
                 if p < 0 or p in instance.absorbed:
@@ -1522,7 +1530,7 @@ class _Lowering:
             return False
         found = self._reads_index.get(id(instance))
         if found is None:
-            found = bool(instance.data or instance.terms) or any(
+            found = bool(instance.data or instance.terms or instance.sampled_choices) or any(
                 self.reads_index(inner) for inner in instance.calls.values()) or any(
                 inner is not None and self.reads_index(inner)
                 for records in instance.given.values() for inner, _ in records)
@@ -1599,7 +1607,15 @@ class _Lowering:
             if j in instance.removed:
                 continue
             callee = op.callee
-            if isinstance(callee, Prim):
+            if j in instance.sampled_choices:
+                # A choosing variable drawn per sample from its posterior.
+                assert site is not None
+                site.slots[j] = len(self.slots)
+                self.slots.append((site, j))
+                outs = builder.emit(Prim.data_table(site.slots[j], self.index_bits,
+                                                    len(op.outs), discardable=True), sample)
+                wires.update(zip(op.outs, outs))
+            elif isinstance(callee, Prim):
                 outs = builder.emit(callee, tuple(read(j, w) for w in op.args))
                 wires.update(zip(op.outs, outs))
             elif isinstance(callee, int) and isinstance(program.bodies[callee], Body):
@@ -1716,6 +1732,13 @@ class _Lowering:
             if inner is not None and len(inner.removed) == len(target.ops):
                 if self.factors:
                     _emit_factor(builder, count * math.fsum(inner.log_factors))
+                    # Its cones' factors over choices, on the caller's wires of its inputs.
+                    free = iter(op.args)
+                    caller = {w: read(j, next(free)) for w, v in zip(target.inputs, inputs)
+                              if v is None}
+                    for chosen, logs in inner.choice_factors:
+                        _emit_choice_factor(builder, [count * x for x in logs],
+                                            tuple(caller[w] for w in chosen))
                 if inner.zero:
                     (one,) = builder.emit(Prim.const(1, 1), ())
                     builder.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,))

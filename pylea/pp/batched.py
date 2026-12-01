@@ -54,8 +54,8 @@ from pylea.eval.interp import evaluate_by_column, evaluate_certified
 from pylea.ir.body import Body, BodyBuilder
 from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program, discardable, intern
-from pylea.pp.eliminate import (Linear, Opaque, Param, Point, Poly, Table, _Eliminator,
-                                _Instance,
+from pylea.pp.eliminate import (Choice, Linear, Opaque, Param, Point, Poly, Table,
+                                _Eliminator, _Instance, _beta_log_moment,
                                 _Lowering, _Site, _number_of)
 from pylea.pp.fragment import BatchedEvaluationInfeasible, analysis
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip,
@@ -207,6 +207,102 @@ def _prepare(eliminator: _Eliminator, top: _Instance, sampled: Sequence[int]) ->
     _ruled(eliminator, top)
 
 
+class _Choices:
+    """The choosing variables whose values the updates of rule 2 depend on, which the
+    batched evaluation draws per sample from their exact posterior given the observations
+    rule 2 absorbed: their prior times every factor over them, of the cones absorbed for
+    each of their values and of the parameters so updated.  The parameters are then drawn
+    from their priors updated for each sample's values, and the factors, which the
+    distribution of the choices holds, are left out.  A choosing variable's draw becomes a
+    data table over the sample index (`pylea.pp.eliminate._Instance.sampled_choices`).
+
+    Raises `BatchedEvaluationInfeasible` where a choosing variable is drawn in a call that
+    several calls share, or where they span more than ``2**20`` patterns together."""
+
+    def __init__(self, eliminator: _Eliminator, top: _Instance) -> None:
+        factors: list[tuple[list[Choice], np.ndarray]] = []
+        for instance in eliminator._instances(top):
+            for wires, logs in instance.choice_factors:
+                factors.append(([instance.choice_of[w] for w in wires],
+                                instance.count * np.asarray(logs, dtype=float)))
+        for p in eliminator.params:
+            if p.conditional:
+                factors.append((list(p.choices), _choice_logs(p)))
+        used = {c for choices, _ in factors for c in choices}
+        for instance in eliminator._instances(top):
+            body = eliminator.program.bodies[instance.body]
+            for j in instance.terms:
+                used.update(instance.choice_of[w] for w in body.ops[j].args  # type: ignore[union-attr]
+                            if w in instance.choice_of)
+        # The variables: each draw of choosing variables, its bits in order.
+        variables: dict[tuple[int, int], tuple[_Instance, int, list[Choice]]] = {}
+        for choice in used:
+            origin = choice.instance
+            if origin.shared and origin is not top:
+                raise BatchedEvaluationInfeasible(
+                    "a variable choosing between structures is drawn in a call that several "
+                    "calls share; the batched evaluation draws it per sample in one call")
+            body = eliminator.program.bodies[origin.body]
+            j = next(k for k, op in enumerate(body.ops) if choice.wire in op.outs)  # type: ignore[union-attr]
+            if (id(origin), j) not in variables:
+                outs = body.ops[j].outs  # type: ignore[union-attr]
+                variables[(id(origin), j)] = (origin, j, [origin.choice_of[w] for w in outs])
+        self.bits: list[Choice] = [c for _, _, cs in variables.values() for c in cs]
+        if len(self.bits) > 20:
+            raise BatchedEvaluationInfeasible(
+                f"the variables choosing between structures span {len(self.bits)} bits, "
+                "more than the 20 whose patterns the batched evaluation draws from")
+        n = len(self.bits)
+        joint = np.arange(1 << n)
+        position = {c: n - 1 - i for i, c in enumerate(self.bits)}
+        log_posterior = np.zeros(1 << n)
+        for origin, j, cs in variables.values():
+            body = eliminator.program.bodies[origin.body]
+            prim = body.ops[j].callee  # type: ignore[union-attr]
+            assert isinstance(prim, Prim)
+            column = np.asarray(prim.matrix, dtype=float)[:, 0]
+            pattern = np.zeros(1 << n, dtype=np.int64)
+            for c in cs:
+                pattern = (pattern << 1) | ((joint >> position[c]) & 1)
+            with np.errstate(divide="ignore"):
+                log_posterior += np.log(column[pattern])
+            origin.sampled_choices.add(j)
+        for choices, logs in factors:
+            pattern = np.zeros(1 << n, dtype=np.int64)
+            for c in choices:
+                pattern = (pattern << 1) | ((joint >> position[c]) & 1)
+            log_posterior += logs[pattern]
+        top_log = log_posterior.max() if n else 0.0
+        if n and top_log == -math.inf:
+            raise ZeroDivisionError("the records have probability 0 under every structure")
+        weights = np.exp(log_posterior - top_log)
+        self._probabilities = weights / weights.sum()
+        self._position = position
+
+    def drawn(self, rng: np.random.Generator, n: int) -> dict[Choice, np.ndarray]:
+        """The bit of each choosing variable at each of `n` samples, drawn from their
+        posterior."""
+        if not self.bits:
+            return {}
+        joint = rng.choice(self._probabilities.size, size=n, p=self._probabilities)
+        return {c: (joint >> self._position[c]) & 1 for c in self.bits}
+
+
+def _choice_logs(p: Param) -> np.ndarray:
+    """The logarithm of the factor of the updates of `p` at each pattern of its choices."""
+    a, b = p.prior
+    n = len(p.choices)
+    logs = np.zeros(1 << n)
+    for pattern in range(1 << n):
+        bits = {c: (pattern >> (n - 1 - i)) & 1 for i, c in enumerate(p.choices)}
+        true, false = p.observed_true, p.observed_false
+        for assignment, t, f in p.conditional:
+            if all(bits[c] == v for c, v in assignment.items()):
+                true, false = true + t, false + f
+        logs[pattern] = _beta_log_moment(a, b, true, false) if true or false else 0.0
+    return logs
+
+
 def _log_mass_bound(program: Program) -> float:
     """`Batched.log_mass_bound` of `program`."""
     from pylea.ir.program import reachable
@@ -249,22 +345,34 @@ class _Lowered:
         self.top = top
         self.index_bits = index_bits
         self.N = 1 << index_bits
-        # The constant factors of rule 2 cancel in every answer, which is normalised.
+        # The choosing variables rule 2 updated parameters for, drawn per sample.
+        self.choices = _Choices(eliminator, top)
+        # The constant factors of rule 2 cancel in every answer, which is normalised, and
+        # its factors over choosing variables are in the distribution they are drawn from.
         lowering = self._lowering = _Lowering(eliminator, index_bits, factors=False)
         self.site = _Site(top) if lowering.reads_index(top) else None
         body, _ = lowering.lower(top, [], self.site)
         table = list(lowering.table)
         lowered = table[body]
-        # The main body: the sample index, then the constant inputs a term's program has.
+        # The main body: the sample index, then the inputs a term's program has: constants,
+        # and a choosing variable's bits, drawn per sample, as data tables of their own.
         builder = BodyBuilder(table)
-        index = tuple(builder.fresh(1) for _ in range(index_bits if self.site else 0))
-        args = list(index)
         main = eliminator.program.bodies[top.body]
         kinds = kinds_of(main)
-        for w, bit in zip(main.inputs, known or ()):
+        per_sample = [i for i, (w, bit) in enumerate(zip(main.inputs, known or ()))
+                      if isinstance(kinds[w], int) and bit is None]
+        self.reads = self.site is not None or bool(per_sample)
+        index = tuple(builder.fresh(1) for _ in range(index_bits if self.reads else 0))
+        args = list(index) if self.site is not None else []
+        # The slot of the data table of each input given per sample, by its position.
+        self.input_slots = {i: len(lowering.slots) + i for i in per_sample}
+        for i, (w, bit) in enumerate(zip(main.inputs, known or ())):
             if isinstance(kinds[w], int):
-                assert bit is not None
-                args.extend(builder.emit(Prim.const(bit, 1), ()))
+                if bit is None:
+                    args.extend(builder.emit(Prim.data_table(self.input_slots[i], index_bits,
+                                                             1, discardable=True), index))
+                else:
+                    args.extend(builder.emit(Prim.const(bit, 1), ()))
         outputs = builder.emit(body, tuple(args))
         assert len(outputs) == len(lowered.outputs)
         table.append(builder.finish(index, outputs))
@@ -285,6 +393,7 @@ class _Lowered:
         ``"argument"`` given by `arguments`."""
         matrices: dict[int, np.ndarray] = {}
         self._draws: list[Numeric | None] = []
+        self._choice_bits = self.choices.drawn(rng, self.N)
         top = self.top
         body = self.e.program.bodies[top.body]
         inputs: dict[int, Numeric | None] = {}
@@ -292,6 +401,8 @@ class _Lowered:
             if isinstance(v, Opaque) and len(v.params) == 1 and v.params[0] in arguments:
                 inputs[w] = arguments[v.params[0]]
         outputs = self._run(top, self.site, inputs, rng, matrices)
+        for i, slot in self.input_slots.items():
+            matrices[slot] = _one_hot(np.asarray(arguments[("input", i)], dtype=np.int64), 1)  # type: ignore[index]
         return matrices, [outputs.get(w) for w in body.outputs]
 
     def evaluate(self, rng: np.random.Generator, arguments: dict[Param, Numeric]) -> Part:
@@ -301,7 +412,7 @@ class _Lowered:
         plans, root = self._plans(matrices)
         result = evaluate_certified(plans, root)
         table = result.array
-        if self.site is None:
+        if not self.reads:
             table = np.repeat(table, self.N, axis=1)
         return Part(table, result.log_scale, outputs, self._draws)
 
@@ -315,7 +426,7 @@ class _Lowered:
         totals = array.sum(axis=0)
         if totals.min() <= _COMMON_SCALE_RANGE * totals.max():
             array, _ = evaluate_by_column(plans, root)
-        if self.site is None:
+        if not self.reads:
             array = np.repeat(array, self.N, axis=1)
         return array
 
@@ -418,6 +529,13 @@ class _Lowered:
             if isinstance(callee, Given):
                 self._records(instance, site, j, callee, args, rng, matrices)
                 continue
+            if j in instance.sampled_choices:
+                assert site is not None
+                pattern = np.zeros(self.N, dtype=np.int64)
+                for w in op.outs:
+                    pattern = (pattern << 1) | self._choice_bits[instance.choice_of[w]]
+                matrices[site.slots[j]] = _one_hot(pattern, len(op.outs))
+                continue
             if any(w in values for w in op.outs) and not (
                     j in instance.data or j in instance.terms):
                 continue                        # a constant, from the analysis
@@ -482,7 +600,7 @@ class _Lowered:
         sampled or computed per sample."""
         found = self._numeric.get(id(instance))
         if found is None:
-            found = bool(instance.data or instance.terms) or any(
+            found = bool(instance.data or instance.terms or instance.sampled_choices) or any(
                 p.sampled for params in instance.draws.values() for p in params) or any(
                 self.numeric(inner) for inner in instance.calls.values()) or any(
                 inner is not None and self.numeric(inner)
@@ -520,7 +638,7 @@ class _Lowered:
         """The values per sample of a draw from `prior`, as rule 2 updated it."""
         if isinstance(prior, (Beta, Uniform)):
             (p,) = params
-            v, c = _beta(p, rng, self.N)
+            v, c = _beta(p, rng, self.N, self._choice_bits)
             if isinstance(prior, Beta):
                 return Real(v, c)
             span = prior.high - prior.low
@@ -555,7 +673,7 @@ class _Lowered:
         rest = np.ones(self.N)
         for k, element in enumerate(support):
             if k < len(sticks):
-                v, c = _beta(sticks[k], rng, self.N)
+                v, c = _beta(sticks[k], rng, self.N, self._choice_bits)
                 out[:, element] = rest * v
                 rest = rest * c
             else:
@@ -570,12 +688,15 @@ class _Lowered:
         sub_top = instance.terms[j][2]
         lowered = self._term_program(site, j)
         program = self.e.program.bodies[term.body]
-        arguments: dict[Param, Numeric] = {}
-        for w, a in zip(program.inputs, args):
+        arguments: dict = {}
+        wires = self.e.program.bodies[instance.body].ops[j].args  # type: ignore[union-attr]
+        for i, (w, a, outer) in enumerate(zip(program.inputs, args, wires)):
             v = sub_top.values.get(w)
             if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
                 assert a is not None
                 arguments[v.params[0]] = a
+            elif outer in instance.choice_of and sub_top.known[i] is None:
+                arguments[("input", i)] = self._choice_bits[instance.choice_of[outer]]
         table = lowered.by_column(rng, arguments)
         values, zero = term.normalised(table)
         weight = np.where(zero, 0.0, 1.0)
@@ -632,14 +753,40 @@ def _constant(v, n: int) -> Numeric | None:
     return Real(np.full(n, x), np.full(n, float(1 - number)))
 
 
-def _beta(p: Param, rng: np.random.Generator, n: int) -> tuple[np.ndarray, np.ndarray]:
+def _beta(p: Param, rng: np.random.Generator, n: int,
+          choice_bits: dict[Choice, np.ndarray] | None = None
+          ) -> tuple[np.ndarray, np.ndarray]:
     """`n` draws of the Beta parameter `p` from its prior as rule 2 updated it, and their
     complements, each to relative precision: ``X / (X + Y)`` and ``Y / (X + Y)`` for Gamma
-    draws `X` and `Y`, in logarithms, so that a small shape does not underflow."""
+    draws `X` and `Y`, in logarithms, so that a small shape does not underflow.  Where its
+    updates depend on choosing variables, each sample's are those of its pattern of them,
+    `choice_bits`."""
     a, b = p.prior
-    a, b = a + p.observed_true, b + p.observed_false
-    log_x, log_y = _log_gamma(a, rng, n), _log_gamma(b, rng, n)
+    if not p.conditional:
+        a, b = a + p.observed_true, b + p.observed_false
+        log_x, log_y = _log_gamma(a, rng, n), _log_gamma(b, rng, n)
+        return _expit(log_x - log_y), _expit(log_y - log_x)
+    assert choice_bits is not None
+    true = np.full(n, a + p.observed_true)
+    false = np.full(n, b + p.observed_false)
+    for assignment, t, f in p.conditional:
+        match = np.ones(n, dtype=bool)
+        for choice, bit in assignment.items():
+            match &= choice_bits[choice] == bit
+        true += t * match
+        false += f * match
+    log_x, log_y = _log_gammas(true, rng), _log_gammas(false, rng)
     return _expit(log_x - log_y), _expit(log_y - log_x)
+
+
+def _log_gammas(shapes: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """The logarithm of a draw from ``Gamma(shape, 1)`` for each of `shapes`, as
+    `_log_gamma` draws them."""
+    small = shapes < 1
+    logs = np.log(rng.standard_gamma(np.where(small, shapes + 1, shapes)))
+    if small.any():
+        logs = logs + np.where(small, np.log(rng.random(shapes.size)) / shapes, 0.0)
+    return logs
 
 
 def _log_gamma(shape: float, rng: np.random.Generator, n: int) -> np.ndarray:

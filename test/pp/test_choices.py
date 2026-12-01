@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 from scipy.special import betaln
 
-from pylea import PP, Bool, Enum, Probabilities, Probability, flip, prob, probability_mass_function
+from pylea import (PP, Bool, Enum, Probabilities, Probability, distribution, flip, prob,
+                   probability_mass_function)
 
 # R's datasets::Titanic (R. J. M. Dawson, 1995): the people aboard by class, sex, age and
 # survival.
@@ -164,3 +165,36 @@ def test_a_choice_not_available_where_the_parameter_is_drawn_leaves_rule_three()
     second = 0.7 * np.exp(betaln(3, 2) - betaln(1, 1))
     assert prob(elsewhere, method="exact") == pytest.approx(first / (first + second),
                                                               rel=1e-12)
+
+
+def test_engine_two_draws_choosing_variables_from_their_exact_posterior():
+    # A fiftieth of each count, so that every structure keeps some posterior probability.
+    small = {name: list(values) for name, values in TITANIC.items()}
+    small["n"] = [n // 50 for n in small["n"]]
+    records = survival.given(small, count="n")
+
+    @PP
+    def woman() -> Probability:
+        s = Parents.uniform()
+        t = _tables()
+        records(s, t)
+        return prob(survival, "3rd", "Female", "Adult", s, t)  # pyright: ignore[reportReturnType]
+
+    counts = COUNTS // 50
+    logs, cells = [], []
+    for kept in [(0, 1, 2), (1, 2), (0, 1)]:
+        dropped = tuple(i for i in range(3) if i not in kept)
+        rows = counts.sum(axis=dropped) if dropped else counts
+        logs.append(sum(betaln(1 + y, 1 + n) - betaln(1, 1) for n, y in rows.reshape(-1, 2)))
+        cells.append(rows[tuple((2, 1, 1)[i] for i in kept)])
+    posterior = np.exp(np.array(logs) - max(logs))
+    posterior /= posterior.sum()
+
+    def mixture(x: float) -> float:
+        from scipy.stats import beta
+        return float(sum(w * beta(1 + y, 1 + n).cdf(x) for w, (n, y) in zip(posterior, cells)))
+
+    found = distribution(woman, abs_err=0.02, seed=0)
+    for x in (0.3, 0.45, 0.6, 0.75):
+        estimate = found.cdf(x)
+        assert estimate.low <= mixture(x) <= estimate.high
