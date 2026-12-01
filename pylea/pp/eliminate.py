@@ -220,10 +220,29 @@ class Opaque:
 type Value = Poly | Linear | Point | Table | Opaque
 
 
-def _sticks_read(v: Point | Table) -> list[Param]:
+def _sticks_read(v: Point | Table, rows: list[int] | None = None) -> list[Param]:
     """The stick parameters a categorical draw reading `v` reads: those of the point, or
-    of every row of the table."""
-    return list(v.sticks) if isinstance(v, Point) else v.sticks()
+    of the rows `rows` of the table, every row where `rows` is `None`."""
+    if isinstance(v, Point):
+        return list(v.sticks)
+    if rows is None:
+        return v.sticks()
+    return [p for r in rows for p in v.points[r].sticks]
+
+
+def _rows_chosen(callee: Categorical, known: tuple[int | None, ...]) -> list[int]:
+    """The row of the table that each pattern of the parents' bits not known chooses,
+    with the known bits `known` (`None` where not known), in the order of the patterns."""
+    unknown = [i for i, b in enumerate(known) if b is None]
+    n = len(known)
+    base = sum(b << (n - 1 - i) for i, b in enumerate(known) if b is not None)
+    rows = []
+    for assignment in range(1 << len(unknown)):
+        pattern = base
+        for k, i in enumerate(unknown):
+            pattern |= ((assignment >> (len(unknown) - 1 - k)) & 1) << (n - 1 - i)
+        rows.append(callee.row_of[pattern])
+    return rows
 
 
 def _constant_point(value) -> Point | Table:
@@ -446,7 +465,7 @@ class _Instance:
     wire, the parameters of each draw, the form of each coin flip, the point of each
     categorical draw, and the ops rule 2 removes."""
 
-    __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "rows",
+    __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "rows", "reading",
                  "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
                  "known", "contexts", "facts", "call_contexts", "moved", "absorbed",
                  "accounted", "weighty")
@@ -458,8 +477,10 @@ class _Instance:
         self.flips: dict[int, Poly] = {}
         self.forms: dict[int, Form] = {}
         self.categoricals: dict[int, Point | Table] = {}
-        # The row each categorical draw from a table reads where its parents are known.
+        # The row each categorical draw from a table reads where its parents are known,
+        # and the bits known of the parents of one that reads several rows.
         self.rows: dict[int, int] = {}
+        self.reading: dict[int, tuple[int | None, ...]] = {}
         # The bit pattern and width of each comparison and map into discrete wires whose
         # arguments are constants.
         self.constants: dict[int, tuple[int, int]] = {}
@@ -653,12 +674,13 @@ class _Eliminator:
             elif isinstance(callee, Categorical):
                 point = values[op.args[0]]
                 if callee.row_of:
-                    parents = [seen(j, w) for w in op.args[1:]]
-                    if all(b is not None for b in parents):
-                        pattern = 0
-                        for b in parents:
-                            pattern = (pattern << 1) | int(b)  # type: ignore[arg-type]
-                        instance.rows[j] = callee.row_of[pattern]
+                    # The rows the parents' known bits leave; one is the row it reads.
+                    known_bits = tuple(seen(j, w) for w in op.args[1:])
+                    chosen = set(_rows_chosen(callee, known_bits))
+                    if len(chosen) == 1:
+                        instance.rows[j] = chosen.pop()
+                    else:
+                        instance.reading[j] = known_bits
                 if isinstance(point, Opaque):
                     self._opaque_reader(point, index, j, instance)
                 elif isinstance(point, Table) and j in instance.rows:
@@ -1082,13 +1104,22 @@ class _Eliminator:
                     p.degree += d
             for j, point in instance.categoricals.items():
                 if j not in instance.removed:
-                    for p in _sticks_read(point):
+                    for p in _sticks_read(point, self._rows_of(instance, j)):
                         p.degree += 1
         for p in self.params:
             if p.kind == "gamma" and p.degree > _MAX_GAMMA_DEGREE:
                 self._refuse([p], (
                     f"elimination of parameters: the rate {p.where} is read by coin flips "
                     f"of total degree {p.degree}; at most {_MAX_GAMMA_DEGREE} is computed"))
+
+    def _rows_of(self, instance: _Instance, j: int) -> list[int] | None:
+        """The rows the draw from a table at `j` reads, or `None` for a draw from a
+        point."""
+        known = instance.reading.get(j)
+        if known is None:
+            return None
+        op = self.program.bodies[instance.body].ops[j]  # type: ignore[union-attr]
+        return sorted(set(_rows_chosen(op.callee, known)))  # type: ignore[arg-type]
 
     def _refuse(self, params, message: str) -> None:
         """Nothing, having marked `params` as sampled, in the batched evaluation;
@@ -1119,7 +1150,7 @@ class _Eliminator:
                         self._sample(poly.params())
                         instance.data[j] = instance.flips.pop(j)
                 for j, point in list(instance.categoricals.items()):
-                    read = _sticks_read(point)
+                    read = _sticks_read(point, self._rows_of(instance, j))
                     if j not in instance.removed and any(p.sampled for p in read):
                         self._sample(read)
                         instance.data[j] = instance.categoricals.pop(j)
@@ -1357,8 +1388,9 @@ class _Lowering:
             elif isinstance(callee, Categorical):
                 point = instance.categoricals[j]
                 if isinstance(point, Table):
-                    outs = self._from_table(builder, callee, point,
-                                            tuple(read(j, w) for w in op.args[1:]), index)
+                    known = instance.reading[j]
+                    outs = self._from_table(builder, callee, point, known, tuple(
+                        read(j, w) for w, b in zip(op.args[1:], known) if b is None), index)
                 else:
                     outs = self._categorical(builder, callee, point, index)
                 wires.update(zip(op.outs, outs))
@@ -1455,18 +1487,19 @@ class _Lowering:
         return out
 
     def _from_table(self, builder: BodyBuilder, callee: Categorical, table: Table,
-                    parents: tuple[int, ...],
+                    known: tuple[int | None, ...], parents: tuple[int, ...],
                     index: dict[Param, tuple[int, ...]]) -> tuple[int, ...]:
-        """The wires of a draw from the row of `table` that the bits `parents` choose.
-        The rows whose sticks have one point each form one table over the parents; each
-        other row is drawn as `_categorical` draws it, and the parents choose among the
-        draws by a tree of selections, as `pylea.syntax.enum.Enum.match` chooses."""
+        """The wires of a draw from the row of `table` that the parents' bits choose: the
+        bits `known`, and the wires `parents` of the others.  The rows whose sticks have one
+        point each form one table over those wires; each other row is drawn as
+        `_categorical` draws it, and the wires choose among the draws by a tree of
+        selections, as `pylea.syntax.enum.Enum.match` chooses."""
         size = len(callee.patterns)
         plain = Categorical(callee.patterns, callee.out_bits)
-        wide = {r for r, point in enumerate(table.points)
-                if any(p.index_bits for p in point.sticks)}
-        means = np.zeros((1 << callee.out_bits, len(callee.row_of)))
-        for q, r in enumerate(callee.row_of):
+        rows = _rows_chosen(callee, known)
+        wide = {r for r in rows if any(p.index_bits for p in table.points[r].sticks)}
+        means = np.zeros((1 << callee.out_bits, len(rows)))
+        for q, r in enumerate(rows):
             if r not in wide:
                 means[list(callee.patterns), q] = self._mean(table.points[r], size)
             else:
@@ -1476,7 +1509,7 @@ class _Lowering:
         from_means = builder.emit(Prim.from_matrix(means), parents)
         drawn = {r: self._categorical(builder, plain, table.points[r], index)
                  for r in sorted(wide)}
-        leaves = [drawn[r] if r in wide else from_means for r in callee.row_of]
+        leaves = [drawn[r] if r in wide else from_means for r in rows]
 
         def chosen(bits: tuple[int, ...], leaves: list) -> tuple[int, ...]:
             if not bits:

@@ -724,3 +724,23 @@ def test_a_cone_reading_a_result_of_another_cone_joins_it():
     found = probability_mass_function(next_vote, method="exact")
     for element, p in expected.items():
         assert found[element] == pytest.approx(p, rel=1e-13)
+
+
+class Coin(Enum):
+    elements = ("heads", "tails")
+
+
+def test_a_cpt_whose_parents_are_partly_known_reads_the_rows_they_leave():
+    @PP
+    def three() -> Bool:
+        table = Bool.cpt_prior([Tri, Coin], 1)
+        return Bool.all(Bool.cpt(table)("a", Coin.uniform()) for _ in range(3))
+
+    # The rows ("a", heads) and ("a", tails) are read three times between them, the
+    # others not at all: sum over n heads of C(3, n) / 8 / ((n + 1) (4 - n)) = 3 / 16.
+    assert prob(three, method="exact") == pytest.approx(3 / 16, rel=1e-14)
+    eliminator = _Eliminator(three.program(), three._describe)
+    top, _ = eliminator.analyse(three.program().root, [])
+    eliminator.decide(top)
+    eliminator.forms(top)
+    assert [p.degree for p in eliminator.params] == [3, 3, 0, 0, 0, 0]
