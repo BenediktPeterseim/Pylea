@@ -739,12 +739,14 @@ class EqualWeightBand:
     def __init__(self, budget: Budget):
         self.budget = budget
         self.samples: list[np.ndarray] = []
+        self.n = 0
         self.j = 0
         self._sorted: np.ndarray | None = None
 
     def add(self, values: np.ndarray) -> None:
         """One accumulation step of the samples `values`."""
         self.samples.append(np.asarray(values, dtype=float))
+        self.n += self.samples[-1].size
         self.j += 1
         self._sorted = None
 
@@ -759,7 +761,7 @@ class EqualWeightBand:
     @property
     def half_width(self) -> float:
         """The half width of the band at the current step."""
-        return dkw_half_width(self.sorted.size, self.budget.delta_at(self.j)) if self.j else 1.0
+        return dkw_half_width(self.n, self.budget.delta_at(self.j)) if self.j else 1.0
 
     def at(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The empirical distribution function at `t` and the band's two ends there."""

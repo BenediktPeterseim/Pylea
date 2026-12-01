@@ -173,7 +173,8 @@ def test_do_sets_a_term_to_a_number():
         return flip(q)
 
     assert math.isclose(prob(named.do(q=0.25)), 0.25)
-    with pytest.raises(ExactInferenceInfeasible, match="through a prob term"):
+    with pytest.raises(ExactInferenceInfeasible, match="is a term whose arguments are not "
+                                                       "numbers and whose program observes"):
         prob(named, method="exact")
 
 
@@ -188,3 +189,21 @@ def test_a_term_is_a_function_of_its_arguments_and_conditions_where_its_program_
 
     assert plain.is_deterministic and plain.is_discardable
     assert conditioned.is_deterministic and not conditioned.is_discardable
+
+
+def test_a_term_at_numbers_whose_program_elimination_refuses_names_the_term():
+    from pylea import Phi, Real
+
+    @PP
+    def probit(x: Probability) -> Bool:
+        return flip(Phi(Real.normal(0, 1))) | flip(x)
+
+    @PP
+    def outer() -> Bool:
+        return flip(prob(probit, 0.5))
+
+    with pytest.raises(ExactInferenceInfeasible,
+                       match=r"probit at step 2 of 'outer' is a term at numbers whose program "
+                             r"elimination refuses: .* reads Real.normal\(0, 1\) at step 1 of "
+                             r"'probit'"):
+        prob(outer, method="exact")

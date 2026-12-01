@@ -7,7 +7,12 @@ values ``v_o`` in ``[0, 1]``, is a quotient of two means of values in ``[0, 1]``
 ``x_i = sum_o v_o T_i(o)`` and of ``w_i``.  Each mean is certified by the empirical
 Bernstein bound of `pylea.sample.certify`, each part of samples one step of its
 anytime-valid sequence, and the quotient by `pylea.sample.certify.ratio_interval`, the
-failure budget split between the two.  Where the PP observes nothing, every ``w_i`` is 1,
+failure budget split between the two.  Where observations weigh a sample by more than 1,
+as a soft observation may, every mass is divided first by a bound of a sample's total mass
+known before sampling, which leaves the quotient as it is.  A PP whose total probability
+is known to be 0 raises `ZeroDivisionError`; one whose total is 0 without that being known
+is out of reach of sampling, which then runs until `max_time`, as the sampling engine of
+DPPs does.  Where the PP observes nothing, every ``w_i`` is 1,
 and the numerator alone is certified with the whole budget.  `batched_scalar` answers
 `prob` and `expectation`, `batched_table` answers `probability_mass_function`.
 
@@ -54,6 +59,14 @@ GAUSS_COST_FACTOR = 2.0
 # The PPs prepared so far, each with its parts' preparation, so that a repeated query
 # compiles once.
 _PREPARED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _refuse_zero_total(batched: Batched, pp: PP, what: str) -> None:
+    """Nothing, unless the total probability of `pp` is known to be 0: then
+    `ZeroDivisionError`, as for a DPP, since its normalised semantics is undefined."""
+    if batched.zero_total:
+        raise ZeroDivisionError(f"{what}: {pp.name()!r} has total probability 0, so its "
+                                "normalised semantics is undefined")
 
 
 def prepared(pp: PP) -> Batched:
@@ -110,10 +123,12 @@ def _streams(batched: Batched, confidence: float, entries: int
 
 
 def _masses(batched: Batched, rng: np.random.Generator, forbidden, what: str):
-    """One part, and its tables: the masses per output pattern and sample, on their true
-    scale."""
+    """One part, and its tables: the masses per output pattern and sample divided by the
+    bound of a sample's total mass known before sampling
+    (`pylea.pp.batched.Batched.log_mass_bound`), so values in ``[0, 1]`` on one scale for
+    every part; a quotient of their means is that of the masses."""
     part = batched.part(rng)
-    table = np.minimum(part.table * math.exp(part.log_scale), 1.0)
+    table = np.minimum(part.table * math.exp(part.log_scale - batched.log_mass_bound), 1.0)
     if forbidden is not None and (table[np.asarray(forbidden) > 0] > 0).any():
         raise ValueError(f"{what} is undefined: probability lies on bit patterns that "
                          "encode no value of the output.")
@@ -129,6 +144,7 @@ def _certified_mean(pp: PP, numerator, *, rel_err: float, confidence: float,
     one, or `max_time` seconds have passed."""
     started = time.perf_counter()
     batched = prepared(pp)
+    _refuse_zero_total(batched, pp, what)
     rng = np.random.default_rng(seed)
     _, (stream,), total = _streams(batched, confidence, 1)
     a, b = affine
@@ -216,6 +232,7 @@ def batched_table(pp: PP, *, rel_err: float, confidence: float, floor: float | N
 
     started = time.perf_counter()
     batched = prepared(pp)
+    _refuse_zero_total(batched, pp, what)
     rng = np.random.default_rng(seed)
     floor = resolved_floor(rel_err, floor, pp.output_types())
     entries = 1 << sum(t.nbits() for t in pp.output_types())

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from pylea import (DPP, PP, Bool, Enum, Phi, Probabilities, Probability, Rate, Real, exp,
-                   expectation, flip, maximum, minimum, observe, prob)
+                   expectation, flip, maximum, minimum, observe, prob)  # noqa: F401
 from pylea.pp.batched import Batched, Real as PerSample
 from pylea.pp.reference import semantics_at
 
@@ -238,3 +238,58 @@ def test_the_part_size_keeps_every_tensor_within_kappa():
     plans, _ = compiled
     assert max(plan.peak_entries() for plan in plans.values()) <= 2 ** 9
     assert part.table.shape == (4, 2 ** 7)
+
+
+# -- found by the review of phase 3 -----------------------------------------------------------
+
+def test_a_sample_outside_the_range_of_float64_is_refused_naming_the_draw():
+    from pylea import log
+    from pylea.pp.fragment import BatchedEvaluationInfeasible
+
+    @PP
+    def tiny() -> Bool:
+        t = Probability.beta(0.01, 1)
+        return log(t) <= -50
+
+    with pytest.raises(BatchedEvaluationInfeasible,
+                       match=r"Probability.beta\(0.01, 1\) at step 1 of 'tiny': a sample "
+                             r"lies outside the range of float64"):
+        Batched(tiny.program(), tiny._describe, 12).part(np.random.default_rng(0))
+
+
+@PP
+def closed() -> Bool:
+    return flip(Probability.beta(2, 2))
+
+
+@PP
+def with_a_call(x: Probability) -> Bool:
+    return flip(x) & closed()
+
+
+@PP
+def holding_a_term() -> Bool:
+    return flip(prob(with_a_call, Phi(Real.normal(0, 1))))     # 1/4
+
+
+def test_a_call_holding_a_term_whose_program_calls_a_pp_can_be_called_twice():
+    @PP
+    def twice() -> Bool:
+        return holding_a_term() & holding_a_term()             # independent: 1/16
+
+    for f, exact in ((holding_a_term, 0.25), (twice, 1 / 16)):
+        p = prob(f, rel_err=0.03, seed=0)
+        assert p.low <= exact <= p.high
+
+
+def test_parameters_of_terms_inside_terms_get_their_gauss_rules():
+    @PP
+    def outer(p: Probability) -> Bool:
+        return flip(prob(with_a_call, p))                      # p / 2
+
+    @PP
+    def nested() -> Bool:
+        return flip(prob(outer, Phi(Real.normal(0, 1))))       # 1/4
+
+    p = prob(nested, rel_err=0.03, seed=0)
+    assert p.low <= 0.25 <= p.high

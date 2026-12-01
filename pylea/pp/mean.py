@@ -124,6 +124,15 @@ def called(program: PPProgram, j: int) -> PPProgram:
     return PPProgram(tuple(bodies), program.root)
 
 
+def _without_outputs(program: PPProgram) -> PPProgram:
+    """`program` with its main body returning nothing."""
+    body = program.main
+    assert isinstance(body, PPBody)
+    bodies = list(program.bodies)
+    bodies[program.root] = PPBody(body.kinds, body.inputs, (), body.ops)
+    return PPProgram(tuple(bodies), program.root)
+
+
 def exact_mean(program: PPProgram, describe: Callable[[int, int], str],
                distribution_of: Callable[[PPProgram, int], np.ndarray]) -> float | None:
     """The mean of the one continuous output of `program`, a PP without inputs, computed
@@ -131,12 +140,21 @@ def exact_mean(program: PPProgram, describe: Callable[[int, int], str],
     ``distribution_of(program, bits)`` gives the normalised distribution over the output
     patterns of a PP program with `bits` one-bit outputs, raising
     `pylea.compile.lower.ExactInferenceInfeasible` where elimination or the exact engine
-    refuses it."""
+    refuses it, and `ZeroDivisionError` where its total probability is 0, which
+    `exact_mean` passes on."""
     root = program.main
     found = affine_in_terms(program, root.outputs[0])
     if found is None:
         return None
     c0, terms = found
+    if not terms:
+        # A number, where the PP has positive total probability; otherwise undefined, and
+        # `ZeroDivisionError` as for a DPP.
+        try:
+            distribution_of(_without_outputs(program), 0)
+        except ExactInferenceInfeasible:
+            return None
+        return c0
     mean = c0
     for c, j, component in terms:
         term = root.ops[j].callee

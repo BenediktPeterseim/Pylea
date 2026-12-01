@@ -286,3 +286,53 @@ def test_engine_two_intervals_contain_the_exact_value_at_the_stated_rate():
     held = sum(prob(compared, rel_err=0.05, seed=seed).low <= exact
                <= prob(compared, rel_err=0.05, seed=seed).high for seed in range(40))
     assert held >= 38
+
+
+# -- found by the review of phase 3 -----------------------------------------------------------
+
+def test_a_term_that_weighs_its_run_is_refused_by_elimination_and_kept_by_engine_two():
+    @PP
+    def below_half(x: Probability) -> Bool:
+        observe(x <= 0.5)
+        return flip(0.5)
+
+    @PP
+    def unused() -> Bool:
+        t = Probability.beta(1, 1)
+        prob(below_half, t)                 # weight 0 where t > 0.5; nothing reads it
+        return flip(t)
+
+    with pytest.raises(ExactInferenceInfeasible, match="whose program observes something"):
+        prob(unused, method="exact")
+    p = prob(unused, rel_err=0.02, seed=0)                     # E[t | t <= 0.5] = 1/4
+    assert p.engine == "batched" and p.low <= 0.25 <= p.high
+
+
+def test_observations_weighing_a_sample_above_one_keep_their_weights():
+    from pylea import Real
+
+    @PP
+    def soft() -> Bool:
+        z = Real.normal(0, 1)
+        observe(z <= 0, if_true=5.0, if_false=2.0)
+        return z <= 0
+
+    p = prob(soft, rel_err=0.02, seed=0)                       # 5 / 7
+    assert p.low <= 5 / 7 <= p.high
+
+
+def test_a_pp_known_to_have_total_probability_zero_raises():
+    from pylea import Real
+
+    @PP
+    def zero_program(x: Probability) -> Bool:
+        observe(x <= 0.5)
+        return flip(0.5)
+
+    @PP
+    def zero_total() -> Bool:
+        prob(zero_program, 0.7)             # a program of total probability 0
+        return Real.normal(0, 1) <= 0
+
+    with pytest.raises(ZeroDivisionError, match="has total probability 0"):
+        prob(zero_total)

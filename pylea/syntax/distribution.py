@@ -245,6 +245,9 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
     output = outputs[0]
     started = time.perf_counter()
     batched = prepared(fixed)
+    if batched.zero_total:
+        raise ZeroDivisionError(f"distribution: {f.name()!r} has total probability 0, so the "
+                                "distribution of its output is undefined")
     rng = np.random.default_rng(contract.seed)
     ledger = Certificate(contract.confidence)
     over = getattr(output, "over", None)
@@ -255,7 +258,8 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
     met = False
     while True:
         part = batched.part(rng)
-        weights = np.minimum(part.table.sum(axis=0) * math.exp(part.log_scale), 1.0)
+        weights = np.minimum(part.table.sum(axis=0) * math.exp(
+            part.log_scale - batched.log_mass_bound), 1.0)
         (y,) = part.outputs
         if elements is None:
             assert isinstance(y, PerSample)

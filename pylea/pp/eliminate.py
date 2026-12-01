@@ -408,8 +408,7 @@ class _Instance:
     categorical draw, and the ops rule 2 removes."""
 
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "removed",
-                 "calls", "log_factors", "lowered", "constants", "zero", "data", "terms",
-                 "known")
+                 "calls", "log_factors", "constants", "zero", "data", "terms", "known")
 
     def __init__(self, body: int):
         self.body = body
@@ -436,9 +435,6 @@ class _Instance:
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
         self.log_factors: list[float] = []
-        # The index of its DPP body, once lowered: kept for a call with a discrete
-        # interface, which every call of its body shares.
-        self.lowered: tuple[int, list[Param]] | None = None
 
 
 class _Eliminator:
@@ -589,7 +585,14 @@ class _Eliminator:
         if key not in self._terms:
             from pylea.pp.terms import exact_value
 
-            self._terms[key] = exact_value(self.program, term, raws)
+            try:
+                self._terms[key] = exact_value(self.program, term, raws, self.describe)
+            except ExactInferenceInfeasible as refused:
+                message = (f"{self.describe(body, j)} is a term at numbers whose program "
+                           f"elimination refuses: {refused}")
+                if self.sampling:
+                    raise BatchedEvaluationInfeasible(message) from None
+                raise ExactInferenceInfeasible(message) from None
         value = self._terms[key]
         if value is None:
             instance.zero = True
@@ -611,6 +614,14 @@ class _Eliminator:
         read = [values[w] for w in args if values.get(w) is not None]
         opaque = Opaque(f"a {term.kind} term", read)
         if not self.sampling:
+            from pylea.pp.mean import observes_nothing
+
+            if not observes_nothing(self.program, term.body):
+                raise ExactInferenceInfeasible(
+                    f"elimination of parameters: {self.describe(body, j)} is a term whose "
+                    "arguments are not numbers and whose program observes something, so "
+                    "that its total probability, which weighs the run, depends on them; "
+                    "elimination does not compute it")
             return opaque
         program = self.program.bodies[term.body]
         kinds = kinds_of(self.program.bodies[body])
@@ -1077,6 +1088,9 @@ class _Lowering:
         self.index_bits = index_bits
         self.slots: list[tuple[_Site, int]] = []
         self._reads_index: dict[int, bool] = {}
+        # The body each call with a discrete interface was lowered to, kept per lowering,
+        # since one analysis can be lowered into several tables, as a term's program is.
+        self._lowered: dict[_Instance, tuple[int, list[Param]]] = {}
 
     def reads_index(self, instance: _Instance) -> bool:
         """Whether the lowering of `instance` reads the sample index: it has a data op or a
@@ -1096,8 +1110,9 @@ class _Lowering:
         parameters `incoming`, and the parameters its index outputs carry.  A call with a
         discrete interface is lowered once for every call of its body, unless it reads the
         sample index; `site` is then the site of this call, which the lowering fills."""
-        if instance.lowered is not None:
-            return instance.lowered
+        found = self._lowered.get(instance)
+        if found is not None:
+            return found
         program = self.e.program
         body = program.bodies[instance.body]
         assert isinstance(body, PPBody)
@@ -1188,7 +1203,7 @@ class _Lowering:
         self.table.append(builder.finish(inputs, outputs))
         result = len(self.table) - 1, outgoing
         if all(isinstance(kinds[w], int) for w in body.inputs + body.outputs) and not sample:
-            instance.lowered = result
+            self._lowered[instance] = result
         return result
 
     @staticmethod

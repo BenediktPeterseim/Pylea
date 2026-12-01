@@ -51,9 +51,11 @@ def at_arguments(prog: PPProgram, term: Term, args: Sequence) -> PPProgram:
     return PPProgram(tuple(bodies), len(bodies) - 1)
 
 
-def exact_table(prog: PPProgram) -> np.ndarray:
+def exact_table(prog: PPProgram, describe=None) -> np.ndarray:
     """The semantics of `prog`, a PP without inputs, as a column over its output patterns,
     up to a positive factor: its parameters eliminated, then the exact engine of DPPs.
+    `describe` says what a message of elimination calls a step, as for
+    `pylea.pp.eliminate.eliminated_program`.
 
     Raises what elimination and the exact engine raise for a program they refuse.
     """
@@ -62,18 +64,33 @@ def exact_table(prog: PPProgram) -> np.ndarray:
     from pylea.pp.eliminate import eliminated_program
     from pylea.syntax.compiled import DEFAULT_KAPPA
 
-    compiled = plan_compilation(eliminated_program(prog), kappa=DEFAULT_KAPPA, simplify=True)
+    program = eliminated_program(prog) if describe is None else eliminated_program(
+        prog, describe)
+    compiled = plan_compilation(program, kappa=DEFAULT_KAPPA, simplify=True)
     return evaluate_certified(compiled.plans, compiled.root).array
 
 
-def exact_value(prog: PPProgram, term: Term, args: Sequence
+def exact_value(prog: PPProgram, term: Term, args: Sequence, describe=None
                 ) -> float | tuple[float, ...] | None:
     """The value of `term` at `args`, whose bodies are those of `prog`: a float, or a tuple
     of floats for a probability mass function; `None` where the program's total
-    probability at `args` is 0, which leaves the value undefined."""
-    values, zero = term.normalised(exact_table(at_arguments(prog, term, args)))
+    probability at `args` is 0, which leaves the value undefined.  `describe` says what a
+    message calls a step of a body of `prog`."""
+    values, zero = term.normalised(exact_table(at_arguments(prog, term, args),
+                                               _described(describe, len(prog.bodies))))
     if zero[0]:
         return None
     if term.kind == "probability_mass_function":
         return tuple(float(v) for v in values[:, 0])
     return float(values[0])
+
+
+def _described(describe, size: int):
+    """`describe` for the bodies of a program of `size` bodies, the body `at_arguments`
+    adds called by what it does; `None` for `None`."""
+    if describe is None:
+        return None
+
+    def described(body: int, j: int) -> str:
+        return describe(body, j) if body < size else "the arguments of the term"
+    return described

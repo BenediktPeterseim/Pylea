@@ -500,9 +500,10 @@ def _of_a_pp(pp, contract: Contract, what: str, of_the_dpp, batched):
             try:
                 return batched()
             except BatchedEvaluationInfeasible as outside:
+                reasons = str(refused) if str(outside) == str(refused) else (
+                    f"{refused}; and {outside}")
                 raise BatchedEvaluationInfeasible(
-                    f"{what}: no engine computes {pp.name()!r}: {refused}; and {outside}"
-                ) from None
+                    f"{what}: no engine computes {pp.name()!r}: {reasons}") from None
         if contract.method == "smc":
             raise ExactInferenceInfeasible(
                 f"{what}: method='smc' samples the DPP elimination makes of a PP, and {refused}; "

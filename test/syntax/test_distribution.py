@@ -165,3 +165,14 @@ def test_the_weighted_band_holds_the_bioassay_reference():
     for u, reference in ((0.025, -0.276), (0.5, -0.112), (0.975, 0.103)):
         q = d.quantile(u)
         assert q.low <= reference <= q.high
+
+
+def test_the_mean_of_a_constant_output_of_a_pp_of_total_probability_zero_raises():
+    @PP
+    def impossible() -> Real:
+        a = flip(0.5)
+        observe(a & ~a)
+        return Real.const(5.0)
+
+    with pytest.raises(ZeroDivisionError):
+        expectation(impossible, method="exact")

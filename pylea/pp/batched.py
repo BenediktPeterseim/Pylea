@@ -56,7 +56,7 @@ from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program, discardable, intern
 from pylea.pp.eliminate import (Linear, Opaque, Param, Point, Poly, _Eliminator, _Instance,
                                 _Lowering, _Site, _number_of)
-from pylea.pp.fragment import analysis
+from pylea.pp.fragment import BatchedEvaluationInfeasible, analysis
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
                          Operation, PPBody, PPProgram, Scalar, Simplex, Term, kinds_of)
 from pylea.pp.priors import Beta, Dirichlet, Gamma, LogNormal, Normal, Uniform
@@ -122,14 +122,16 @@ class Batched:
         self._program = _Lowered(eliminator, top, index_bits, None, kappa)
         self.eliminator = eliminator
         self.index_bits = index_bits
+        self._log_mass_bound: float | None = None
 
     @classmethod
     def sized(cls, program: PPProgram, describe: Callable[[int, int], str],
               sampled: Sequence[int] = (), kappa: int | None = None,
               seconds: float = PART_SECONDS) -> Batched:
         """`program` prepared in parts whose evaluation takes about `seconds`, as predicted
-        (`pylea.compile.cost.predicted_ms`) from the plan of a probe of ``2**4`` samples,
-        its cost taken to grow with the number of samples: of ``2**PART_BITS_MIN`` to
+        (`pylea.compile.cost.predicted_ms_from_cost`) from the plans of a probe of ``2**4``
+        samples, those of the programs of its terms included, their cost taken to grow with
+        the number of samples: of ``2**PART_BITS_MIN`` to
         ``2**PART_BITS_MAX`` samples, and no more than the result and the data tables of a
         part, the tensors that slicing cannot split, allow within ``2**kappa`` entries.
         The size depends on the program alone, not on the machine's load, so that a seeded
@@ -145,14 +147,31 @@ class Batched:
             if isinstance(prim := op.callee, Prim) and prim.tag is Tag.DATA])
         ceiling = max(PART_BITS_MIN, min(PART_BITS_MAX, kappa - widest))
         if lowered.site is None:
-            return cls(program, describe, PART_BITS_MIN, sampled, kappa)
-        plans, _ = lowered.placeholder_plans()
-        cost = contraction_cost(plans)
+            return cls(program, describe, ceiling, sampled, kappa)    # parts cost nothing
+        cost = lowered.predicted_cost()
         bits = PART_BITS_MIN
         while bits < ceiling and predicted_ms_from_cost(
                 cost * 2.0 ** (bits + 1 - _PROBE_BITS)) <= 1000.0 * seconds:
             bits += 1
         return cls(program, describe, bits, sampled, kappa)
+
+    @property
+    def log_mass_bound(self) -> float:
+        """The logarithm of a bound, known before any sample is drawn, of the total mass of
+        a sample, the product over the program's ops of the largest column sum of each:
+        summing out the ops from the last to the first multiplies by no more.  A `DATA`
+        table's columns sum to at most 1 in every part."""
+        if self._log_mass_bound is None:
+            self._log_mass_bound = _log_mass_bound(self._program.structure)
+        return self._log_mass_bound
+
+    @property
+    def zero_total(self) -> bool:
+        """Whether the total probability of the PP is known to be 0: a term at numbers has
+        a program of total probability 0, or an op's every column sums to 0, which every
+        run passes through."""
+        return self.log_mass_bound == -math.inf or any(
+            instance.zero for instance in self.eliminator._instances(self._program.top))
 
     @property
     def equal_weights(self) -> bool:
@@ -178,10 +197,34 @@ def _prepare(eliminator: _Eliminator, top: _Instance, sampled: Sequence[int]) ->
     if chosen:
         eliminator._sample(chosen)
         eliminator.classify(top, [])
+    _ruled(eliminator, top)
+
+
+def _log_mass_bound(program: Program) -> float:
+    """`Batched.log_mass_bound` of `program`."""
+    from pylea.ir.program import reachable
+
+    bound: dict[int, float] = {}
+    for i in reachable(program):                    # callees first
+        total = 0.0
+        for op in program.bodies[i].ops:
+            callee = op.callee
+            if isinstance(callee, int):
+                total += bound[callee]
+            elif callee.tag is not Tag.DATA:
+                largest = float(np.asarray(callee.matrix).sum(axis=0).max())
+                total += math.log(largest) if largest > 0 else -math.inf
+        bound[i] = total
+    return bound[program.root]
+
+
+def _ruled(eliminator: _Eliminator, top: _Instance) -> None:
+    """Nothing, having given every parameter of `eliminator` that is not sampled its Gauss
+    rule, and likewise in the programs of its terms computed per sample, at every depth."""
     eliminator.rules()
     for instance in eliminator._instances(top):
-        for _term, sub, _top in instance.terms.values():
-            sub.rules()
+        for _term, sub, sub_top in instance.terms.values():
+            _ruled(sub, sub_top)
 
 
 class _Lowered:
@@ -296,6 +339,27 @@ class _Lowered:
         """The plans, compiled with the placeholder matrices."""
         return self._plans(self.placeholder_matrices())
 
+    def predicted_cost(self) -> float:
+        """The contraction cost of one part (`pylea.compile.cost.contraction_cost`): that of
+        the program and those of the programs of its terms computed per sample, which a
+        part contracts too."""
+        plans, _ = self.placeholder_plans()
+        cost = float(contraction_cost(plans))
+        for site, j in self.slots:
+            if j in site.instance.terms:
+                cost += self._term_program(site, j).predicted_cost()
+        return cost
+
+    def _term_program(self, site: _Site, j: int) -> _Lowered:
+        """The program of the term at op `j` of `site`, lowered once and kept."""
+        key = (id(site), j)
+        lowered = self.terms.get(key)
+        if lowered is None:
+            _term, sub, sub_top = site.instance.terms[j]
+            lowered = self.terms[key] = _Lowered(sub, sub_top, self.index_bits,
+                                                 sub_top.known, self.kappa)
+        return lowered
+
     def _plans(self, matrices: dict[int, np.ndarray]) -> tuple[dict, int]:
         """The plans of the program with its `DATA` tables holding `matrices`: compiled for
         the first part, simplification included, and for every later part the same plans
@@ -390,7 +454,22 @@ class _Lowered:
         as rule 2 updated them; `None` where they have Gauss rules."""
         if not all(p.sampled for p in params):
             return None
-        prior = draw.prior
+        drawn = self._sampled(draw.prior, params, rng)
+        values = [drawn.value] if isinstance(drawn, Real) else [drawn]
+        if isinstance(drawn, Real) and drawn.complement is not None:
+            values.append(drawn.complement)
+        positive = not isinstance(draw.prior, (Normal, Uniform))
+        for v in values:
+            if not np.isfinite(v).all() or (positive and (v == 0).any()):
+                raise BatchedEvaluationInfeasible(
+                    f"{params[0].where}: a sample lies outside the range of float64, in which "
+                    "the batched evaluation holds the values of each sample; the prior "
+                    "puts probability on values below 1e-308 or above 1e308")
+        return drawn
+
+    def _sampled(self, prior, params: tuple[Param, ...], rng: np.random.Generator
+                 ) -> Numeric:
+        """The values per sample of a draw from `prior`, as rule 2 updated it."""
         if isinstance(prior, (Beta, Uniform)):
             (p,) = params
             v, c = _beta(p, rng, self.N)
@@ -422,12 +501,9 @@ class _Lowered:
               rng: np.random.Generator) -> tuple[Numeric, np.ndarray]:
         """The value per sample of the term at op `j`, and the weight its run has: 0 where
         the term's program has total probability 0."""
-        term, sub, sub_top = instance.terms[j][:3]
-        key = (id(site), j)
-        lowered = self.terms.get(key)
-        if lowered is None:
-            lowered = self.terms[key] = _Lowered(sub, sub_top, self.index_bits,
-                                                 sub_top.known, self.kappa)
+        term = instance.terms[j][0]
+        sub_top = instance.terms[j][2]
+        lowered = self._term_program(site, j)
         program = self.e.program.bodies[term.body]
         arguments: dict[Param, Numeric] = {}
         for w, a in zip(program.inputs, args):
@@ -435,13 +511,16 @@ class _Lowered:
             if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
                 assert a is not None
                 arguments[v.params[0]] = a
-        values, zero = term.normalised(lowered.by_column(rng, arguments))
+        table = lowered.by_column(rng, arguments)
+        values, zero = term.normalised(table)
         weight = np.where(zero, 0.0, 1.0)
         if term.kind == "probability_mass_function":
             return np.asarray(values).T, weight
         values = np.asarray(values)
         if term.kind == "prob":
-            return Real(values, 1.0 - values), weight
+            # The complement from the table itself, without cancellation.
+            total = table.sum(axis=0)
+            return Real(values, table[0] / np.where(total > 0, total, 1.0)), weight
         return Real(values), weight
 
 
