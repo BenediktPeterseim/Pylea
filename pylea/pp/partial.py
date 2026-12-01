@@ -22,6 +22,12 @@ bit 0 or 1.  `facts` finds, for one such call:
   some wires, and does not depend on the others, the cone *pins* those wires to their
   values.
 
+A cone may also read *choosing* wires, which the caller names: variables computed from no
+parameter, such as a variable choosing between structures.  It then pins for each value of
+them: its table at each value is a constant times an indicator, as above, the constant and
+the pinned values depending on the value.  Such a cone pins nothing for substitution; rule
+2 updates its parameters for each value of the choosing wires.
+
 On every run of positive weight a pinned wire holds its value.  So every step outside the
 pinning cone may read the value instead of the wire, which the known bits then include
 (substitution), and the passes repeat until nothing more is pinned; a coin flip of a
@@ -84,6 +90,10 @@ class Cone:
     pinned: dict[int, int]
     log_constant: float
     observed: frozenset[int]
+    # The choosing wires it reads, and for each of their patterns, the first the most
+    # significant, the wires pinned and the logarithm of the constant (-inf for 0).
+    choices: tuple[int, ...] = ()
+    by_choice: tuple[tuple[dict[int, int], float], ...] = ()
 
 
 class Facts:
@@ -149,12 +159,13 @@ class DppTables:
 
 def facts(program: PPProgram, index: int, known: tuple[int | None, ...],
           contexts: tuple[int | None, ...], tables: DppTables | None = None,
-          numbers: Mapping[int, object] | None = None) -> Facts:
+          numbers: Mapping[int, object] | None = None,
+          choosing: frozenset[int] = frozenset()) -> Facts:
     """The known bits, effective arguments, cones and pins of a call of body `index` of
     `program` with the bits `known` of its inputs (`None` where not known), the values
     `numbers` of its continuous inputs that are numbers, and the `contexts` of its
     outputs.  `tables` holds the matrices of the DPP bodies, for the cones that call
-    them."""
+    them; `choosing` the choosing wires."""
     body = program.bodies[index]
     assert isinstance(body, PPBody)
     tables = tables if tables is not None else DppTables(program)
@@ -162,7 +173,7 @@ def facts(program: PPProgram, index: int, known: tuple[int | None, ...],
     fixed = _constant_bits(body, numbers or {})
     while True:
         _known_bits(program, body, known, fixed, found)
-        cones = _cones(program, body, contexts, found, tables)
+        cones = _cones(program, body, contexts, found, tables, choosing)
         for cone in cones:
             k = len(found.cones)
             found.cones.append(cone)
@@ -291,7 +302,7 @@ def _coneable(program: PPProgram, callee) -> bool:
 
 
 def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
-           tables: DppTables) -> list[Cone]:
+           tables: DppTables, choosing: frozenset[int] = frozenset()) -> list[Cone]:
     """The cones that pin wires not pinned yet, from the known bits, effective arguments
     and pins of `found`."""
     kinds = kinds_of(body)
@@ -346,6 +357,8 @@ def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
     for p in sorted(set(producer.values())):
         if p >= 0 and weight_only[p]:
             continue
+        if all(w in choosing for w in wires_of(p)):
+            continue                            # read by cones as a choice, never joined
         ws = [w for w in wires_of(p) if free(w)]
         if any(any(weight_only[k] for k in readers.get(w, [])) or
                out_context.get(w, UNREAD) not in (READ, UNREAD) for w in ws):
@@ -356,6 +369,7 @@ def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
     # The weight-only steps each candidate reaches, and the producers they read besides.
     reach: dict[int, set[int]] = {}
     reads: dict[int, set[int]] = {}
+    chooses: dict[int, set[int]] = {}
     for p in candidates:
         own = set(wires_of(p))
         cone: set[int] = set()
@@ -370,6 +384,8 @@ def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
         inside = own | {w for k in cone for w in ops[k].outs}
         reads[p] = {a for k in cone for a in found.effective[k]
                     if a not in inside and a in producer}
+        chooses[p] = {a for a in reads[p] if a in choosing}
+        reads[p] -= chooses[p]
 
     # Union-find of candidates sharing a step or reading each other's results.
     parent = {p: p for p in candidates}
@@ -411,19 +427,40 @@ def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
         wires = [w for p in members for w in wires_of(p)]
         if any(not free(w) for w in wires) or len(wires) > _CONE_BITS:
             continue
-        table = _weight(body, sorted(cone_ops), wires, out_context, found, tables)
+        read_choices = sorted(set().union(*(chooses[p] for p in members)) - set(wires))
+        if len(wires) + len(read_choices) > _CONE_BITS:
+            continue
+        table = _weight(body, sorted(cone_ops), wires + read_choices, out_context, found,
+                        tables)
         if table is None:
             continue
-        pinned = _pinned(table, len(wires))
-        if pinned is None:
-            continue
-        values, constant = pinned
         reached = set(wires) | {w for k in cone_ops for w in ops[k].outs}
-        found_cones.append(Cone(frozenset(cone_ops), frozenset(members),
-                                {wires[i]: b for i, b in values.items()},
-                                math.log(constant),
-                                frozenset(w for w in reached
-                                          if out_context.get(w, UNREAD) not in (READ, UNREAD))))
+        observed = frozenset(w for w in reached
+                             if out_context.get(w, UNREAD) not in (READ, UNREAD))
+        if not read_choices:
+            pinned = _pinned(table, len(wires))
+            if pinned is None:
+                continue
+            values, constant = pinned
+            found_cones.append(Cone(frozenset(cone_ops), frozenset(members),
+                                    {wires[i]: b for i, b in values.items()},
+                                    math.log(constant), observed))
+            continue
+        # The table at each pattern of the choosing wires, the last axes.
+        slices = table.reshape(1 << len(wires), 1 << len(read_choices)).T
+        by_choice = []
+        for column in slices:
+            if not column.any():
+                by_choice.append(({}, -math.inf))
+                continue
+            pinned = _pinned(column, len(wires), allow_none=True)
+            if pinned is None:
+                break
+            values, constant = pinned
+            by_choice.append(({wires[i]: b for i, b in values.items()}, math.log(constant)))
+        else:
+            found_cones.append(Cone(frozenset(cone_ops), frozenset(members), {}, 0.0,
+                                    observed, tuple(read_choices), tuple(by_choice)))
     return found_cones
 
 
@@ -485,10 +522,12 @@ def _weight(body: PPBody, cone_ops: list[int], wires: list[int], out_context: di
     return np.asarray(table, dtype=float).ravel()
 
 
-def _pinned(table: np.ndarray, n: int) -> tuple[dict[int, int], float] | None:
+def _pinned(table: np.ndarray, n: int, allow_none: bool = False
+            ) -> tuple[dict[int, int], float] | None:
     """The bit of each wire the table pins, by position, and the constant, where the
     table is a constant times the indicator of one value on those positions and does not
-    depend on the others; `None` otherwise, or where every entry is 0.
+    depend on the others; `None` otherwise, or where every entry is 0.  With
+    `allow_none`, a table that depends on no wire pins none, its constant the entry.
 
         >>> _pinned(np.array([0.0, 0.0, 0.3, 0.3]), 2)
         ({0: 1}, 0.3)
@@ -510,7 +549,7 @@ def _pinned(table: np.ndarray, n: int) -> tuple[dict[int, int], float] | None:
         if len(seen) != 1:
             return None
         values[i] = seen.pop()
-    if not values or len(nonzero) != 1 << len(free):
+    if (not values and not allow_none) or len(nonzero) != 1 << len(free):
         return None
     entries = shaped[tuple(nonzero.T)]
     constant = float(entries[0])

@@ -73,11 +73,14 @@ class Param:
     (``"sampled"``, the prior itself); or an argument of a term, given per sample
     (``"argument"``, no prior).  It carries the degree its readers add up to, the times at
     which a rate is read, the updates of rule 2, and whether the batched evaluation samples
-    it."""
+    it.  A Beta parameter whose updates depend on choosing variables (`Choice`) has a rule
+    and a factor for each of their patterns; its index is then the choices' wires and the
+    index of the rule chosen, so that every reader reads both."""
 
     __slots__ = ("index", "kind", "prior", "where", "degree", "times", "observed_true",
                  "observed_false", "survived", "rule", "base", "log_factor", "sampled",
-                 "count")
+                 "count", "instance", "choices", "conditional", "by_choice",
+                 "log_factors_by")
 
     def __init__(self, index: int, kind: str, prior, where: str):
         self.index = index
@@ -97,16 +100,44 @@ class Param:
         self.sampled = kind in ("sampled", "argument")
         # How many times the call drawing it is repeated, as records of `given` are.
         self.count = 1
+        # The call drawing it.
+        self.instance: _Instance | None = None
+        # The choosing variables its updates depend on, in order; each update made for a
+        # pattern of some of them, with the counts of true and false it adds; and the rule
+        # and the logarithm of the factor of each pattern of all of them.
+        self.choices: list[Choice] = []
+        self.conditional: list[tuple[dict[Choice, int], int, int]] = []
+        self.by_choice: list[gauss.Rule] | None = None
+        self.log_factors_by: list[float] = []
 
     @property
     def points(self) -> int:
+        """The number of patterns of its index read: the points of its rule, or every
+        pattern of its choices and its rules' indices."""
+        if self.by_choice is not None:
+            return 1 << self.index_bits
         assert self.rule is not None
         return len(self.rule.points)
 
     @property
     def index_bits(self) -> int:
-        """The number of one-bit wires of the index of its rule, 0 for one point."""
+        """The number of one-bit wires of the index of its rule, 0 for one point; with
+        choices, theirs first."""
+        if self.by_choice is not None:
+            widest = max(len(r.points) for r in self.by_choice)
+            return len(self.choices) + (widest - 1).bit_length()
         return (self.points - 1).bit_length()
+
+
+class Choice:
+    """A bit of a choosing variable: a wire of a call holding a value drawn with numbers,
+    which no parameter reaches, followed through the calls it is passed to by identity."""
+
+    __slots__ = ("instance", "wire")
+
+    def __init__(self, instance: _Instance, wire: int):
+        self.instance = instance
+        self.wire = wire
 
 
 # An atom is a basis of the polynomials: (param, None) for a Beta parameter or a stick,
@@ -472,7 +503,7 @@ class _Instance:
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "rows", "reading",
                  "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
                  "known", "contexts", "facts", "call_contexts", "moved", "absorbed",
-                 "accounted", "weighty", "count", "given")
+                 "accounted", "weighty", "count", "given", "choice_of", "choice_factors")
 
     def __init__(self, body: int):
         self.body = body
@@ -525,6 +556,11 @@ class _Instance:
         # For each `Given` here, each distinct record's call with its count; `None` for a
         # record of a DPP.
         self.given: dict[int, list[tuple[_Instance | None, int]]] = {}
+        # The choosing variable's bit each wire holding one holds.
+        self.choice_of: dict[int, Choice] = {}
+        # The factors of cones rule 2 absorbed per pattern of the choosing wires they
+        # read: the wires and the logarithm of the factor at each pattern.
+        self.choice_factors: list[tuple[tuple[int, ...], list[float]]] = []
 
 
 class _Eliminator:
@@ -563,15 +599,17 @@ class _Eliminator:
 
     def analyse(self, index: int, inputs: list[Value | None],
                 input_bits: list[int | None] | None = None,
-                contexts: tuple[int | None, ...] | None = None, count: int = 1
+                contexts: tuple[int | None, ...] | None = None, count: int = 1,
+                choices: list[Choice | None] | None = None
                 ) -> tuple[_Instance, list[Value | None]]:
         """The analysis of a call of body `index` with the values `inputs` of its
         continuous inputs, the bits `input_bits` its caller knows its discrete inputs to
         hold, and the `contexts` of its outputs (`pylea.pp.partial`), and the values of its
         continuous outputs.  `count` is the number of times the call is repeated, its
-        caller's count included.  A call with a discrete interface is analysed once for
+        caller's count included, and `choices` the choosing variable each discrete input
+        holds, where it holds one.  A call with a discrete interface is analysed once for
         each distinct body, known bits and contexts, and counts once: its parameters are
-        its own."""
+        its own, and so are the choices it reads."""
         body = self.program.bodies[index]
         assert isinstance(body, PPBody)
         kinds = kinds_of(body)
@@ -585,11 +623,19 @@ class _Eliminator:
         instance.known = known
         instance.contexts = contexts
         instance.count = 1 if closed else count
+        if not closed and choices:
+            instance.choice_of = {w: c for w, c in zip(body.inputs, choices) if c is not None}
+        for j, op in enumerate(body.ops):
+            callee = op.callee
+            if (isinstance(callee, Prim) and callee.in_bits == 0 and callee.tag is not Tag.CONST
+                    and not callee.is_deterministic):
+                instance.choice_of.update((w, Choice(instance, w)) for w in op.outs)
         values: dict[int, Value | None] = dict(zip(body.inputs, inputs))
         numbers = {w: raw for w in body.inputs if values.get(w) is not None
                    and (raw := _raw(values[w])) is not None}  # type: ignore[arg-type]
         found = instance.facts = facts(self.program, index, known, contexts,
-                                       self._dpp_tables, numbers)
+                                       self._dpp_tables, numbers,
+                                       frozenset(instance.choice_of))
         self._contexts_of_calls(instance, body)
         # The bits each step knows: those of the discrete steps, and those comparisons and
         # maps of numbers give.
@@ -614,13 +660,16 @@ class _Eliminator:
                 if isinstance(callee_body, PPBody):
                     inner, outs = self.analyse(callee, [values.get(w) for w in op.args],
                                                [seen(j, w) for w in op.args],
-                                               instance.call_contexts[j], instance.count)
+                                               instance.call_contexts[j], instance.count,
+                                               [instance.choice_of.get(w) for w in op.args])
                     instance.calls[j] = inner
                     values.update(zip(op.outs, outs))
             elif isinstance(callee, Given):
                 self._given(callee, op.args, values, seen, j, instance)
             elif isinstance(callee, Draw):
                 values[op.outs[0]] = self._drawn(callee, index, j, instance)
+                for param in instance.draws.get(j, ()):
+                    param.instance = instance
             elif isinstance(callee, Constant):
                 value = callee.value
                 values[op.outs[0]] = (_constant_point(value) if isinstance(value, tuple)
@@ -812,19 +861,24 @@ class _Eliminator:
             free = iter(args)
             vals: list[Value | None] = []
             bits: list[int | None] = []
+            chosen: list[Choice | None] = []
             for w, v in zip(target.inputs, inputs):
                 if v is None:
                     a = next(free)
                     vals.append(values.get(a))
                     bits.append(seen(j, a))
-                elif isinstance(kinds[w], int):
+                    chosen.append(instance.choice_of.get(a))
+                    continue
+                chosen.append(None)
+                if isinstance(kinds[w], int):
                     vals.append(None)
                     bits.append(int(v))
                 else:
                     vals.append(Poly.const(Fraction(v)))
                     bits.append(None)
             contexts = tuple(UNREAD if o is None else o for o in observed)
-            inner, _ = self.analyse(given.body, vals, bits, contexts, instance.count * c)
+            inner, _ = self.analyse(given.body, vals, bits, contexts, instance.count * c,
+                                    chosen)
             records.append((inner, c))
         instance.given[j] = records
 
@@ -848,7 +902,8 @@ class _Eliminator:
             return Opaque(f"a draw from {type(prior).__name__}, which has no Gauss rule",
                           [Poly.atom((params[0], None))])
         if isinstance(prior, Beta):
-            params: tuple[Param, ...] = (self._param("beta", (prior.a, prior.b), where, instance.count),)
+            params: tuple[Param, ...] = (
+                self._param("beta", (prior.a, prior.b), where, instance.count),)
             instance.draws[j] = params
             return Poly.atom((params[0], None))
         if isinstance(prior, Gamma):
@@ -982,6 +1037,10 @@ class _Eliminator:
         for c, cone in enumerate(found.cones):
             if c in instance.moved:
                 continue
+            if cone.choices:
+                if not self.sampling:
+                    self._absorb_by_choice(instance, body, cone)
+                continue
             for p in cone.producers:
                 if p < 0 or p in instance.absorbed:
                     continue
@@ -1008,6 +1067,109 @@ class _Eliminator:
                 instance.log_factors.append(cone.log_constant)
                 instance.accounted.update(cone.observed)
 
+    def _absorb_by_choice(self, instance: _Instance, body: PPBody, cone) -> None:
+        """Nothing, having applied rule 2 for each pattern of the choosing wires `cone`
+        reads, where for every pattern each of its steps is pinned or not read, every
+        pinned step is a coin flip or categorical draw whose update is conjugate, whose
+        results nothing outside the cone reads, and whose parameters are drawn in a call
+        holding those choices; the cone is then removed, its factor a table over the
+        choices."""
+        choices = [instance.choice_of[w] for w in cone.choices]
+        n = len(choices)
+        plans = []
+        for p in cone.producers:
+            wires = self._wires_of(body, p)
+            per: list[int | None] = []
+            for pins, _ in cone.by_choice:
+                held = [w in pins for w in wires]
+                if all(held):
+                    pattern = 0
+                    for w in wires:
+                        pattern = (pattern << 1) | pins[w]
+                    per.append(pattern)
+                elif not any(held):
+                    per.append(None)
+                else:
+                    return
+            if all(v is None for v in per):
+                continue
+            if p < 0 or any(k not in cone.ops for w in wires
+                            for k in instance.facts.readers.get(w, [])) or any(
+                    w in body.outputs and instance.contexts[body.outputs.index(w)] is READ
+                    for w in wires):
+                return
+            params = self._conjugate(instance, body, p, per)
+            if params is None or any(
+                    q.instance is None or not set(choices) <= set(q.instance.choice_of.values())
+                    for q in params):
+                return
+            plans.append((p, per))
+        for p, per in plans:
+            for a, pattern in enumerate(per):
+                if pattern is None:
+                    continue
+                assignment = {choice: (a >> (n - 1 - i)) & 1 for i, choice in enumerate(choices)}
+                self._update_by_choice(instance, body, p, pattern, assignment)
+            instance.absorbed.add(p)
+            instance.removed.add(p)
+        instance.removed.update(cone.ops)
+        instance.choice_factors.append((cone.choices, [logc for _, logc in cone.by_choice]))
+        instance.accounted.update(cone.observed)
+
+    def _conjugate(self, instance: _Instance, body: PPBody, p: int,
+                   per: list[int | None]) -> list[Param] | None:
+        """The parameters the step `p` reads, where rule 2 updates them conjugately for
+        every pattern of `per` that is not `None`, and they are Beta parameters or sticks;
+        `None` otherwise."""
+        if p in instance.flips:
+            poly = instance.flips[p]
+            params = poly.params()
+            if len(params) != 1 or params[0].kind != "beta":
+                return None
+            atom = Poly.atom((params[0], None))
+            if not (_equal(poly, atom) or _equal(poly, Poly.const(1) + atom.scaled(
+                    Fraction(-1)))):
+                return None
+            return params
+        point = instance.categoricals.get(p)
+        if not (isinstance(point, Point) and point.sticks):
+            return None
+        callee = body.ops[p].callee
+        assert isinstance(callee, Categorical)
+        for pattern in per:
+            if pattern is not None and (pattern not in callee.patterns or callee.patterns.index(
+                    pattern) not in point.support):
+                return None
+        return list(point.sticks)
+
+    def _update_by_choice(self, instance: _Instance, body: PPBody, p: int, pattern: int,
+                          assignment: dict[Choice, int]) -> None:
+        """Nothing, having recorded the update of rule 2 for the step `p` observed to
+        `pattern` when the choices take `assignment`."""
+        def add(param: Param, true: int, false: int) -> None:
+            scale = instance.count // param.count
+            for choice in assignment:
+                if choice not in param.choices:
+                    param.choices.append(choice)
+            param.conditional.append((dict(assignment), true * scale, false * scale))
+
+        if p in instance.flips:
+            poly = instance.flips[p]
+            (param,) = poly.params()
+            true = _equal(poly, Poly.atom((param, None))) == (pattern == 1)
+            add(param, int(true), int(not true))
+            return
+        point = instance.categoricals[p]
+        assert isinstance(point, Point)
+        callee = body.ops[p].callee
+        assert isinstance(callee, Categorical)
+        position = point.support.index(callee.patterns.index(pattern))
+        for k, stick in enumerate(point.sticks):
+            if k < position:
+                add(stick, 0, 1)
+            elif k == position:
+                add(stick, 1, 0)
+
     @staticmethod
     def _wires_of(body: PPBody, p: int) -> tuple[int, ...]:
         """The wires of producer `p` of a cone: the results of step `p`, or the input wire
@@ -1022,7 +1184,10 @@ class _Eliminator:
         kinds = kinds_of(body)
         found = instance.facts
         live: set[int] = set()
-        weighty = instance.zero or math.fsum(instance.log_factors) != 0
+        weighty = (instance.zero or math.fsum(instance.log_factors) != 0
+                   or bool(instance.choice_factors))
+        for wires, _ in instance.choice_factors:
+            live.update(wires)
         for i, w in enumerate(body.outputs):
             if instance.contexts[i] is READ or not isinstance(kinds[w], int):
                 live.add(w)
@@ -1044,7 +1209,7 @@ class _Eliminator:
                           else inner.weighty)
             elif isinstance(callee, Draw):
                 weight = any(p.observed_true or p.observed_false or p.survived
-                             for p in instance.draws[j])
+                             or p.conditional for p in instance.draws[j])
             elif isinstance(callee, Term):
                 weight = True
             elif isinstance(callee, Given):
@@ -1223,6 +1388,24 @@ class _Eliminator:
 
     # pass 3 -----------------------------------------------------------------------------
 
+    @staticmethod
+    def _rules_by_choice(p: Param, degree: int) -> None:
+        """Nothing, having given the Beta parameter `p`, whose updates depend on choices,
+        a rule and the logarithm of a factor for each pattern of them."""
+        a, b = p.prior
+        n = len(p.choices)
+        p.by_choice, p.log_factors_by = [], []
+        for pattern in range(1 << n):
+            bits = {c: (pattern >> (n - 1 - i)) & 1 for i, c in enumerate(p.choices)}
+            true, false = p.observed_true, p.observed_false
+            for assignment, t, f in p.conditional:
+                if all(bits[c] == v for c, v in assignment.items()):
+                    true, false = true + t, false + f
+            p.log_factors_by.append(_beta_log_moment(a, b, true, false)
+                                    if true or false else 0.0)
+            p.by_choice.append(_rule_or_refusal(a + true, b + false, degree))
+        p.log_factor = 0.0
+
     def rules(self) -> None:
         """Every parameter's Gauss rule for its remaining degree, but for a sampled one, and
         the logarithms of the constants of the updates of every parameter."""
@@ -1230,6 +1413,9 @@ class _Eliminator:
             if p.kind not in ("beta", "gamma"):
                 continue                    # drawn from a prior rule 2 does not update
             degree = max(p.degree, 1)
+            if p.kind == "beta" and p.conditional and not p.sampled:
+                self._rules_by_choice(p, degree)
+                continue
             if p.kind == "beta":
                 a, b = p.prior
                 if p.observed_true or p.observed_false:
@@ -1252,6 +1438,15 @@ class _Eliminator:
                     p.rule = gauss.gamma_rule(shape, rate, float(p.base), degree)
                 except gauss.RuleNotCertified as exc:
                     raise ExactInferenceInfeasible(f"elimination of parameters: {exc}") from None
+
+
+def _rule_or_refusal(a: float, b: float, degree: int) -> gauss.Rule:
+    """The Gauss rule of ``Beta(a, b)`` exact up to `degree`, or
+    `ExactInferenceInfeasible` where none is certified."""
+    try:
+        return gauss.beta_rule(a, b, degree)
+    except gauss.RuleNotCertified as exc:
+        raise ExactInferenceInfeasible(f"elimination of parameters: {exc}") from None
 
 
 def _equal(a: Poly, b: Poly) -> bool:
@@ -1386,7 +1581,21 @@ class _Lowering:
             bit = found.seen(j, w) if j is not None else found.bits.get(w)
             return constant(bit if bit is not None else 0)
 
+        # The parameters whose rules depend on choices, until their choices' wires exist.
+        pending: list[Param] = []
+        wire_of = {c: w for w, c in instance.choice_of.items()}
+
+        def draw_pending() -> None:
+            for p in list(pending):
+                if all(wire_of.get(c) in wires for c in p.choices):
+                    chosen = tuple(wires[wire_of[c]] for c in p.choices)
+                    if self.factors:
+                        _emit_choice_factor(builder, p.log_factors_by, chosen)
+                    index[p] = chosen + self._drawn_by_choice(builder, p, chosen)
+                    pending.remove(p)
+
         for j, op in enumerate(body.ops):
+            draw_pending()
             if j in instance.removed:
                 continue
             callee = op.callee
@@ -1428,7 +1637,9 @@ class _Lowering:
                     # The constants of the updates of all its parameters, as one factor.
                     _emit_factor(builder, math.fsum(p.log_factor for p in instance.draws[j]))
                 for p in instance.draws[j]:
-                    if p.rule is not None and p.index_bits:
+                    if p.by_choice is not None:
+                        pending.append(p)       # drawn once its choices are
+                    elif p.rule is not None and p.index_bits:
                         index[p] = self._drawn(builder, p)
             elif j in instance.constants:
                 pattern, bits = instance.constants[j]
@@ -1459,6 +1670,14 @@ class _Lowering:
                 else:
                     outs = self._categorical(builder, callee, point, index)
                 wires.update(zip(op.outs, outs))
+        draw_pending()
+        if pending:
+            raise ExactInferenceInfeasible(
+                f"elimination of parameters: the updates of {pending[0].where} depend on a "
+                "choosing variable drawn after a step that reads it")
+        if self.factors:
+            for chosen, logs in instance.choice_factors:
+                _emit_choice_factor(builder, logs, tuple(wires[w] for w in chosen))
         if instance.zero:
             (one,) = builder.emit(Prim.const(1, 1), ())
             builder.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,))
@@ -1547,8 +1766,31 @@ class _Lowering:
 
     @staticmethod
     def _points(p: Param, j: int) -> tuple[float, float]:
+        """The point and complement of `p` at the pattern `j` of its index: with choices,
+        their pattern first, then the point of that pattern's rule (its last point for a
+        pattern beyond them, which has weight 0)."""
+        if p.by_choice is not None:
+            low = p.index_bits - len(p.choices)
+            rule = p.by_choice[j >> low]
+            k = min(j & ((1 << low) - 1), len(rule.points) - 1)
+            return float(rule.points[k]), float(rule.complements[k])
         assert p.rule is not None
         return float(p.rule.points[j]), float(p.rule.complements[j])
+
+    @staticmethod
+    def _drawn_by_choice(builder: BodyBuilder, p: Param, chosen: tuple[int, ...]
+                         ) -> tuple[int, ...]:
+        """The wires of the index of the rule of `p` for the pattern of its choices'
+        wires `chosen`, drawn with that rule's weights; none where every rule has one
+        point."""
+        assert p.by_choice is not None
+        low = p.index_bits - len(p.choices)
+        if not low:
+            return ()
+        matrix = np.zeros((1 << low, 1 << len(chosen)))
+        for pattern, rule in enumerate(p.by_choice):
+            matrix[:len(rule.points), pattern] = rule.weights / rule.weights.sum()
+        return builder.emit(Prim.from_matrix(matrix), chosen)
 
     def _flip(self, builder: BodyBuilder, form: Form,
               index: dict[Param, tuple[int, ...]]) -> tuple[int, ...]:
@@ -1672,7 +1914,8 @@ def _params_of(values) -> list[Param]:
 def _wide(params: list[Param]) -> list[Param]:
     """Those of `params` whose rule has more than one point, so an index of wires; a
     sampled parameter has no rule and no index."""
-    return [p for p in params if p.rule is not None and p.index_bits]
+    return [p for p in params if (p.rule is not None or p.by_choice is not None)
+            and p.index_bits]
 
 
 def eliminated_program(program: PPProgram,
@@ -1710,6 +1953,27 @@ _LARGEST_LOG = 690.0
 # 120, 61 points, took 16 s for Gamma(1.26, 7.17e6 per hour) read within 24 hours, and that
 # of degree 200 took 213 s; times whose ratio is not a small integer give degrees beyond.
 _MAX_GAMMA_DEGREE = 120
+
+
+def _emit_choice_factor(builder: BodyBuilder, logs: list[float],
+                        chosen: tuple[int, ...]) -> None:
+    """Nothing, having recorded observations whose weights multiply to ``exp(logs[c])`` at
+    each pattern `c` of the wires `chosen`: a constant, and tables over the wires split so
+    that every entry is a float, as `_emit_factor` splits a constant."""
+    finite = [x for x in logs if x != -math.inf]
+    if not finite:
+        (one,) = builder.emit(Prim.const(1, 1), ())
+        builder.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,))
+        return
+    top = max(finite)
+    _emit_factor(builder, top)
+    spread = max(top - x for x in finite)
+    if spread == 0 and len(finite) == len(logs):
+        return
+    parts = max(1, math.ceil(spread / _LARGEST_LOG))
+    row = np.array([[math.exp((x - top) / parts) if x != -math.inf else 0.0 for x in logs]])
+    for _ in range(parts):
+        builder.emit(Prim.from_matrix(row), chosen)
 
 
 def _emit_factor(builder: BodyBuilder, log_factor: float) -> None:
