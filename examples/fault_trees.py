@@ -93,6 +93,45 @@ prob(cooling_fails_uncertain), prob(cooling_fails)
 cooling_fails_uncertain.diagram()
 
 # %% [markdown]
+# The failure probability itself is uncertain.  Inside a PP, `prob` of a PP with inputs is
+# a term, the probability as a function of the inputs, and `distribution` gives the
+# distribution of what a PP returns: here the failure probability, given the sensors'
+# parameter.  The band holds the distribution function everywhere at once, with
+# probability 0.95, and the dashed line is the failure probability with the parameter
+# fixed at its mean.
+
+# %%
+import matplotlib.pyplot as plt
+import numpy as np
+
+from pylea import distribution
+
+
+@PP
+def cooling_fails_given(sensor: Probability) -> Bool:
+    power = flip(0.001)
+    motor_a, motor_b = flip(0.01), flip(0.01)
+    controller = at_least(2, *[flip(sensor) for _ in range(3)])
+    return ((motor_a | power) & (motor_b | power)) | controller
+
+
+@PP
+def failure_probability() -> Probability:
+    return prob(cooling_fails_given, Probability.beta(2, 98))
+
+
+d = distribution(failure_probability, seed=0)
+ts = np.linspace(0, 0.012, 200)
+cdfs = [d.cdf(t) for t in ts]
+plt.fill_between(ts, [c.low for c in cdfs], [c.high for c in cdfs], alpha=0.3)
+plt.plot(ts, [float(c) for c in cdfs])
+plt.axvline(prob(cooling_fails), linestyle="--")
+plt.xlabel("failure probability")
+plt.ylabel("distribution function")
+plt.show()
+d.quantile(0.5), d.quantile(0.95), d.mean()
+
+# %% [markdown]
 # ## The Radio Block Centre
 #
 # The Radio Block Centre (RBC) of the European Train Control System computes the movement
@@ -102,8 +141,6 @@ cooling_fails_uncertain.diagram()
 
 # %%
 import math
-
-import matplotlib.pyplot as plt
 
 from pylea import observe
 

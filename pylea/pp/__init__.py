@@ -4,4 +4,11 @@
 continuous wires and operations; `pylea.pp.priors` holds the prior distributions of
 parameters; `pylea.pp.reference` computes the semantics of a small PP at given values of
 its parameters, as a test oracle.
+
+Two engines compute PPs.  Elimination (`pylea.pp.eliminate`) replaces each parameter by its
+Gauss rule (`pylea.pp.gauss`), which gives a DPP of the same semantics; `pylea.pp.terms`
+computes a term whose arguments are numbers.  The batched evaluation (`pylea.pp.batched`)
+samples the parameters elimination cannot remove, for the PPs of the parameter fragment
+(`pylea.pp.fragment`); `pylea.pp.certified` turns its samples into certified answers, and
+`pylea.pp.mean` computes the mean of a continuous output exactly where it can.
 """

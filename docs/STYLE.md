@@ -82,6 +82,18 @@ the paper's title anywhere in the repository.
   degree equal those of a parameter's basis function.  **Elimination** replaces each
   parameter by its Gauss rule, which leaves the semantics unchanged; the result is the
   **eliminated DPP** of a PP.
+* **term**: `prob`, `probability_mass_function` or `expectation` of a program at
+  arguments, written inside a PP: the normalised semantics of the program there, a
+  continuous variable that is a function of the arguments.  Write "term", not "nested
+  query".
+* **batched evaluation**: the engine that samples the parameters elimination cannot
+  remove and computes everything else exactly at each sample, in **parts** of samples;
+  ``method="batched"``.  The **parameter fragment** is the PPs it computes.
+* **distribution** of a continuous output: its normalised semantics, a probability
+  distribution on the real line or on a simplex; its **distribution function** at `t` is
+  the probability of a value at most `t`, and its **u-quantile** the least `t` where that
+  reaches `u`.  A **band** is a pair of functions holding the distribution function
+  between them at every point at once, with a stated confidence.
 * **primitive**: an assignment's function that is not a name, such as a gate, a flip, an
   observation or a matrix; in the IR, a `Prim`.
 * **coin flip**: the random choice of one bit, `flip(p)`, true with probability `p`. Never shorten to "flip" unless you refer to the Pylea function `flip`. Correct where you see it used shortened.

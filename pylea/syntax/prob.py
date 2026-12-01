@@ -39,6 +39,12 @@ def prob(e: DPP | PP, *values, rel_err: float | None = None, floor: float | None
     """The probability that the event `e` is true, at the input values `values` where `e`
     has inputs.
 
+    Called while a PP is traced, it is a term of that PP instead: the probability as a
+    function of the arguments `values`, a `pylea.syntax.continuous.Probability`
+    (`pylea.syntax.continuous.recorded_term`); query options then raise `TypeError`.
+    `pylea.syntax.pmf.probability_mass_function` and
+    `pylea.syntax.expectation.expectation` are terms likewise.
+
     An event is a DPP with a single `Bool` output; another DPP raises `ValueError`, and
     anything that is not a DPP `TypeError`.  Keyword arguments go to
     `pylea.syntax.dpp.DPP.compiled`, so the contraction tree finder and the size limit can
@@ -79,7 +85,10 @@ def prob(e: DPP | PP, *values, rel_err: float | None = None, floor: float | None
     `method` selects the engine: ``"exact"`` computes the value to floating-point
     precision, ``"smc"`` estimates it by certified Monte Carlo, and ``"auto"``, the
     default, runs whichever a cost comparison predicts to be faster, which on a DPP
-    the exact engine finds trivial is the exact value, as above.  ``rel_err = 0.0`` also
+    the exact engine finds trivial is the exact value, as above.  For a PP, ``"exact"``
+    and ``"smc"`` act on its eliminated DPP, ``"batched"`` is the batched evaluation
+    (`pylea.pp.batched`), and ``"auto"`` the eliminated DPP's choice where elimination
+    applies and the batched evaluation otherwise.  ``rel_err = 0.0`` also
     forces exactness, and so does an exact-engine option (`kappa`, `order_finder`,
     `simplify`, `recompile`, or an accelerator `device`) with no method named, since the
     sampling engine cannot honour it; a sampling option (`rel_err`, `floor`, `confidence`,

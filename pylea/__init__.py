@@ -427,6 +427,56 @@ total degree `m` is replaced by its Gauss rule, a discrete variable of ``ceil((m
 a DPP calls a PP only through it.  Names, `do`, `make_output`, `make_input`, `importance`
 and diagrams work on a PP as on a DPP; in a diagram a parameter is an open dot.
 
+## Distributions of probabilities
+
+**Inside a PP, `prob(f, x)` is a term: the probability of the event `f` at `x`, a
+function of `x`.**  So is `probability_mass_function`, a `Probabilities`, and
+`expectation`, a `Real`.  A PP returning a term returns that probability as a quantity of
+its own, whose distribution `distribution` gives (`pylea.syntax.distribution`).  Two
+motor-operated valves of one type both fail to open with probability ``theta**2``, for
+`theta` with the industry prior of their row [1]:
+
+    >>> from pylea import distribution
+    >>> @PP
+    ... def both_fail(p: Probability) -> Bool:
+    ...     return flip(p) & flip(p)
+    >>> @PP
+    ... def failure_probability() -> Probability:
+    ...     return prob(both_fail, Probability.beta(2.48, 7220))
+    >>> d = distribution(failure_probability, seed=0)
+    >>> median = d.quantile(0.5)
+    >>> bool(median.low <= 8.911e-8 <= median.high), round(d.mean(), 12)
+    (True, 1.65424e-07)
+
+The median, 8.911e-8, lies below the plug-in value ``(2.48 / 7222.48)**2 = 1.18e-7`` and
+the mean below the 95th percentile, 5.81e-7: the distribution is skewed.  ``d.cdf(t)`` is
+the probability that the failure probability is at most `t`, each an `Estimate` whose
+interval holds for every `t` at once.  The mean here is exact, as the posterior predictive
+probability of the PP that calls `both_fail` instead.
+
+Comparisons of continuous variables, such as ``theta <= 1e-3``, are `Bool`s; `log`,
+`Phi`, `minimum`, `maximum`, division by a variable and `map` with any Python function
+compute further values, and `Real.uniform`, `Real.normal` and `Rate.lognormal` draw
+further parameters.  Elimination does not see through these, nor through a term whose
+arguments are variables.  Queries of such a PP are answered by the batched evaluation
+(`pylea.pp.batched`, ``method="batched"``): the parameters elimination cannot remove are
+sampled, everything else is computed exactly at each sample, and the samples give a
+certified interval.  Under ``method="auto"`` a PP that elimination covers is answered
+through its eliminated DPP, any other by the batched evaluation.  A probability of a value
+a parameter takes is such a query:
+
+    >>> @PP
+    ... def rare() -> Bool:
+    ...     return Probability.beta(2.48, 7220) <= 1e-4
+    >>> p = prob(rare, rel_err=0.05, seed=0)
+    >>> p.engine, bool(p.low <= 0.08302 <= p.high)
+    ('batched', True)
+
+Observations that rule 2 of elimination does not absorb weigh each sample by the
+probability they have there, and an interval narrows as the square root of the samples
+times their mean weight: many such observations make sampled answers costly
+(`pylea.pp.certified`).
+
 ## Drawing a DPP
 
 `pylea.syntax.dpp.DPP.diagram` draws a DPP as a diagram: one dot per variable, one box per
@@ -476,8 +526,8 @@ conditioning is not drawn at all.
   * `pylea.syntax`, the language: `@DPP`, `@PP`, variables, and the primitives beneath.
   * `pylea.semantics`, the matrices of the primitives and the semantics of a DPP.
   * `pylea.ir`, the intermediate representation in which a DPP is recorded.
-  * `pylea.pp`, the intermediate representation of PPs, priors, Gauss rules and the
-    elimination of parameters.
+  * `pylea.pp`, the intermediate representation of PPs, priors, Gauss rules, the
+    elimination of parameters, and the batched evaluation, which samples them.
   * `pylea.simplify`, the rewrite rules applied to a DPP before compilation.
   * `pylea.compile`, compilation: the tensor network and its contraction tree.
   * `pylea.eval`, the exact engine's contraction of a compiled DPP with numpy or torch.
