@@ -5,6 +5,8 @@ interpolated at Chebyshev points and integrated against the prior's closed-form
 moments."""
 import itertools
 import math
+import re
+from typing import NamedTuple
 
 import numpy as np
 import pytest
@@ -595,7 +597,7 @@ def test_an_observed_variable_read_elsewhere_is_replaced_by_its_value():
     for element, p in expected.items():
         assert found[element] == pytest.approx(p, rel=1e-13)
     # Every record is absorbed: three factors, and one call, of the last respondent.
-    assert str(next_vote.eliminated()).count("= f") == 1
+    assert _calls(next_vote.eliminated()) == 1
 
 
 def test_readers_observed_together_are_updated_together():
@@ -666,3 +668,59 @@ def test_partial_evaluation_preserves_the_semantics():
         # Degrees in the program as written: p and q five each, each stick three.
         np.testing.assert_allclose(eliminated_semantics(model),
                                    integrated(model, [5, 5, 3, 3]), rtol=1e-10, atol=1e-14)
+
+
+class Age(Enum):
+    elements = (0, 1)
+
+
+class Interest(Enum):
+    elements = (0, 1)
+
+
+class Tables(NamedTuple):
+    interest: Probabilities[Interest, Age]
+    turnout: Probabilities[Bool, Interest]
+    reported: Probabilities[Bool, Interest]
+    vote: Probabilities[Vote, Interest]
+
+
+@PP
+def surveyed(age: Age, validated: Bool, t: Tables) -> tuple[Interest, Bool, Vote]:
+    interest = Interest.cpt(t.interest)(age)
+    voted = validated.match({True: Bool.cpt(t.turnout)(interest),
+                             False: Bool.cpt(t.reported)(interest)})
+    choice = Vote.cpt(t.vote)(interest)
+    return interest, voted, voted.match({True: choice, False: Vote.const("none")})
+
+
+def _calls(dpp) -> int:
+    """The number of calls in the listing of `dpp`."""
+    return len(re.findall(r"\bf\d+\(", str(dpp)))
+
+
+def test_a_cone_reading_a_result_of_another_cone_joins_it():
+    # Whether one voted is chosen between two tables, and chooses whether a vote is
+    # drawn: the cone of the vote reads the result of the turnout's cone.
+    records = [(0, True, 1, True, "con"), (1, False, 0, False, "none"),
+               (0, False, 1, True, "lab"), (1, True, 1, True, "con")]
+
+    @PP
+    def next_vote() -> Vote:
+        t = Tables(Interest.cpt_prior([Age], 1), Bool.cpt_prior([Interest], 1),
+                   Bool.cpt_prior([Interest], 1), Vote.cpt_prior([Interest], 1))
+        for age, validated, interest, voted, choice in records:
+            i, v, c = surveyed(age, validated, t)
+            observe(i == interest)
+            observe(v == voted)
+            observe(c == choice)
+        return surveyed(0, True, t)[2]
+
+    # Every record is absorbed, leaving the call of the last respondent alone.
+    assert _calls(next_vote.eliminated()) == 1
+    # Interest given age 0: Dirichlet(1, 3); turnout given interest 1: Beta(3, 1), given 0
+    # Beta(1, 1); the vote given interest 1: Dirichlet(3, 2, 1), given 0 Dirichlet(1, 1, 1).
+    expected = {"con": 31 / 96, "lab": 22 / 96, "none": 43 / 96}
+    found = probability_mass_function(next_vote, method="exact")
+    for element, p in expected.items():
+        assert found[element] == pytest.approx(p, rel=1e-13)

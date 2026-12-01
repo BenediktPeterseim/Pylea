@@ -16,7 +16,8 @@ bit 0 or 1.  `facts` finds, for one such call:
 * *cones*: the results of some steps, the groups, with the weight-only steps reachable from
   them.  Groups whose cones share a step, or whose cone reads another's results, form one
   cone.  Its weight, a table over the groups' wires, is evaluated as a small DPP, an output
-  the caller observes counting as an observation of its value.  Where the table is a
+  the caller observes counting as an observation of its value, and each DPP it calls as
+  the table of that DPP, which the exact engine computes once (`DppTables`).  Where the table is a
   constant `c` times the indicator of one value on some wires, and does not depend on the
   others, the cone *pins* those wires to their values.
 
@@ -53,10 +54,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from pylea.ir.body import Body, BodyBuilder
+from pylea.ir.body import Body
 from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program
-from pylea.ir.reference import semantics
 from pylea.pp.ir import (Apply, Compare, Component, Constant, Map, PPBody, PPProgram, Row,
                          kinds_of)
 
@@ -113,34 +113,65 @@ class Facts:
         return None
 
 
+class DppTables:
+    """The matrix of each DPP body of a PP program, computed once by the exact engine
+    where its inputs and outputs span at most ``2**20`` entries, for the cones that call
+    it."""
+
+    def __init__(self, program: PPProgram) -> None:
+        self._index = {i: k for k, i in enumerate(
+            i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
+        self._table = tuple(b.with_callees(self._index.__getitem__)
+                            for b in program.bodies if isinstance(b, Body))
+        self._matrices: dict[int, Prim | None] = {}
+
+    def prim(self, body: int) -> Prim | None:
+        """The matrix of the DPP body `body` of the program, as a primitive, or `None`
+        where it would exceed the bound."""
+        if body not in self._matrices:
+            from pylea.compile.lower import compile_program
+            from pylea.eval.interp import evaluate
+
+            k = self._index[body]
+            b = self._table[k]
+            bits = sum(b.bits[w] for w in b.inputs + b.outputs)
+            if bits > _CONE_BITS:
+                self._matrices[body] = None
+            else:
+                array, log_scale = evaluate(*compile_program(Program(self._table, k)))
+                matrix = np.asarray(array, dtype=float) * math.exp(log_scale)
+                self._matrices[body] = Prim.from_matrix(matrix.reshape(
+                    1 << sum(b.bits[w] for w in b.outputs),
+                    1 << sum(b.bits[w] for w in b.inputs)))
+        return self._matrices[body]
+
+
 def facts(program: PPProgram, index: int, known: tuple[int | None, ...],
-          contexts: tuple[int | None, ...], dpp_index: dict[int, int] | None = None,
-          dpp_table: tuple[Body, ...] = (), numbers: Mapping[int, object] | None = None
-          ) -> Facts:
+          contexts: tuple[int | None, ...], tables: DppTables | None = None,
+          numbers: Mapping[int, object] | None = None) -> Facts:
     """The known bits, effective arguments, cones and pins of a call of body `index` of
     `program` with the bits `known` of its inputs (`None` where not known), the values
     `numbers` of its continuous inputs that are numbers, and the `contexts` of its
-    outputs.  `dpp_index` and `dpp_table` hold the DPP bodies as a table of their own, with
-    each body's index in it, for the cones that call them."""
+    outputs.  `tables` holds the matrices of the DPP bodies, for the cones that call
+    them."""
     body = program.bodies[index]
     assert isinstance(body, PPBody)
-    if dpp_index is None:
-        dpp_index = {i: k for k, i in enumerate(
-            i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
-        dpp_table = tuple(b.with_callees(dpp_index.__getitem__)
-                          for b in program.bodies if isinstance(b, Body))
+    tables = tables if tables is not None else DppTables(program)
     found = Facts()
     fixed = _constant_bits(body, numbers or {})
     while True:
         _known_bits(program, body, known, fixed, found)
-        cones = _cones(program, body, contexts, found, dpp_index, dpp_table)
-        if not cones:
-            return found
+        cones = _cones(program, body, contexts, found, tables)
         for cone in cones:
             k = len(found.cones)
             found.cones.append(cone)
             for w, bit in cone.pinned.items():
                 found.pins[w] = (bit, k)
+        # Another round finds more only where a pinned value changes what a primitive or
+        # a DPP outside its cone depends on; a draw's parents read it through `seen`.
+        if not any(k not in cone.ops and _coneable(program, body.ops[k].callee)
+                   for cone in cones for w in cone.pinned for k in found.readers.get(w, [])):
+            return found
 
 
 def _constant_bits(body: PPBody, numbers: Mapping[int, object]) -> dict[int, int]:
@@ -207,9 +238,23 @@ def _known_bits(program: PPProgram, body: PPBody, known, fixed: dict[int, int],
             found.readers.setdefault(w, []).append(j)
 
 
+# The facts of each primitive at each pattern of known arguments found so far.
+_PRIM_FACTS: dict[tuple, tuple[list[int], int | None]] = {}
+
+
 def _prim_facts(prim: Prim, args: list[int | None]) -> tuple[list[int], int | None]:
     """The positions of the arguments of `prim` its results depend on, given the known
-    bits `args` (`None` where not known), and its result where they fix it."""
+    bits `args` (`None` where not known), and its result where they fix it; computed once
+    for each primitive and pattern of known arguments."""
+    key = (prim, tuple(args))
+    found = _PRIM_FACTS.get(key)
+    if found is None:
+        found = _PRIM_FACTS[key] = _computed_prim_facts(prim, args)
+    return found
+
+
+def _computed_prim_facts(prim: Prim, args: list[int | None]
+                         ) -> tuple[list[int], int | None]:
     unknown = [i for i, a in enumerate(args) if a is None]
     if prim.tag is Tag.DATA or (1 << len(unknown)) > _EFFECTIVE_COLUMNS:
         return unknown, None
@@ -242,7 +287,7 @@ def _coneable(program: PPProgram, callee) -> bool:
 
 
 def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
-           dpp_index: dict[int, int], dpp_table: tuple[Body, ...]) -> list[Cone]:
+           tables: DppTables) -> list[Cone]:
     """The cones that pin wires not pinned yet, from the known bits, effective arguments
     and pins of `found`."""
     kinds = kinds_of(body)
@@ -319,7 +364,7 @@ def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
                     frontier.extend(ops[k].outs)
         reach[p] = cone
         inside = own | {w for k in cone for w in ops[k].outs}
-        reads[p] = {producer[a] for k in cone for a in found.effective[k]
+        reads[p] = {a for k in cone for a in found.effective[k]
                     if a not in inside and a in producer}
 
     # Union-find of candidates sharing a step or reading each other's results.
@@ -340,25 +385,31 @@ def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
                 owner[k] = p
     blocked: set[int] = set()
     for p in candidates:
-        for q in reads[p]:
+        for a in reads[p]:
+            # The result of a candidate joins it; the result of a weight-only step joins
+            # the candidate whose cone holds that step.
+            q = producer[a]
             if q in parent:
                 parent[root(p)] = root(q)
+            elif q >= 0 and q in owner:
+                parent[root(p)] = root(owner[q])
             else:
-                blocked.add(root(p))            # reads a result that cannot join
+                blocked.add(p)                  # reads a result that cannot join
     components: dict[int, list[int]] = {}
     for p in candidates:
         components.setdefault(root(p), []).append(p)
 
     found_cones = []
     for r, members in components.items():
-        if root(r) in blocked or any(root(q) in blocked for q in members):
+        if any(q in blocked for q in members):
             continue
         cone_ops = set().union(*(reach[p] for p in members))
         wires = [w for p in members for w in wires_of(p)]
         if any(not free(w) for w in wires) or len(wires) > _CONE_BITS:
             continue
-        table = _weight(program, body, sorted(cone_ops), wires, out_context, found,
-                        dpp_index, dpp_table)
+        table = _weight(body, sorted(cone_ops), wires, out_context, found, tables)
+        if table is None:
+            continue
         pinned = _pinned(table, len(wires))
         if pinned is None:
             continue
@@ -372,36 +423,62 @@ def _cones(program: PPProgram, body: PPBody, contexts, found: Facts,
     return found_cones
 
 
-def _weight(program: PPProgram, body: PPBody, cone_ops: list[int], wires: list[int],
-            out_context: dict, found: Facts, dpp_index: dict[int, int],
-            dpp_table: tuple[Body, ...]) -> np.ndarray:
+def _weight(body: PPBody, cone_ops: list[int], wires: list[int], out_context: dict,
+            found: Facts, tables: DppTables) -> np.ndarray | None:
     """The weight of the steps `cone_ops` and of the observations the caller makes of
-    their results, as a table over the bits of `wires`, the first the most significant."""
-    builder = BodyBuilder(dpp_table)
-    mapped = {w: builder.fresh(1) for w in wires}
-    inputs = [mapped[w] for w in wires]
+    their results, as a table over the bits of `wires`, the first the most significant:
+    the contraction of their matrices, each a tensor of one axis per wire, over the wires
+    the cone computes.  `None` where a DPP the cone calls is beyond the bound of
+    `DppTables`."""
+    import cotengra
 
-    def wire(k: int, w: int) -> int:
-        if w in mapped:
-            return mapped[w]
-        bit = found.seen(k, w)
-        (c,) = builder.emit(Prim.const(bit if bit is not None else 0, 1), ())
-        return c
+    labels: dict[int, int] = {w: i for i, w in enumerate(wires)}
+    computed = {w for k in cone_ops for w in body.ops[k].outs}
+    arrays: list[np.ndarray] = []
+    inputs: list[tuple[int, ...]] = []
+
+    def fresh() -> int:
+        return len(labels) + len(arrays) + 1_000_000
+
+    def label(w: int) -> int:
+        if w not in labels:
+            labels[w] = len(labels)
+        return labels[w]
+
+    def fixed(bit: int) -> int:
+        """A label read as the constant `bit`."""
+        at = fresh()
+        arrays.append(np.array([1.0 - bit, float(bit)]))
+        inputs.append((at,))
+        return at
 
     for k in cone_ops:
         op = body.ops[k]
         callee = op.callee
-        target = callee if isinstance(callee, Prim) else dpp_index[callee]  # type: ignore[index]
-        outs = builder.emit(target, tuple(wire(k, w) for w in op.args))
-        mapped.update(zip(op.outs, outs))
+        prim = callee if isinstance(callee, Prim) else tables.prim(callee)  # type: ignore[arg-type]
+        if prim is None:
+            return None
+        args = []
+        for w in op.args:
+            if w in labels or w in computed:
+                args.append(label(w))
+            else:
+                bit = found.seen(k, w)
+                args.append(fixed(bit if bit is not None else 0))
+        arrays.append(prim.matrix.reshape((2,) * (prim.out_bits + prim.in_bits)))
+        inputs.append(tuple(label(w) for w in op.outs) + tuple(args))
     for w, context in out_context.items():
-        if context not in (READ, UNREAD) and w in mapped:
-            row = np.zeros((1, 2))
-            row[0, context] = 1.0
-            builder.emit(Prim.from_matrix(row), (mapped[w],))
-    root = builder.finish(inputs, ())
-    return np.asarray(semantics(Program(dpp_table + (root,), len(dpp_table))),
-                      dtype=float).ravel()
+        if context not in (READ, UNREAD) and (w in labels or w in computed):
+            arrays.append(np.array([1.0 - context, float(context)]))
+            inputs.append((label(w),))
+    read = {i for ins in inputs for i in ins}
+    for i in range(len(wires)):
+        if i not in read:
+            arrays.append(np.ones(2))
+            inputs.append((i,))
+    table = cotengra.array_contract(arrays, inputs, tuple(range(len(wires))),
+                                    optimize="greedy")
+    return np.asarray(table, dtype=float).ravel()
 
 
 def _pinned(table: np.ndarray, n: int) -> tuple[dict[int, int], float] | None:

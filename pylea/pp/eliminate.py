@@ -57,7 +57,7 @@ from pylea.ir.body import Body, BodyBuilder, Op
 from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program, discardable, intern
 from pylea.pp import gauss
-from pylea.pp.partial import READ, UNREAD, Facts, facts
+from pylea.pp.partial import READ, UNREAD, DppTables, Facts, facts
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
                          Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term, kinds_of)
 from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, Uniform
@@ -525,6 +525,8 @@ class _Eliminator:
         self._dpp_discardable = {i: whole[k] for i, k in self.dpp_index.items()}
         # The value of each term at numbers computed so far.
         self._terms: dict[tuple, float | tuple[float, ...] | None] = {}
+        # The matrices of the DPP bodies the cones of the discrete pass call.
+        self._dpp_tables = DppTables(program)
 
     # pass 1 -----------------------------------------------------------------------------
 
@@ -552,8 +554,8 @@ class _Eliminator:
         values: dict[int, Value | None] = dict(zip(body.inputs, inputs))
         numbers = {w: raw for w in body.inputs if values.get(w) is not None
                    and (raw := _raw(values[w])) is not None}  # type: ignore[arg-type]
-        found = instance.facts = facts(self.program, index, known, contexts, self.dpp_index,
-                                       self.dpp_table, numbers)
+        found = instance.facts = facts(self.program, index, known, contexts,
+                                       self._dpp_tables, numbers)
         self._contexts_of_calls(instance, body)
         # The bits each step knows: those of the discrete steps, and those comparisons and
         # maps of numbers give.
@@ -1326,9 +1328,10 @@ class _Lowering:
                     index[p] = tuple(outs[at:at + p.index_bits])
                     at += p.index_bits
             elif isinstance(callee, Draw):
+                if self.factors:
+                    # The constants of the updates of all its parameters, as one factor.
+                    _emit_factor(builder, math.fsum(p.log_factor for p in instance.draws[j]))
                 for p in instance.draws[j]:
-                    if self.factors:
-                        _emit_factor(builder, p.log_factor)
                     if p.rule is not None and p.index_bits:
                         index[p] = self._drawn(builder, p)
             elif j in instance.constants:
