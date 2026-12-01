@@ -97,13 +97,15 @@ class Part:
     """One part of the batched evaluation: `table`, of shape ``(2**out_bits, N)``, the
     semantics over the discrete outputs per sample divided by ``exp(log_scale)``;
     `outputs`, the value per sample of each continuous output, `None` for a discrete one;
-    and `draws`, the values of the sampled draws, in the order in which a walk of the main
-    body meets them, entering each call where it stands."""
+    and `draws`, the value per sample of each draw, in the order in which a walk of the
+    main body meets them, entering each call where it stands
+    (`pylea.pp.reference.parameters`), `None` for a draw not sampled: one with a Gauss
+    rule, or one no live step reads."""
 
     table: np.ndarray
     log_scale: float
     outputs: list[Numeric | None]
-    draws: list[Numeric]
+    draws: list[Numeric | None]
 
 
 class Batched:
@@ -281,7 +283,7 @@ class _Lowered:
         main body's continuous outputs: samples drawn from `rng`, the parameters of kind
         ``"argument"`` given by `arguments`."""
         matrices: dict[int, np.ndarray] = {}
-        self._draws: list[Numeric] = []
+        self._draws: list[Numeric | None] = []
         top = self.top
         body = self.e.program.bodies[top.body]
         inputs: dict[int, Numeric | None] = {}
@@ -394,12 +396,15 @@ class _Lowered:
                 values[w] = constant
         for j, op in enumerate(body.ops):
             if j in instance.removed:
+                self._draws.extend([None] * _draws_in(program, op.callee))
                 continue
             callee = op.callee
             args = [values.get(w) for w in op.args]
             where = lambda: self.e.describe(instance.body, j)  # noqa: E731
             if isinstance(callee, int):
                 inner = instance.calls.get(j)
+                if inner is not None and not self.numeric(inner):
+                    self._draws.extend([None] * _draws_in(program, callee))
                 if inner is not None and self.numeric(inner):
                     below = site.children.get(j) if site is not None else None
                     inner_body = program.bodies[callee]
@@ -414,9 +419,9 @@ class _Lowered:
                 continue                        # a constant, from the analysis
             if isinstance(callee, Draw):
                 drawn = self._drawn(callee, instance.draws[j], rng)
+                self._draws.append(drawn)
                 if drawn is not None:
                     values[op.outs[0]] = drawn
-                    self._draws.append(drawn)
             elif isinstance(callee, Apply):
                 if all(a is not None for a in args):
                     values[op.outs[0]] = _applied(callee.operation, args, where)
@@ -565,6 +570,16 @@ def _with_data(plan: Plan, matrices: dict[int, np.ndarray]) -> Plan:
                 slot, callee.in_bits, callee.out_bits, discardable, matrices[slot]))
         return leaf
     return replace(plan, leaves=tuple(filled(leaf) for leaf in plan.leaves))
+
+
+def _draws_in(program: PPProgram, callee) -> int:
+    """The number of draws a step meets: 1 for a draw, those of a call of a PP body
+    entered where they stand, 0 otherwise."""
+    if isinstance(callee, Draw):
+        return 1
+    if isinstance(callee, int) and isinstance(body := program.bodies[callee], PPBody):
+        return sum(_draws_in(program, op.callee) for op in body.ops)
+    return 0
 
 
 def _constant(v, n: int) -> Numeric | None:

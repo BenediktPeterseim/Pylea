@@ -29,7 +29,7 @@ class VariableNames:
         self._bit: dict[int, str] = {}
         self._used: set[str] = set()
         for i, x in enumerate(inputs):
-            self._add(tuple(b.wire for b in x.bits()), input_labels.get(i))
+            self._add(tuple(x._wires()), input_labels.get(i))
         for wires, label in sorted(labels.items(), key=lambda item: -len(item[0])):
             self._add(wires, label)
         for g in groups:

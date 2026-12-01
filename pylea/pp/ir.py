@@ -335,7 +335,8 @@ class Categorical:
         return len(self.row_of).bit_length() - 1 if self.row_of else 0
 
     def written(self, args: list[str], label: str | None) -> str:
-        if self.row_of:
+        # A draw from a table is the call of what `cpt` of the table returns.
+        if self.row_of or (label or "").endswith(".cpt"):
             return f"{label or 'cpt'}({args[0]})({', '.join(args[1:])})"
         return f"{label or 'categorical'}({args[0]})"
 

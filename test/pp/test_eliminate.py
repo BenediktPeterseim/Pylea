@@ -11,10 +11,10 @@ import pytest
 
 from pylea import (DPP, PP, Bool, Enum, ExactInferenceInfeasible, Phi, Probabilities,
                    Probability, Rate, Real, UInt, count, exp, flip, log, maximum, minimum,
-                   observe, prob)
+                   observe, prob, probability_mass_function)
 from pylea.ir.prim import Prim
 from pylea.ir.reference import semantics
-from pylea.pp.eliminate import eliminated_program
+from pylea.pp.eliminate import _Eliminator, eliminated_program
 from pylea.pp.ir import (Apply, Constant, Draw, Flip, Operation, PPBodyBuilder,
                          PPProgram)
 from pylea.pp.priors import Beta, Dirichlet, Gamma, Uniform
@@ -528,3 +528,141 @@ def test_eliminated_tables_equal_integration_over_their_rows():
     assert prob(two, method="exact") == pytest.approx(expected, rel=1e-13)
     # Each row is read twice through parents not known, so it has a rule of two points.
     assert "table(" in str(two.eliminated())
+
+
+# -- observations made in a caller, and what they fix ------------------------------------------
+
+@PP
+def coin(theta: Probability) -> Bool:
+    return flip(theta)
+
+
+def test_an_observation_in_the_caller_of_a_coin_flip_updates_its_parameter():
+    @PP
+    def three() -> Bool:
+        t = Probability.beta(2, 3)
+        for _ in range(3):
+            observe(coin(t))
+        return flip(t)
+
+    assert prob(three, method="exact") == pytest.approx(5 / 8, rel=1e-15)
+    # A factor and the mean of Beta(5, 3): no rule of several points, no call left.
+    listing = str(three.eliminated())
+    assert listing.count("= table()") == 1 and "f0" not in listing
+
+
+def test_a_reader_in_a_branch_a_known_selector_does_not_choose_is_no_reader():
+    @PP
+    def chosen() -> Bool:
+        p, q = Probability.beta(1, 1), Probability.beta(2, 3)
+        for _ in range(20):
+            observe(Bool.const(True).match({True: flip(q), False: flip(p)}))
+        return flip(p)
+
+    assert prob(chosen, method="exact") == pytest.approx(0.5, rel=1e-15)
+    # p is read by no coin flip but the last, so it needs no rule of several points.
+    assert str(chosen.eliminated()).count("= table()") == 1
+
+
+class Vote(Enum):
+    elements = ("con", "lab", "none")
+
+
+@PP
+def respondent(turnout: Probabilities[Bool], vote: Probabilities[Vote]) -> tuple[Bool, Vote]:
+    voted = Bool.cpt(turnout)()
+    choice = Vote.random(vote)
+    return voted, voted.match({True: choice, False: Vote.const("none")})
+
+
+def test_an_observed_variable_read_elsewhere_is_replaced_by_its_value():
+    records = [(True, "con")] * 3 + [(True, "lab")] + [(False, "none")] * 2
+
+    @PP
+    def next_vote() -> Vote:
+        turnout = Probabilities.dirichlet(Bool, [1, 1])
+        vote = Probabilities.dirichlet(Vote, [1, 1, 1])
+        for voted, choice in records:
+            v, c = respondent(turnout, vote)
+            observe(v == voted)
+            observe(c == choice)
+        return respondent(turnout, vote)[1]
+
+    # Turnout Beta(5, 3) and vote Dirichlet(4, 2, 1): every record is absorbed.
+    voting = 5 / 8
+    expected = {"con": voting * 4 / 7, "lab": voting * 2 / 7, "none": voting / 7 + 3 / 8}
+    found = probability_mass_function(next_vote, method="exact")
+    for element, p in expected.items():
+        assert found[element] == pytest.approx(p, rel=1e-13)
+    # Every record is absorbed: three factors, and one call, of the last respondent.
+    assert str(next_vote.eliminated()).count("= f") == 1
+
+
+def test_readers_observed_together_are_updated_together():
+    @PP
+    def both() -> Bool:
+        p, q = Probability.beta(1, 1), Probability.beta(2, 1)
+        observe(flip(p) & flip(q))
+        return flip(p)
+
+    assert prob(both, method="exact") == pytest.approx(2 / 3, rel=1e-15)
+    assert str(both.eliminated()).count("= table()") == 1
+
+
+def test_a_call_observed_in_two_ways_is_analysed_once_for_each():
+    @PP
+    def own() -> Bool:
+        return flip(Probability.beta(1, 1))
+
+    @PP
+    def calls() -> Bool:
+        for _ in range(4):
+            observe(own())
+        for _ in range(4):
+            observe(~own())
+        return own() | own()
+
+    eliminator = _Eliminator(calls.program(), calls._describe)
+    top, _ = eliminator.analyse(calls.program().root, [])
+    contexts = {key[2] for key in eliminator._closed}
+    assert contexts == {(1,), (0,), (None,)}
+    assert prob(calls, method="exact") == pytest.approx(0.75, rel=1e-15)
+
+
+def test_partial_evaluation_preserves_the_semantics():
+    @PP
+    def answer(p: Probability, q: Probability, w: Probabilities[Party]
+               ) -> tuple[Bool, Party, Bool]:
+        first = flip(p)
+        return first, Party.random(w), first.match({True: flip(q), False: Bool.const(False)})
+
+    rng = np.random.default_rng(4)
+    for _ in range(2):
+        a, b, c, d = rng.uniform(0.5, 3, size=4)
+        concentrations = list(rng.uniform(0.5, 3, size=3))
+        records = []
+        for _ in range(2):
+            first = bool(rng.random() < 0.6)
+            record = [first, ("con", "lab", "lib")[rng.integers(3)],
+                      first and bool(rng.random() < 0.5)]
+            for k in range(3):
+                if rng.random() < 0.3:
+                    record[k] = None                    # not observed
+            records.append(record)
+
+        @PP
+        def model() -> tuple[Bool, Bool]:
+            p, q = Probability.beta(a, b), Probability.beta(c, d)
+            w = Probabilities.dirichlet(Party, concentrations)
+            for record in records:
+                for value, result in zip(record, answer(p, q, w)):
+                    if value is not None:
+                        observe(result == value)
+            observe(flip(p) & flip(q))
+            x = Bool.const(True).match({True: flip(q), False: flip(p)})
+            _first, party, chosen = answer(p, q, w)
+            return x, (party == "lab") | chosen
+
+        # Degrees in the program as written: p and q five each, each stick three.
+        np.testing.assert_allclose(eliminated_semantics(model),
+                                   integrated(model, [5, 5, 3, 3]), rtol=1e-10, atol=1e-14)

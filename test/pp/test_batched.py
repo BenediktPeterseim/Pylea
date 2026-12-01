@@ -9,7 +9,8 @@ import pytest
 from pylea import (DPP, PP, Bool, Enum, Phi, Probabilities, Probability, Rate, Real, exp,
                    expectation, flip, maximum, minimum, observe, prob)  # noqa: F401
 from pylea.pp.batched import Batched, Real as PerSample
-from pylea.pp.reference import semantics_at
+from pylea.pp.priors import Dirichlet, DirichletRows
+from pylea.pp.reference import parameters, semantics_at
 
 
 class Party(Enum):
@@ -78,9 +79,27 @@ def model(seed: int) -> PP:
     return random_model
 
 
-def per_sample(part, i: int) -> list:
-    """The values the part drew at sample `i`, as the oracle takes them."""
-    return [d.value[i] if isinstance(d, PerSample) else d[i] for d in part.draws]
+def per_sample(part, program, i: int) -> list:
+    """The values the part drew at sample `i`, as the oracle takes them; a draw the part
+    does not sample, which no live step reads, at a value of its prior."""
+    return [_any_value(prior) if d is None else d.value[i] if isinstance(d, PerSample)
+            else d[i] for d, prior in zip(part.draws, parameters(program))]
+
+
+def sampled_at(part, i: int) -> list:
+    """The values of the draws the part sampled, at sample `i`."""
+    return [d.value[i] if isinstance(d, PerSample) else d[i]
+            for d in part.draws if d is not None]
+
+
+def _any_value(prior):
+    """A value `prior` can draw."""
+    if isinstance(prior, DirichletRows):
+        return np.array([np.array(row) / sum(row) for row in prior.rows])
+    if isinstance(prior, Dirichlet):
+        return np.array(prior.concentrations) / sum(prior.concentrations)
+    low, high = prior.support
+    return low if math.isinf(high) else (low + high) / 2
 
 
 def everything_sampled(f: PP, index_bits: int = 3) -> Batched:
@@ -97,7 +116,8 @@ def test_each_batched_value_equals_the_oracle_at_that_samples_values():
         table = part.table * math.exp(part.log_scale)
         for i in range(table.shape[1]):
             np.testing.assert_allclose(table[:, i],
-                                       semantics_at(f.program(), per_sample(part, i)).ravel(),
+                                       semantics_at(f.program(),
+                                                    per_sample(part, f.program(), i)).ravel(),
                                        rtol=1e-12, atol=1e-300)
 
 
@@ -114,7 +134,7 @@ def test_parameters_with_gauss_rules_give_the_values_of_elimination():
     part = batched.part(np.random.default_rng(0))
     table = part.table * math.exp(part.log_scale)
     for i in range(table.shape[1]):
-        (theta,) = per_sample(part, i)
+        (theta,) = sampled_at(part, i)
         fixed = mixed.do(theta=float(theta))
         expected = np.asarray(fixed.eliminated().distribution()).ravel()
         np.testing.assert_allclose(table[:, i] / table[:, i].sum(), expected, rtol=1e-12)
@@ -150,7 +170,7 @@ def test_a_term_of_terms_is_computed_after_its_arguments():
     part = everything_sampled(nested).part(np.random.default_rng(2))
     table = part.table * math.exp(part.log_scale)
     for i in range(table.shape[1]):
-        (theta,) = per_sample(part, i)
+        (theta,) = sampled_at(part, i)
         q = theta * theta / (1 - (1 - theta) ** 2)
         r = q * q / (1 - (1 - q) ** 2)
         np.testing.assert_allclose(table[:, i], [1 - r, r], rtol=1e-12)
@@ -325,7 +345,8 @@ def test_each_batched_row_equals_the_oracle_at_that_samples_values():
     for i in range(table.shape[1]):
         np.testing.assert_allclose(table[:, i],
                                    semantics_at(from_a_table.program(),
-                                                per_sample(part, i)).ravel(),
+                                                per_sample(part, from_a_table.program(),
+                                                           i)).ravel(),
                                    rtol=1e-12, atol=1e-300)
 
 

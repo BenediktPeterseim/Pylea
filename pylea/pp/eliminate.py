@@ -55,9 +55,9 @@ from pylea.compile.lower import ExactInferenceInfeasible
 from pylea.pp.fragment import BatchedEvaluationInfeasible
 from pylea.ir.body import Body, BodyBuilder, Op
 from pylea.ir.prim import Prim, Tag
-from pylea.ir.program import Program, intern
-from pylea.ir.reference import semantics
+from pylea.ir.program import Program, discardable, intern
 from pylea.pp import gauss
+from pylea.pp.partial import READ, UNREAD, Facts, facts
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
                          Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term, kinds_of)
 from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, Uniform
@@ -448,7 +448,8 @@ class _Instance:
 
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "rows",
                  "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
-                 "known")
+                 "known", "contexts", "facts", "call_contexts", "moved", "absorbed",
+                 "accounted", "weighty")
 
     def __init__(self, body: int):
         self.body = body
@@ -477,6 +478,22 @@ class _Instance:
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
         self.log_factors: list[float] = []
+        # What the caller knows of each output: read, not read, or observed to a bit.
+        self.contexts: tuple[int | None, ...] = ()
+        # The known bits, effective arguments and pins of the discrete steps.
+        self.facts: Facts = Facts()
+        # The contexts each call of a PP body here is analysed with.
+        self.call_contexts: dict[int, tuple[int | None, ...]] = {}
+        # The cones passed into the calls whose results they observe, by index.
+        self.moved: set[int] = set()
+        # The steps whose pinned results rule 2 absorbed.
+        self.absorbed: set[int] = set()
+        # The outputs whose observation by the caller a removed or passed-on cone's
+        # weight includes, so that the lowering does not make it again.
+        self.accounted: set[int] = set()
+        # Whether the lowered call carries weight: an observation, a factor, or a call
+        # that does.
+        self.weighty = False
 
 
 class _Eliminator:
@@ -500,41 +517,68 @@ class _Eliminator:
             i for i, b in enumerate(program.bodies) if isinstance(b, Body))}
         self.dpp_table = tuple(b.with_callees(self.dpp_index.__getitem__)
                                for b in program.bodies if isinstance(b, Body))
-        # Per PP body, the op producing each wire and the ops reading it.
-        self._graphs: dict[int, tuple[dict[int, int], dict[int, list[int]]]] = {}
+        # Whether each DPP body, by its index in the program, has columns summing to 1.
+        whole: dict[int, bool] = {}
+        for k in range(len(self.dpp_table)):
+            if k not in whole:
+                whole.update(discardable(Program(self.dpp_table, k)))
+        self._dpp_discardable = {i: whole[k] for i, k in self.dpp_index.items()}
         # The value of each term at numbers computed so far.
         self._terms: dict[tuple, float | tuple[float, ...] | None] = {}
 
     # pass 1 -----------------------------------------------------------------------------
 
     def analyse(self, index: int, inputs: list[Value | None],
-                input_bits: list[int | None] | None = None
+                input_bits: list[int | None] | None = None,
+                contexts: tuple[int | None, ...] | None = None
                 ) -> tuple[_Instance, list[Value | None]]:
+        """The analysis of a call of body `index` with the values `inputs` of its
+        continuous inputs, the bits `input_bits` its caller knows its discrete inputs to
+        hold, and the `contexts` of its outputs (`pylea.pp.partial`), and the values of its
+        continuous outputs.  A call with a discrete interface is analysed once for each
+        distinct body, known bits and contexts."""
         body = self.program.bodies[index]
         assert isinstance(body, PPBody)
         kinds = kinds_of(body)
         closed = all(isinstance(kinds[w], int) for w in body.inputs + body.outputs)
         known = tuple(input_bits or [None] * len(body.inputs))
-        if closed and (index, known) in self._closed:
-            return self._closed[(index, known)]
+        contexts = tuple(contexts) if contexts is not None else (READ,) * len(body.outputs)
+        key = (index, known, contexts)
+        if closed and key in self._closed:
+            return self._closed[key]
         instance = _Instance(index)
         instance.known = known
+        instance.contexts = contexts
         values: dict[int, Value | None] = dict(zip(body.inputs, inputs))
-        # The wires known to hold a constant bit, as the inputs a caller sets to constants.
-        bits: dict[int, int] = {w: b for w, b in zip(body.inputs, known) if b is not None}
+        numbers = {w: raw for w in body.inputs if values.get(w) is not None
+                   and (raw := _raw(values[w])) is not None}  # type: ignore[arg-type]
+        found = instance.facts = facts(self.program, index, known, contexts, self.dpp_index,
+                                       self.dpp_table, numbers)
+        self._contexts_of_calls(instance, body)
+        # The bits each step knows: those of the discrete steps, and those comparisons and
+        # maps of numbers give.
+        bits: dict[int, int] = {}
+
+        def seen(j: int, w: int) -> int | None:
+            found_bit = found.seen(j, w)
+            return found_bit if found_bit is not None else bits.get(w)
+
         for j, op in enumerate(body.ops):
             callee = op.callee
             if isinstance(callee, Prim) and callee.tag is Tag.CONST:
                 value, n = callee.params
                 bits.update((w, (value >> (n - 1 - i)) & 1) for i, w in enumerate(op.outs))
             elif isinstance(callee, Term):
-                values[op.outs[0]] = self._term(callee, op.args, values, bits, index, j,
-                                                instance)
+                values[op.outs[0]] = self._term(callee, op.args, values,
+                                                {w: b for w in op.args
+                                                 if (b := seen(j, w)) is not None},
+                                                index, j, instance)
             elif isinstance(callee, int):
                 callee_body = self.program.bodies[callee]
                 if isinstance(callee_body, PPBody):
                     inner, outs = self.analyse(callee, [values.get(w) for w in op.args],
-                                               [bits.get(w) for w in op.args])
+                                               [seen(j, w) for w in op.args],
+                                               instance.call_contexts[j])
                     instance.calls[j] = inner
                     values.update(zip(op.outs, outs))
             elif isinstance(callee, Draw):
@@ -607,7 +651,7 @@ class _Eliminator:
             elif isinstance(callee, Categorical):
                 point = values[op.args[0]]
                 if callee.row_of:
-                    parents = [bits.get(w) for w in op.args[1:]]
+                    parents = [seen(j, w) for w in op.args[1:]]
                     if all(b is not None for b in parents):
                         pattern = 0
                         for b in parents:
@@ -623,7 +667,7 @@ class _Eliminator:
         instance.values = {w: v for w, v in values.items() if v is not None}
         result = instance, [values.get(w) for w in body.outputs]
         if closed:
-            self._closed[(index, known)] = result
+            self._closed[key] = result
         return result
 
     def _term(self, term: Term, args: tuple[int, ...], values: dict, bits: dict[int, int],
@@ -810,15 +854,182 @@ class _Eliminator:
         return list(found.values())
 
     def decide(self, top: _Instance) -> None:
-        """Rule 2 for every coin flip and categorical draw it applies to."""
-        for instance in self._instances(top):
-            body = self.program.bodies[instance.body]
-            assert isinstance(body, PPBody)
-            for j, poly in instance.flips.items():
-                self._observed_flip(instance, body, j, poly)
-            for j, point in instance.categoricals.items():
-                if isinstance(point, Point) and point.sticks:
-                    self._observed_categorical(instance, body, j, point)
+        """Rule 2 for every coin flip and categorical draw whose result a cone pins, every
+        cone whose steps all became absorbed or were passed into a call removed with its
+        constant kept as a factor, then the steps no live step reads removed."""
+        instances = self._instances(top)
+        for instance in instances:
+            self._absorb(instance)
+        for instance in reversed(instances):            # callees first
+            self._live(instance)
+
+    def _contexts_of_calls(self, instance: _Instance, body: PPBody) -> None:
+        """Nothing, having given each call of a PP body in `instance` the contexts of its
+        outputs: observed to the bits a cone of its own results alone pins, which the call
+        then accounts for (the cone is passed into it); not read where no step reads them
+        effectively; read otherwise."""
+        kinds = kinds_of(body)
+        found = instance.facts
+        out_context = {w: instance.contexts[i] for i, w in enumerate(body.outputs)}
+        for c, cone in enumerate(found.cones):
+            if len(cone.producers) == 1:
+                (p,) = cone.producers
+                if p >= 0 and isinstance(callee := body.ops[p].callee, int) and isinstance(
+                        self.program.bodies[callee], PPBody):
+                    instance.moved.add(c)
+                    instance.removed.update(cone.ops)
+                    instance.log_factors.append(cone.log_constant)
+                    instance.accounted.update(cone.observed)
+        for j, op in enumerate(body.ops):
+            callee = op.callee
+            if not (isinstance(callee, int) and isinstance(self.program.bodies[callee],
+                                                           PPBody)):
+                continue
+            contexts: list[int | None] = []
+            for w in op.outs:
+                pin = found.pins.get(w)
+                if not isinstance(kinds[w], int):
+                    contexts.append(READ)
+                elif pin is not None and pin[1] in instance.moved:
+                    contexts.append(pin[0])
+                elif not found.readers.get(w) and out_context.get(w, UNREAD) is UNREAD:
+                    contexts.append(UNREAD)
+                else:
+                    contexts.append(READ)
+            instance.call_contexts[j] = tuple(contexts)
+
+    def _absorb(self, instance: _Instance) -> None:
+        """Nothing, having applied rule 2 to every coin flip and categorical draw of
+        parameters in `instance` whose results a cone pins, and removed each cone whose
+        producers were all absorbed."""
+        body = self.program.bodies[instance.body]
+        assert isinstance(body, PPBody)
+        found = instance.facts
+        for c, cone in enumerate(found.cones):
+            if c in instance.moved:
+                continue
+            for p in cone.producers:
+                if p < 0 or p in instance.absorbed:
+                    continue
+                outs = body.ops[p].outs
+                if not all(w in cone.pinned for w in outs):
+                    continue
+                pattern = 0
+                for w in outs:
+                    pattern = (pattern << 1) | cone.pinned[w]
+                read = instance.categoricals.get(p)
+                if p in instance.flips and self._absorb_flip(instance.flips[p], pattern):
+                    instance.absorbed.add(p)
+                elif isinstance(read, Point) and read.sticks and self._absorb_categorical(
+                        body.ops[p].callee, read, pattern):  # type: ignore[arg-type]
+                    instance.absorbed.add(p)
+            instance.removed.update(instance.absorbed & cone.producers)
+            # The cone's weight is its constant once every step whose results it pins is
+            # absorbed: it does not depend on the results of the others.
+            if all(p in instance.absorbed or not any(
+                    w in cone.pinned for w in self._wires_of(body, p))
+                   for p in cone.producers):
+                instance.removed.update(cone.ops)
+                instance.log_factors.append(cone.log_constant)
+                instance.accounted.update(cone.observed)
+
+    @staticmethod
+    def _wires_of(body: PPBody, p: int) -> tuple[int, ...]:
+        """The wires of producer `p` of a cone: the results of step `p`, or the input wire
+        ``-1 - p``."""
+        return body.ops[p].outs if p >= 0 else (-1 - p,)
+
+    def _live(self, instance: _Instance) -> None:
+        """Nothing, having removed the steps of `instance` that nothing live reads and that
+        carry no weight, and found whether the call carries weight."""
+        body = self.program.bodies[instance.body]
+        assert isinstance(body, PPBody)
+        kinds = kinds_of(body)
+        found = instance.facts
+        live: set[int] = set()
+        weighty = instance.zero or math.fsum(instance.log_factors) != 0
+        for i, w in enumerate(body.outputs):
+            if instance.contexts[i] is READ or not isinstance(kinds[w], int):
+                live.add(w)
+            elif _observed_here(instance, body, w):
+                live.add(w)                     # an observation the lowering makes here
+                weighty = True
+        for j in range(len(body.ops) - 1, -1, -1):
+            if j in instance.removed:
+                continue
+            op = body.ops[j]
+            callee = op.callee
+            needed = any(w in live for w in op.outs)
+            weight = False
+            if isinstance(callee, Prim):
+                weight = not op.outs or not callee.is_discardable
+            elif isinstance(callee, int):
+                inner = instance.calls.get(j)
+                weight = (not self._dpp_discardable[callee] if inner is None
+                          else inner.weighty)
+            elif isinstance(callee, Draw):
+                weight = any(p.observed_true or p.observed_false or p.survived
+                             for p in instance.draws[j])
+            elif isinstance(callee, Term):
+                weight = True
+            if not (needed or weight):
+                instance.removed.add(j)
+                continue
+            weighty = weighty or weight
+            live.update(found.effective[j])
+            live.update(w for w in op.args if not isinstance(kinds[w], int))
+        instance.weighty = weighty
+
+    def _absorb_flip(self, poly: Poly, value: int) -> bool:
+        """Whether rule 2 absorbs a coin flip of probability `poly` observed to `value`,
+        having made its update: a flip of ``u`` or ``1 - u`` of a Beta parameter or stick,
+        or of the survival ``exp(-t lam)`` of a Gamma rate observed to survive."""
+        params = poly.params()
+        if len(params) != 1:
+            return False
+        p = params[0]
+        one = Poly.const(1)
+        if p.kind == "beta":
+            atom = Poly.atom((p, None))
+            if _equal(poly, atom):
+                true = value == 1
+            elif _equal(poly, one + atom.scaled(Fraction(-1))):
+                true = value == 0
+            else:
+                return False
+            if true:
+                p.observed_true += 1
+            else:
+                p.observed_false += 1
+            return True
+        atoms = _single_atom(poly)
+        atom_t = atoms[0][0][1] if atoms else None
+        if atom_t is None:
+            return False
+        atom = Poly.atom((p, atom_t))
+        if (_equal(poly, atom) and value == 1) or (
+                _equal(poly, one + atom.scaled(Fraction(-1))) and value == 0):
+            p.survived += atom_t
+            return True
+        return False
+
+    @staticmethod
+    def _absorb_categorical(callee: Categorical, point: Point, pattern: int) -> bool:
+        """Whether rule 2 absorbs a categorical draw from `point` observed to the bit
+        pattern `pattern`, having updated its sticks."""
+        if pattern not in callee.patterns:
+            return False
+        element = callee.patterns.index(pattern)
+        if element not in point.support:
+            # An element of probability 0: the draw stays, and gives the run weight 0.
+            return False
+        position = point.support.index(element)
+        for k, stick in enumerate(point.sticks):
+            if k < position:
+                stick.observed_false += 1
+            elif k == position:
+                stick.observed_true += 1
+        return True
 
     def bases(self, top: _Instance) -> None:
         """The base time of every Gamma rate: the largest of which each time a remaining
@@ -918,161 +1129,6 @@ class _Eliminator:
                 instance.forms = {}
             self.bases(top)
             self.forms(top)
-
-    def _observed_flip(self, instance: _Instance, body: PPBody, j: int, poly: Poly) -> bool:
-        """Whether rule 2 removes the coin flip at `j`, having made its update."""
-        weights = self._cone_weights(instance, body, j)
-        if weights is None:
-            return False
-        observed = [v for v, w in enumerate(weights) if w > 0]
-        if len(observed) != 1:
-            return False
-        value, weight = observed[0], weights[observed[0]]
-        params = poly.params()
-        if len(params) != 1:
-            return False
-        p = params[0]
-        one = Poly.const(1)
-        if p.kind == "beta":
-            atom = Poly.atom((p, None))
-            if _equal(poly, atom):
-                updated = "true" if value == 1 else "false"
-            elif _equal(poly, one + atom.scaled(Fraction(-1))):
-                updated = "false" if value == 1 else "true"
-            else:
-                return False
-            if updated == "true":
-                p.observed_true += 1
-            else:
-                p.observed_false += 1
-        else:
-            atoms = _single_atom(poly)
-            atom_t = atoms[0][0][1] if atoms else None
-            if atom_t is None:
-                return False
-            atom = Poly.atom((p, atom_t))
-            if _equal(poly, atom) and value == 1:
-                p.survived += atom_t
-            elif _equal(poly, one + atom.scaled(Fraction(-1))) and value == 0:
-                p.survived += atom_t
-            else:
-                return False
-        instance.removed.add(j)
-        instance.removed.update(self._cone(body, j))
-        instance.log_factors.append(math.log(weight))
-        return True
-
-    def _observed_categorical(self, instance: _Instance, body: PPBody, j: int,
-                              point: Point) -> bool:
-        weights = self._cone_weights(instance, body, j)
-        if weights is None:
-            return False
-        op = body.ops[j]
-        callee = op.callee
-        assert isinstance(callee, Categorical)
-        observed = [v for v, w in enumerate(weights) if w > 0]
-        if len(observed) != 1 or observed[0] not in callee.patterns:
-            return False
-        element = callee.patterns.index(observed[0])
-        if element not in point.support:
-            # An element of probability 0: the coin flip stays, and gives the run weight 0.
-            return False
-        position = point.support.index(element)
-        for k, stick in enumerate(point.sticks):
-            if k < position:
-                stick.observed_false += 1
-            elif k == position:
-                stick.observed_true += 1
-        instance.removed.add(j)
-        instance.removed.update(self._cone(body, j))
-        instance.log_factors.append(math.log(weights[observed[0]]))
-        return True
-
-    def _graph(self, body: PPBody) -> tuple[dict[int, int], dict[int, list[int]]]:
-        """The op producing each wire of `body`, and the ops reading each wire."""
-        key = id(body)
-        found = self._graphs.get(key)
-        if found is None:
-            producer = {w: k for k, op in enumerate(body.ops) for w in op.outs}
-            readers: dict[int, list[int]] = {}
-            for k, op in enumerate(body.ops):
-                for w in op.args:
-                    readers.setdefault(w, []).append(k)
-            found = self._graphs[key] = (producer, readers)
-        return found
-
-    def _cone(self, body: PPBody, j: int) -> set[int]:
-        """The positions of the ops of the observation cone of op `j`, or the empty set
-        where it has none: ops reachable from its results that read only the cone's wires
-        and constants, whose results nothing else reads and no output names."""
-        found = self._cone_or_none(body, j)
-        return found if found is not None else set()
-
-    def _cone_or_none(self, body: PPBody, j: int) -> set[int] | None:
-        wires = set(body.ops[j].outs)
-        producer, readers = self._graph(body)
-        cone: set[int] = set()
-        frontier = list(wires)
-        while frontier:
-            w = frontier.pop()
-            for k in readers.get(w, []):
-                if k in cone:
-                    continue
-                op = body.ops[k]
-                if not (isinstance(op.callee, Prim) or (
-                        isinstance(op.callee, int)
-                        and isinstance(self.program.bodies[op.callee], Body))):
-                    return None
-                cone.add(k)
-                for a in op.args:
-                    if a not in wires:
-                        source = producer.get(a)
-                        if source is None:
-                            return None
-                        sop = body.ops[source]
-                        if not (isinstance(sop.callee, Prim) and sop.callee.tag is Tag.CONST
-                                and source != j):
-                            return None
-                        cone.add(source)
-                        wires.update(sop.outs)
-                wires.update(op.outs)
-                frontier.extend(op.outs)
-        if not cone:
-            return None
-        if any(w in wires for w in body.outputs):
-            return None
-        for w in wires:
-            if any(k not in cone and k != j for k in readers.get(w, [])):
-                return None
-        return cone
-
-    def _cone_weights(self, instance: _Instance, body: PPBody, j: int) -> list[float] | None:
-        """The weight the observation cone of op `j` gives each value of its results."""
-        cone = self._cone_or_none(body, j)
-        if cone is None:
-            return None
-        if any(k in instance.removed for k in cone):
-            return None
-        dpp_index, bodies = self.dpp_index, self.dpp_table
-        builder = BodyBuilder(bodies)
-        kinds = kinds_of(body)
-        mapped: dict[int, int] = {}
-        inputs = []
-        for w in body.ops[j].outs:
-            kind = kinds[w]
-            assert isinstance(kind, int)
-            mapped[w] = builder.fresh(kind)
-            inputs.append(mapped[w])
-        for k in sorted(cone):
-            op = body.ops[k]
-            callee = op.callee
-            assert isinstance(callee, (Prim, int))              # what a cone holds
-            target = dpp_index[callee] if isinstance(callee, int) else callee
-            outs = builder.emit(target, tuple(mapped[w] for w in op.args))
-            mapped.update(zip(op.outs, outs))
-        root = builder.finish(inputs, ())
-        program = Program(bodies + (root,), len(bodies))
-        return [float(x) for x in semantics(program).ravel()]
 
     # pass 3 -----------------------------------------------------------------------------
 
@@ -1213,15 +1269,38 @@ class _Lowering:
         for p in incoming:
             index[p] = tuple(builder.fresh(1) for _ in range(p.index_bits))
             inputs.extend(index[p])
+        found = instance.facts
+        consts: dict[int, int] = {}
+
+        def constant(bit: int) -> int:
+            if bit not in consts:
+                (consts[bit],) = builder.emit(Prim.const(bit, 1), ())
+            return consts[bit]
+
+        def read(j: int | None, w: int) -> int:
+            """The wire step `j` (`None` for an output) reads for `w`: the value a cone
+            pins `w` to, outside that cone or where rule 2 removed the step computing it;
+            the wire itself; or a constant, for a wire no live step computes, which the
+            step does not depend on."""
+            pin = found.pins.get(w)
+            if pin is not None and (w not in wires or j is None
+                                    or j not in found.cones[pin[1]].ops):
+                return constant(pin[0])
+            if w in wires:
+                return wires[w]
+            bit = found.seen(j, w) if j is not None else found.bits.get(w)
+            return constant(bit if bit is not None else 0)
+
         for j, op in enumerate(body.ops):
             if j in instance.removed:
                 continue
             callee = op.callee
             if isinstance(callee, Prim):
-                outs = builder.emit(callee, tuple(wires[w] for w in op.args))
+                outs = builder.emit(callee, tuple(read(j, w) for w in op.args))
                 wires.update(zip(op.outs, outs))
             elif isinstance(callee, int) and isinstance(program.bodies[callee], Body):
-                outs = builder.emit(self.dpp_index[callee], tuple(wires[w] for w in op.args))
+                outs = builder.emit(self.dpp_index[callee],
+                                    tuple(read(j, w) for w in op.args))
                 wires.update(zip(op.outs, outs))
             elif isinstance(callee, int):
                 inner = instance.calls[j]
@@ -1234,13 +1313,13 @@ class _Lowering:
                     below = site.children[j] = _Site(inner)
                 child, outgoing = self.lower(inner, passed, below)
                 args = list(sample) if below is not None else []
-                args.extend(wires[w] for w in op.args if isinstance(kinds[w], int))
+                args.extend(read(j, w) for w in op.args if isinstance(kinds[w], int))
                 for p in passed:
                     args.extend(index[p])
                 outs = builder.emit(child, tuple(args))
                 at = 0
-                for w in op.outs:
-                    if isinstance(kinds[w], int):
+                for w, context in zip(op.outs, inner.contexts):
+                    if isinstance(kinds[w], int) and context is READ:
                         wires[w] = outs[at]
                         at += 1
                 for p in outgoing:
@@ -1262,7 +1341,7 @@ class _Lowering:
                 self.slots.append((site, j))
                 # A draw from a table whose parents are not known reads them beside the
                 # sample index.
-                parents = (tuple(wires[w] for w in op.args[1:])
+                parents = (tuple(read(j, w) for w in op.args[1:])
                            if isinstance(callee, Categorical) and callee.row_of
                            and j not in instance.rows else ())
                 outs = builder.emit(Prim.data_table(
@@ -1273,17 +1352,25 @@ class _Lowering:
             elif isinstance(callee, Flip):
                 (wires[op.outs[0]],) = self._flip(builder, instance.forms[j], index)
             elif isinstance(callee, Categorical):
-                read = instance.categoricals[j]
-                if isinstance(read, Table):
-                    outs = self._from_table(builder, callee, read,
-                                            tuple(wires[w] for w in op.args[1:]), index)
+                point = instance.categoricals[j]
+                if isinstance(point, Table):
+                    outs = self._from_table(builder, callee, point,
+                                            tuple(read(j, w) for w in op.args[1:]), index)
                 else:
-                    outs = self._categorical(builder, callee, read, index)
+                    outs = self._categorical(builder, callee, point, index)
                 wires.update(zip(op.outs, outs))
         if instance.zero:
             (one,) = builder.emit(Prim.const(1, 1), ())
             builder.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,))
-        outputs = [wires[w] for w in body.outputs if isinstance(kinds[w], int)]
+        for w in body.outputs:
+            if isinstance(kinds[w], int) and _observed_here(instance, body, w):
+                row = np.zeros((1, 2))
+                row[0, instance.contexts[body.outputs.index(w)]] = 1.0  # type: ignore[index]
+                # The wire itself: the observation is part of the weight of its cone.
+                builder.emit(Prim.from_matrix(row), (wires[w] if w in wires
+                                                     else read(None, w),))
+        outputs = [read(None, w) for w, context in zip(body.outputs, instance.contexts)
+                   if isinstance(kinds[w], int) and context is READ]
         returned = _wide(_params_of(instance.values.get(w) for w in body.outputs))
         outgoing = [p for p in returned if p not in incoming]
         for p in outgoing:
@@ -1398,6 +1485,14 @@ class _Lowering:
             return builder.emit(Prim.ite(callee.out_bits), (bits[0], *high, *low))
 
         return chosen(parents, leaves)
+
+
+def _observed_here(instance: _Instance, body: PPBody, w: int) -> bool:
+    """Whether the lowering of `instance` makes the observation of its output `w` that
+    its caller asked for: unless no observation was asked for, or the weight of a cone
+    removed by rule 2 or passed into a call includes it."""
+    context = instance.contexts[body.outputs.index(w)]
+    return context is not READ and context is not UNREAD and w not in instance.accounted
 
 
 def _read_params(v: Value) -> list[Param]:
