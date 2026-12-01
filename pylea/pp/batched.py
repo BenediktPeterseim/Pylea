@@ -58,8 +58,9 @@ from pylea.pp.eliminate import (Linear, Opaque, Param, Point, Poly, Table, _Elim
                                 _Instance,
                                 _Lowering, _Site, _number_of)
 from pylea.pp.fragment import BatchedEvaluationInfeasible, analysis
-from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
-                         Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term, kinds_of)
+from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip,
+                         Given, Map, Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term,
+                         kinds_of)
 from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, LogNormal, Normal, Uniform
 
 # A sample's mass may lie at most this far below the largest of its part, as a factor, for
@@ -249,7 +250,7 @@ class _Lowered:
         self.index_bits = index_bits
         self.N = 1 << index_bits
         # The constant factors of rule 2 cancel in every answer, which is normalised.
-        lowering = _Lowering(eliminator, index_bits, factors=False)
+        lowering = self._lowering = _Lowering(eliminator, index_bits, factors=False)
         self.site = _Site(top) if lowering.reads_index(top) else None
         body, _ = lowering.lower(top, [], self.site)
         table = list(lowering.table)
@@ -414,6 +415,9 @@ class _Lowered:
                         if v is not None and w not in values:
                             values[w] = v
                 continue
+            if isinstance(callee, Given):
+                self._records(instance, site, j, callee, args, rng, matrices)
+                continue
             if any(w in values for w in op.outs) and not (
                     j in instance.data or j in instance.terms):
                 continue                        # a constant, from the analysis
@@ -450,6 +454,29 @@ class _Lowered:
                                                        instance.rows.get(j))
         return values
 
+    def _records(self, instance: _Instance, site: _Site | None, j: int, given: Given,
+                 args: list, rng: np.random.Generator, matrices: dict) -> None:
+        """Nothing, having computed the values per sample of each call of a kept record of
+        `given`, the step at `j`, in the order the lowering made them."""
+        program = self.e.program
+        target = program.bodies[given.body]
+        sites = iter(site.records.get(j, []) if site is not None else [])
+        for (inputs, _), (inner, count) in zip(given.records, instance.given[j]):
+            for _ in range(count):
+                if (inner is None or len(inner.removed) == len(target.ops)
+                        or not self.numeric(inner)):
+                    self._draws.extend([None] * _draws_in(program, given.body))
+                    continue
+                free = iter(args)
+                values = {}
+                for w, v in zip(target.inputs, inputs):
+                    if v is None:
+                        a = next(free)
+                        if a is not None:
+                            values[w] = a
+                below = next(sites) if self._lowering.reads_index(inner) else None
+                self._run(inner, below, values, rng, matrices)
+
     def numeric(self, instance: _Instance) -> bool:
         """Whether a call needs its values per sample: something in it, or below it, is
         sampled or computed per sample."""
@@ -457,7 +484,9 @@ class _Lowered:
         if found is None:
             found = bool(instance.data or instance.terms) or any(
                 p.sampled for params in instance.draws.values() for p in params) or any(
-                self.numeric(inner) for inner in instance.calls.values())
+                self.numeric(inner) for inner in instance.calls.values()) or any(
+                inner is not None and self.numeric(inner)
+                for records in instance.given.values() for inner, _ in records)
             self._numeric[id(instance)] = found
         return found
 
@@ -574,11 +603,14 @@ def _with_data(plan: Plan, matrices: dict[int, np.ndarray]) -> Plan:
 
 def _draws_in(program: PPProgram, callee) -> int:
     """The number of draws a step meets: 1 for a draw, those of a call of a PP body
-    entered where they stand, 0 otherwise."""
+    entered where they stand, those of each record of a `Given` as often as it occurs, 0
+    otherwise."""
     if isinstance(callee, Draw):
         return 1
     if isinstance(callee, int) and isinstance(body := program.bodies[callee], PPBody):
         return sum(_draws_in(program, op.callee) for op in body.ops)
+    if isinstance(callee, Given):
+        return sum(callee.counts) * _draws_in(program, callee.body)
     return 0
 
 

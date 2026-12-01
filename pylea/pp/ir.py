@@ -2,8 +2,9 @@
 
 A `PPBody` is a `pylea.ir.body.Body` whose wires each have a kind: a width in bits, as in
 a `Body`, `SCALAR`, a real number, `Simplex(k)`, a point of the probability simplex over
-`k` elements, or `Rows(r, k)`, a table of `r` such points, one per row.  Its ops call a `pylea.ir.prim.Prim`, which reads and writes one-bit
-wires as in a `Body`, another body by index, or one of the continuous operations:
+`k` elements, or `Rows(r, k)`, a table of `r` such points, one per row.  Its ops call a
+`pylea.ir.prim.Prim`, which reads and writes one-bit wires as in a `Body`, another body
+by index, or one of the continuous operations:
 
     Draw(prior)                     ()            -> (x,)        a draw from a prior
     Constant(value)                 ()            -> (x,)        a number
@@ -26,6 +27,8 @@ wires as in a `Body`, another body by index, or one of the continuous operations
     Term(kind, body, ...)           (x, ...)      -> (y,)        prob, probability mass
                                                                  function or expectation of
                                                                  the program `body` at x
+    Given(body, records, counts)    (x, ...)      -> ()          the program `body`
+                                                                 observed on records
 
 `Flip` and `Categorical` are the discrete primitives whose probabilities are continuous
 arguments: they turn a parameter into discrete variables.  `Compare` and a `Map` into
@@ -401,9 +404,53 @@ class Term:
         return f"{self.kind}({', '.join([label or f'body#{self.body}'] + args)})"
 
 
+@dataclass(frozen=True, slots=True)
+class Given:
+    """The program whose main body is `body` called once per record and its outputs
+    observed: ``records[r]`` holds the value of each input wire of `body` in record `r`,
+    a bit, a number for a continuous wire, or `None` for a wire without a column, which
+    takes the op's arguments in order; and the bit each output wire is observed to hold,
+    `None` where it is not observed.  ``counts[r]`` is the number of records equal to
+    `r`.  Its weight is the product over the records of the probability of the
+    observations, each to the power of its count.  `label` names the program in a
+    listing.
+
+        >>> g = Given(0, (((None, 1), (1,)), ((None, 0), (None,))), (3, 2), "coin")
+        >>> g.free, g.written(["p"], None)
+        ((0,), 'given(coin, p, 5 records, 2 distinct)')
+    """
+
+    body: int
+    records: tuple[tuple[tuple[int | float | None, ...], tuple[int | None, ...]], ...]
+    counts: tuple[int, ...]
+    label: str = ""
+
+    def __post_init__(self) -> None:
+        if len(self.records) != len(self.counts) or any(c < 1 for c in self.counts):
+            raise ValueError("Given: one positive count per record")
+        free = {tuple(i for i, v in enumerate(inputs) if v is None)
+                for inputs, _ in self.records}
+        if len(free) > 1:
+            raise ValueError("Given: every record leaves the same inputs to the arguments")
+
+    @property
+    def free(self) -> tuple[int, ...]:
+        """The positions of the inputs of `body` the op's arguments give."""
+        if not self.records:
+            return ()
+        inputs, _ = self.records[0]
+        return tuple(i for i, v in enumerate(inputs) if v is None)
+
+    def written(self, args: list[str], label: str | None) -> str:
+        shown = ", ".join([label or self.label or f"body#{self.body}"] + args)
+        return (f"given({shown}, {sum(self.counts)} records, "
+                f"{len(self.records)} distinct)")
+
+
 type Continuous = (Draw | Constant | Apply | Component | Row | Compare | Map | Flip
-                   | Categorical | Term)
-_CONTINUOUS = (Draw, Constant, Apply, Component, Row, Compare, Map, Flip, Categorical, Term)
+                   | Categorical | Term | Given)
+_CONTINUOUS = (Draw, Constant, Apply, Component, Row, Compare, Map, Flip, Categorical, Term,
+               Given)
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,9 +485,9 @@ class PPBody:
 
     def callees(self) -> tuple[int, ...]:
         """The body indices this body calls, in order, one entry per call site, a `Term`
-        counting as a site of the body of its program."""
+        or a `Given` counting as a site of the body of its program."""
         return tuple(op.callee if isinstance(op.callee, int) else op.callee.body
-                     for op in self.ops if isinstance(op.callee, (int, Term)))
+                     for op in self.ops if isinstance(op.callee, (int, Term, Given)))
 
     def with_callees(self, f) -> PPBody:
         """This body with each call of body `c`, and each `Term` of it, naming body ``f(c)``
@@ -448,7 +495,7 @@ class PPBody:
         def moved(op: PPOp) -> PPOp:
             if isinstance(op.callee, int):
                 return PPOp(f(op.callee), op.args, op.outs)
-            if isinstance(op.callee, Term):
+            if isinstance(op.callee, (Term, Given)):
                 return PPOp(replace(op.callee, body=f(op.callee.body)), op.args, op.outs)
             return op
         return PPBody(self.kinds, self.inputs, self.outputs, tuple(map(moved, self.ops)))
@@ -503,6 +550,10 @@ def signature(callee: Prim | int | Continuous,
             b = bodies[body]
             kinds = kinds_of(b)
             return tuple(kinds[w] for w in b.inputs), (callee.gives,)
+        case Given(body, _, _, _):
+            b = bodies[body]
+            kinds = kinds_of(b)
+            return tuple(kinds[b.inputs[i]] for i in callee.free), ()
     raise ArityError(f"{callee!r} is not a primitive, a body or a continuous operation")
 
 
@@ -541,7 +592,7 @@ class PPBodyBuilder:
         takes.
         """
         args = tuple(args)
-        body = callee.body if isinstance(callee, Term) else callee
+        body = callee.body if isinstance(callee, (Term, Given)) else callee
         if isinstance(body, int) and not 0 <= body < len(self._bodies):
             raise ArityError(f"body {body} does not exist; {len(self._bodies)} are "
                              "recorded")
@@ -640,8 +691,8 @@ def validate(prog: PPProgram) -> None:
             elif not isinstance(callee, Prim) and (
                     isinstance(b, Body) or not isinstance(callee, _CONTINUOUS)):
                 raise ValueError(f"body {i}: {callee!r} is not an operation of this body")
-            elif isinstance(callee, Term) and not 0 <= callee.body < n:
-                raise ValueError(f"body {i}: a term of unknown body {callee.body}")
+            elif isinstance(callee, (Term, Given)) and not 0 <= callee.body < n:
+                raise ValueError(f"body {i}: a term or given of unknown body {callee.body}")
             takes, gives = signature(callee, prog.bodies)
             if len(op.args) != len(takes) or len(op.outs) != len(gives):
                 raise ValueError(f"body {i}: arity mismatch in {op}")

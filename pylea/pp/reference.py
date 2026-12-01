@@ -6,7 +6,9 @@ reading a parameter becomes one with the probabilities its argument has at those
 spliced in, so that each call draws its own parameters, and every call of a DPP body kept;
 a term (`pylea.pp.ir.Term`) becomes its value at the numbers it reads
 (`pylea.pp.terms.exact_value`), its program's own draws being integrated;
-`semantics_at` enumerates it with `pylea.ir.reference.semantics`.  `parameters` lists the
+records observed by `pylea.pp.ir.Given` become one call of their program each, as many
+times as each is counted, with the observations of its outputs; `semantics_at` enumerates
+it with `pylea.ir.reference.semantics`.  `parameters` lists the
 priors of the draws in the order `fixed` takes their values: the order in which a walk of
 the main body meets them, entering each call of a PP body where it stands.
 
@@ -40,8 +42,9 @@ from pylea.ir.prim import Prim
 from pylea.ir.program import Program
 from pylea.ir.reference import semantics
 from pylea.ir.prim import Tag
-from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
-                         PPBody, PPProgram, Row, Rows, Scalar, Simplex, Term, kinds_of)
+from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip,
+                         Given, Map, PPBody, PPProgram, Row, Rows, Scalar, Simplex, Term,
+                         kinds_of)
 from pylea.pp.priors import Dirichlet, DirichletRows, Prior
 from pylea.pp.terms import exact_value
 
@@ -59,6 +62,9 @@ def parameters(prog: PPProgram) -> list[Prior]:
                 found.append(op.callee.prior)
             elif isinstance(op.callee, int):
                 walk(op.callee)
+            elif isinstance(op.callee, Given):
+                for _ in range(sum(op.callee.counts)):
+                    walk(op.callee.body)
 
     walk(prog.root)
     return found
@@ -129,6 +135,29 @@ def fixed(prog: PPProgram, values: Sequence) -> Program:
             elif isinstance(callee, int):
                 callee_body = prog.bodies[callee]
                 results = run(callee, dict(zip(callee_body.inputs, args)))
+            elif isinstance(callee, Given):
+                results = []
+                target = prog.bodies[callee.body]
+                target_kinds = kinds_of(target)
+                for (inputs, observed), count in zip(callee.records, callee.counts):
+                    for _ in range(count):
+                        free = iter(args)
+                        values: list[Any] = []
+                        for w, value in zip(target.inputs, inputs):
+                            if value is None:
+                                values.append(next(free))
+                            elif isinstance(target_kinds[w], int):
+                                (bit,) = builder.emit(Prim.const(int(value), 1), ())
+                                known[bit] = int(value)
+                                values.append(bit)
+                            else:
+                                values.append(float(value))
+                        outs = run(callee.body, dict(zip(target.inputs, values)))
+                        for out, bit in zip(outs, observed):
+                            if bit is not None:
+                                row = np.zeros((1, 2))
+                                row[0, bit] = 1.0
+                                builder.emit(Prim.from_matrix(row), (out,))
             elif isinstance(callee, Draw):
                 results = [_checked(next(given), callee.prior)]
             elif isinstance(callee, Constant):

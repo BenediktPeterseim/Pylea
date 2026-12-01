@@ -24,7 +24,7 @@ import numpy as np
 from pylea.compile.lower import ExactInferenceInfeasible
 from pylea.ir.prim import Prim
 from pylea.pp.ir import (Apply, Component, Constant, Operation, PPBody, PPBodyBuilder,
-                         PPProgram, Term, kinds_of)
+                         PPProgram, Term, Given, kinds_of)
 
 
 type Found = tuple[float, list[tuple[float, int, int | None]]] | None
@@ -98,7 +98,8 @@ def observes_nothing(program: PPProgram, root: int) -> bool:
         seen.add(index)
         for op in program.bodies[index].ops:
             callee = op.callee
-            if isinstance(callee, Prim) and not callee.is_discardable:
+            if isinstance(callee, Prim) and not callee.is_discardable or isinstance(
+                    callee, Given):
                 return False
             if isinstance(callee, int):
                 pending.append(callee)

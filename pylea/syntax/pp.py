@@ -30,7 +30,7 @@ import sys
 from typing import Any, Callable
 
 from pylea.ir.prim import Prim
-from pylea.pp.ir import (Categorical, Draw, Flip, PPBodyBuilder, PPProgram, Term,
+from pylea.pp.ir import (Categorical, Draw, Flip, Given, PPBodyBuilder, PPProgram, Term,
                          intern_with_remap as _intern_with_remap)
 from pylea.syntax.dpp import DPP, Bool, ProbabilisticCallable, _is_variable_type
 from pylea.ir.transform import rewritten as _rewritten
@@ -176,9 +176,10 @@ class PP[**P, Q: tuple[Variable, ...] | Variable | None](Traced,
 
         def discardable(root: int) -> bool:
             return all(discardable(op.callee.body) if isinstance(op.callee, Term)
+                       else False if isinstance(op.callee, Given)
                        else op.callee.is_discardable
                        for i in _called(program, root) for op in program.bodies[i].ops
-                       if isinstance(op.callee, (Prim, Term)))
+                       if isinstance(op.callee, (Prim, Term, Given)))
         return discardable(program.root)
 
 
@@ -197,4 +198,4 @@ def _called(program: PPProgram, root: int) -> list[int]:
 def _is_function(callee) -> bool:
     """Whether the continuous operation `callee` is a function of its arguments, which a
     draw, a coin flip and a categorical draw are not."""
-    return not isinstance(callee, (Draw, Flip, Categorical))
+    return not isinstance(callee, (Draw, Flip, Categorical, Given))

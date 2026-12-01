@@ -358,3 +358,33 @@ def test_the_part_size_bounds_the_data_table_of_a_cpt():
     # The data table of the draw whose parents are not known has 2 parent bits and 2
     # output bits besides the sample index.
     assert batched.index_bits == 10 - 4
+
+
+# -- records observed by given -------------------------------------------------------------
+
+@PP
+def voter(region: Region, table: Probabilities[Party, Region]) -> tuple[Region, Party]:
+    home = Region.uniform()
+    vote = Party.cpt(table)(home)
+    return home, vote
+
+
+@PP
+def with_records() -> Party:
+    # A record without the home region is kept: its vote reads every row, so that rule 2
+    # absorbs nothing and each sample's table is the oracle's.  It is counted twice.
+    table = Party.cpt_prior([Region], [1, 2, 3], allowed=_parties)
+    voter.given({"region": ["north"], "home": [None], "vote": ["lab"], "n": [2]},
+                count="n")(table)
+    return Party.cpt(table)(Region.random([0.5, 0.25, 0.25]))
+
+
+def test_each_batched_table_with_records_equals_the_oracle():
+    part = everything_sampled(with_records).part(np.random.default_rng(5))
+    table = part.table * math.exp(part.log_scale)
+    for i in range(table.shape[1]):
+        np.testing.assert_allclose(table[:, i],
+                                   semantics_at(with_records.program(),
+                                                per_sample(part, with_records.program(),
+                                                           i)).ravel(),
+                                   rtol=1e-12, atol=1e-300)

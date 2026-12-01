@@ -15,11 +15,12 @@ bit 0 or 1.  `facts` finds, for one such call:
   the caller observes or does not read;
 * *cones*: the results of some steps, the groups, with the weight-only steps reachable from
   them.  Groups whose cones share a step, or whose cone reads another's results, form one
-  cone.  Its weight, a table over the groups' wires, is evaluated as a small DPP, an output
-  the caller observes counting as an observation of its value, and each DPP it calls as
-  the table of that DPP, which the exact engine computes once (`DppTables`).  Where the table is a
-  constant `c` times the indicator of one value on some wires, and does not depend on the
-  others, the cone *pins* those wires to their values.
+  cone.  Its weight, a table over the groups' wires, is the contraction of its steps'
+  tables, an output the caller observes counting as an observation of its value, and each
+  DPP it calls as the table of that DPP, which the exact engine computes once
+  (`DppTables`).  Where the table is a constant `c` times the indicator of one value on
+  some wires, and does not depend on the others, the cone *pins* those wires to their
+  values.
 
 On every run of positive weight a pinned wire holds its value.  So every step outside the
 pinning cone may read the value instead of the wire, which the known bits then include
@@ -170,7 +171,8 @@ def facts(program: PPProgram, index: int, known: tuple[int | None, ...],
         # Another round finds more only where a pinned value changes what a primitive or
         # a DPP outside its cone depends on; a draw's parents read it through `seen`.
         if not any(k not in cone.ops and _coneable(program, body.ops[k].callee)
-                   for cone in cones for w in cone.pinned for k in found.readers.get(w, [])):
+                   for cone in cones for w in cone.pinned
+                   for k in found.readers.get(w, [])):
             return found
 
 
@@ -192,11 +194,13 @@ def _constant_bits(body: PPBody, numbers: Mapping[int, object]) -> dict[int, int
             if isinstance(callee, Constant):
                 values[op.outs[0]] = callee.value
             elif isinstance(callee, Apply):
-                values[op.outs[0]] = callee.operation.evaluate(*(float(a) for a in args))  # type: ignore[arg-type]
+                numbers_of = (float(a) for a in args)  # type: ignore[arg-type]
+                values[op.outs[0]] = callee.operation.evaluate(*numbers_of)
             elif isinstance(callee, (Component, Row)):
                 values[op.outs[0]] = args[0][callee.index]  # type: ignore[index]
             elif isinstance(callee, Compare):
-                bits[op.outs[0]] = int(callee.evaluate(float(args[0]), float(args[1])))  # type: ignore[arg-type]
+                x, y = (float(a) for a in args)  # type: ignore[arg-type]
+                bits[op.outs[0]] = int(callee.evaluate(x, y))
             elif isinstance(callee, Map):
                 result = callee.function(*args)
                 if isinstance(callee.gives[0], int):

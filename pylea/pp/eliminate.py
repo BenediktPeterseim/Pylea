@@ -58,8 +58,9 @@ from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program, discardable, intern
 from pylea.pp import gauss
 from pylea.pp.partial import READ, UNREAD, DppTables, Facts, facts
-from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Map,
-                         Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term, kinds_of)
+from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip, Given,
+                         Map, Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term,
+                         kinds_of)
 from pylea.pp.priors import Beta, Dirichlet, DirichletRows, Gamma, Uniform
 
 
@@ -75,7 +76,8 @@ class Param:
     it."""
 
     __slots__ = ("index", "kind", "prior", "where", "degree", "times", "observed_true",
-                 "observed_false", "survived", "rule", "base", "log_factor", "sampled")
+                 "observed_false", "survived", "rule", "base", "log_factor", "sampled",
+                 "count")
 
     def __init__(self, index: int, kind: str, prior, where: str):
         self.index = index
@@ -93,6 +95,8 @@ class Param:
         self.log_factor = 0.0
         # Whether the batched evaluation samples it rather than giving it a Gauss rule.
         self.sampled = kind in ("sampled", "argument")
+        # How many times the call drawing it is repeated, as records of `given` are.
+        self.count = 1
 
     @property
     def points(self) -> int:
@@ -468,7 +472,7 @@ class _Instance:
     __slots__ = ("body", "values", "draws", "flips", "forms", "categoricals", "rows", "reading",
                  "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
                  "known", "contexts", "facts", "call_contexts", "moved", "absorbed",
-                 "accounted", "weighty")
+                 "accounted", "weighty", "count", "given")
 
     def __init__(self, body: int):
         self.body = body
@@ -515,6 +519,12 @@ class _Instance:
         # Whether the lowered call carries weight: an observation, a factor, or a call
         # that does.
         self.weighty = False
+        # How many times this call is repeated, as a record of `given` is, times the count
+        # of its caller; 1 for a call with a discrete interface, which calls share.
+        self.count = 1
+        # For each `Given` here, each distinct record's call with its count; `None` for a
+        # record of a DPP.
+        self.given: dict[int, list[tuple[_Instance | None, int]]] = {}
 
 
 class _Eliminator:
@@ -553,13 +563,15 @@ class _Eliminator:
 
     def analyse(self, index: int, inputs: list[Value | None],
                 input_bits: list[int | None] | None = None,
-                contexts: tuple[int | None, ...] | None = None
+                contexts: tuple[int | None, ...] | None = None, count: int = 1
                 ) -> tuple[_Instance, list[Value | None]]:
         """The analysis of a call of body `index` with the values `inputs` of its
         continuous inputs, the bits `input_bits` its caller knows its discrete inputs to
         hold, and the `contexts` of its outputs (`pylea.pp.partial`), and the values of its
-        continuous outputs.  A call with a discrete interface is analysed once for each
-        distinct body, known bits and contexts."""
+        continuous outputs.  `count` is the number of times the call is repeated, its
+        caller's count included.  A call with a discrete interface is analysed once for
+        each distinct body, known bits and contexts, and counts once: its parameters are
+        its own."""
         body = self.program.bodies[index]
         assert isinstance(body, PPBody)
         kinds = kinds_of(body)
@@ -572,6 +584,7 @@ class _Eliminator:
         instance = _Instance(index)
         instance.known = known
         instance.contexts = contexts
+        instance.count = 1 if closed else count
         values: dict[int, Value | None] = dict(zip(body.inputs, inputs))
         numbers = {w: raw for w in body.inputs if values.get(w) is not None
                    and (raw := _raw(values[w])) is not None}  # type: ignore[arg-type]
@@ -601,9 +614,11 @@ class _Eliminator:
                 if isinstance(callee_body, PPBody):
                     inner, outs = self.analyse(callee, [values.get(w) for w in op.args],
                                                [seen(j, w) for w in op.args],
-                                               instance.call_contexts[j])
+                                               instance.call_contexts[j], instance.count)
                     instance.calls[j] = inner
                     values.update(zip(op.outs, outs))
+            elif isinstance(callee, Given):
+                self._given(callee, op.args, values, seen, j, instance)
             elif isinstance(callee, Draw):
                 values[op.outs[0]] = self._drawn(callee, index, j, instance)
             elif isinstance(callee, Constant):
@@ -782,39 +797,71 @@ class _Eliminator:
         instance.terms[j] = (term, sub, top)
         return opaque
 
+    def _given(self, given: Given, args: tuple[int, ...], values: dict, seen,
+               j: int, instance: _Instance) -> None:
+        """Nothing, having analysed each distinct record of `given`, the step at `j`, as a
+        call with the record's bits and numbers and its outputs observed, repeated as
+        often as the record occurs."""
+        target = self.program.bodies[given.body]
+        records: list[tuple[_Instance | None, int]] = []
+        if isinstance(target, Body):
+            instance.given[j] = [(None, c) for c in given.counts]
+            return
+        kinds = kinds_of(target)
+        for (inputs, observed), c in zip(given.records, given.counts):
+            free = iter(args)
+            vals: list[Value | None] = []
+            bits: list[int | None] = []
+            for w, v in zip(target.inputs, inputs):
+                if v is None:
+                    a = next(free)
+                    vals.append(values.get(a))
+                    bits.append(seen(j, a))
+                elif isinstance(kinds[w], int):
+                    vals.append(None)
+                    bits.append(int(v))
+                else:
+                    vals.append(Poly.const(Fraction(v)))
+                    bits.append(None)
+            contexts = tuple(UNREAD if o is None else o for o in observed)
+            inner, _ = self.analyse(given.body, vals, bits, contexts, instance.count * c)
+            records.append((inner, c))
+        instance.given[j] = records
+
     def _drawn(self, draw: Draw, body: int, j: int, instance: _Instance) -> Value:
         where = self.describe(body, j)
         prior = draw.prior
         if isinstance(prior, Uniform):
             # low + (high - low) v with v ~ Beta(1, 1).
-            params = (self._param("beta", (1.0, 1.0), where),)
+            params = (self._param("beta", (1.0, 1.0), where, instance.count),)
             instance.draws[j] = params
             return (Poly.const(Fraction(prior.low)) + Poly.atom((params[0], None)).scaled(
                 Fraction(prior.high) - Fraction(prior.low)))
         if isinstance(prior, DirichletRows):
-            points = [self._dirichlet(row, f"row {r} of {where}")
+            points = [self._dirichlet(row, f"row {r} of {where}", instance.count)
                       for r, row in enumerate(prior.rows)]
             instance.draws[j] = tuple(p for point in points for p in point.sticks)
             return Table(tuple(points))
         if not isinstance(prior, (Beta, Gamma, Dirichlet)):
-            params = (self._param("sampled", prior, where),)
+            params = (self._param("sampled", prior, where, instance.count),)
             instance.draws[j] = params
             return Opaque(f"a draw from {type(prior).__name__}, which has no Gauss rule",
                           [Poly.atom((params[0], None))])
         if isinstance(prior, Beta):
-            params: tuple[Param, ...] = (self._param("beta", (prior.a, prior.b), where),)
+            params: tuple[Param, ...] = (self._param("beta", (prior.a, prior.b), where, instance.count),)
             instance.draws[j] = params
             return Poly.atom((params[0], None))
         if isinstance(prior, Gamma):
-            params = (self._param("gamma", (prior.shape, prior.rate), where),)
+            params = (self._param("gamma", (prior.shape, prior.rate), where, instance.count),)
             instance.draws[j] = params
             return Linear(Fraction(0), {params[0]: Fraction(1)})
         assert isinstance(prior, Dirichlet)
-        point = self._dirichlet(prior.concentrations, where)
+        point = self._dirichlet(prior.concentrations, where, instance.count)
         instance.draws[j] = point.sticks
         return point
 
-    def _dirichlet(self, concentrations: tuple[float, ...], where: str) -> Point:
+    def _dirichlet(self, concentrations: tuple[float, ...], where: str,
+                   count: int = 1) -> Point:
         """The point a Dirichlet draw with `concentrations` gives: a stick parameter per
         positive concentration but the last, the components of the zero ones being 0; a
         vertex where one is positive."""
@@ -822,13 +869,14 @@ class _Eliminator:
         if len(support) == 1:
             return Point(value=tuple(Fraction(int(i == support[0]))
                                      for i in range(len(concentrations))))
-        sticks = tuple(self._param("beta", stick, f"stick {k + 1} of {where}")
+        sticks = tuple(self._param("beta", stick, f"stick {k + 1} of {where}", count)
                        for k, stick in enumerate(gauss.dirichlet_sticks(
                            tuple(concentrations[i] for i in support))))
         return Point(sticks=sticks, support=support)
 
-    def _param(self, kind: str, prior, where: str) -> Param:
+    def _param(self, kind: str, prior, where: str, count: int = 1) -> Param:
         param = Param(len(self.params), kind, prior, where)
+        param.count = count
         self.params.append(param)
         return param
 
@@ -875,6 +923,8 @@ class _Eliminator:
                 continue
             found[id(instance)] = instance
             pending.extend(instance.calls.values())
+            pending.extend(inner for records in instance.given.values()
+                           for inner, _ in records if inner is not None)
         return list(found.values())
 
     def decide(self, top: _Instance) -> None:
@@ -942,10 +992,11 @@ class _Eliminator:
                 for w in outs:
                     pattern = (pattern << 1) | cone.pinned[w]
                 read = instance.categoricals.get(p)
-                if p in instance.flips and self._absorb_flip(instance.flips[p], pattern):
+                if p in instance.flips and self._absorb_flip(instance.flips[p], pattern,
+                                                              instance.count):
                     instance.absorbed.add(p)
                 elif isinstance(read, Point) and read.sticks and self._absorb_categorical(
-                        body.ops[p].callee, read, pattern):  # type: ignore[arg-type]
+                        body.ops[p].callee, read, pattern, instance.count):  # type: ignore[arg-type]
                     instance.absorbed.add(p)
             instance.removed.update(instance.absorbed & cone.producers)
             # The cone's weight is its constant once every step whose results it pins is
@@ -996,6 +1047,9 @@ class _Eliminator:
                              for p in instance.draws[j])
             elif isinstance(callee, Term):
                 weight = True
+            elif isinstance(callee, Given):
+                weight = any(inner is None or inner.weighty
+                             for inner, _ in instance.given[j])
             if not (needed or weight):
                 instance.removed.add(j)
                 continue
@@ -1004,10 +1058,11 @@ class _Eliminator:
             live.update(w for w in op.args if not isinstance(kinds[w], int))
         instance.weighty = weighty
 
-    def _absorb_flip(self, poly: Poly, value: int) -> bool:
+    def _absorb_flip(self, poly: Poly, value: int, count: int = 1) -> bool:
         """Whether rule 2 absorbs a coin flip of probability `poly` observed to `value`,
         having made its update: a flip of ``u`` or ``1 - u`` of a Beta parameter or stick,
-        or of the survival ``exp(-t lam)`` of a Gamma rate observed to survive."""
+        or of the survival ``exp(-t lam)`` of a Gamma rate observed to survive.  The call
+        making it is repeated `count` times, its caller's count included."""
         params = poly.params()
         if len(params) != 1:
             return False
@@ -1022,9 +1077,9 @@ class _Eliminator:
             else:
                 return False
             if true:
-                p.observed_true += 1
+                p.observed_true += count // p.count
             else:
-                p.observed_false += 1
+                p.observed_false += count // p.count
             return True
         atoms = _single_atom(poly)
         atom_t = atoms[0][0][1] if atoms else None
@@ -1033,14 +1088,16 @@ class _Eliminator:
         atom = Poly.atom((p, atom_t))
         if (_equal(poly, atom) and value == 1) or (
                 _equal(poly, one + atom.scaled(Fraction(-1))) and value == 0):
-            p.survived += atom_t
+            p.survived += atom_t * (count // p.count)
             return True
         return False
 
     @staticmethod
-    def _absorb_categorical(callee: Categorical, point: Point, pattern: int) -> bool:
+    def _absorb_categorical(callee: Categorical, point: Point, pattern: int,
+                            count: int = 1) -> bool:
         """Whether rule 2 absorbs a categorical draw from `point` observed to the bit
-        pattern `pattern`, having updated its sticks."""
+        pattern `pattern`, having updated its sticks; the call making it is repeated
+        `count` times."""
         if pattern not in callee.patterns:
             return False
         element = callee.patterns.index(pattern)
@@ -1050,9 +1107,9 @@ class _Eliminator:
         position = point.support.index(element)
         for k, stick in enumerate(point.sticks):
             if k < position:
-                stick.observed_false += 1
+                stick.observed_false += count // stick.count
             elif k == position:
-                stick.observed_true += 1
+                stick.observed_true += count // stick.count
         return True
 
     def bases(self, top: _Instance) -> None:
@@ -1085,7 +1142,8 @@ class _Eliminator:
     def forms(self, top: _Instance) -> None:
         """Every remaining coin flip's polynomial as a Bernstein form, checked to be
         covered, its degrees added to its parameters, and likewise for categorical
-        draws."""
+        draws; a reader in a call repeated, as a kept record of `given` is, adds its
+        degree once per repetition of the call below the one drawing the parameter."""
         for instance in self._instances(top):
             for j, poly in instance.flips.items():
                 if j in instance.removed:
@@ -1101,11 +1159,11 @@ class _Eliminator:
                     continue
                 instance.forms[j] = form
                 for p, d in zip(form.params, form.degrees):
-                    p.degree += d
+                    p.degree += d * (instance.count // p.count)
             for j, point in instance.categoricals.items():
                 if j not in instance.removed:
                     for p in _sticks_read(point, self._rows_of(instance, j)):
-                        p.degree += 1
+                        p.degree += instance.count // p.count
         for p in self.params:
             if p.kind == "gamma" and p.degree > _MAX_GAMMA_DEGREE:
                 self._refuse([p], (
@@ -1224,12 +1282,14 @@ class _Site:
     index, with the slot of each of its data tables by op position, and the site of each
     call below it that reads the sample index too."""
 
-    __slots__ = ("instance", "slots", "children")
+    __slots__ = ("instance", "slots", "children", "records")
 
     def __init__(self, instance: _Instance):
         self.instance = instance
         self.slots: dict[int, int] = {}
         self.children: dict[int, _Site] = {}
+        # For each `Given`, the site of each call of a kept record, in the order lowered.
+        self.records: dict[int, list[_Site]] = {}
 
 
 class _Lowering:
@@ -1268,7 +1328,9 @@ class _Lowering:
         found = self._reads_index.get(id(instance))
         if found is None:
             found = bool(instance.data or instance.terms) or any(
-                self.reads_index(inner) for inner in instance.calls.values())
+                self.reads_index(inner) for inner in instance.calls.values()) or any(
+                inner is not None and self.reads_index(inner)
+                for records in instance.given.values() for inner, _ in records)
             self._reads_index[id(instance)] = found
         return found
 
@@ -1358,6 +1420,9 @@ class _Lowering:
                 for p in outgoing:
                     index[p] = tuple(outs[at:at + p.index_bits])
                     at += p.index_bits
+            elif isinstance(callee, Given):
+                self._lower_given(builder, instance, j, op, callee, index, sample, site,
+                                  read)
             elif isinstance(callee, Draw):
                 if self.factors:
                     # The constants of the updates of all its parameters, as one factor.
@@ -1417,6 +1482,61 @@ class _Lowering:
         if all(isinstance(kinds[w], int) for w in body.inputs + body.outputs) and not sample:
             self._lowered[instance] = result
         return result
+
+    def _lower_given(self, builder: BodyBuilder, instance: _Instance, j: int, op,
+                     given: Given, index: dict[Param, tuple[int, ...]],
+                     sample: tuple[int, ...], site: _Site | None, read) -> None:
+        """Nothing, having lowered the records of `given`, the step `op` at `j`: a record
+        whose call keeps no step is its factor to the power of its count; any other is its
+        call, as many times as it occurs, with its bits as constants and the observations
+        of its outputs its call does not account for."""
+        program = self.e.program
+        target = program.bodies[given.body]
+        target_kinds = kinds_of(target)
+        for (inputs, observed), (inner, count) in zip(given.records, instance.given[j]):
+            if inner is not None and len(inner.removed) == len(target.ops):
+                if self.factors:
+                    _emit_factor(builder, count * math.fsum(inner.log_factors))
+                if inner.zero:
+                    (one,) = builder.emit(Prim.const(1, 1), ())
+                    builder.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,))
+                continue
+            free = iter(op.args)
+            arguments: list[int] = []
+            continuous: list = []
+            for w, v in zip(target.inputs, inputs):
+                if v is None:
+                    a = next(free)
+                    if isinstance(target_kinds[w], int):
+                        arguments.append(read(j, a))
+                    else:
+                        continuous.append(instance.values.get(a))
+                elif isinstance(target_kinds[w], int):
+                    (bit,) = builder.emit(Prim.const(int(v), 1), ())
+                    arguments.append(bit)
+            if inner is None:
+                for _ in range(count):
+                    outs = builder.emit(self.dpp_index[given.body], tuple(arguments))
+                    for out, bit in zip(outs, observed):
+                        if bit is not None:
+                            row = np.zeros((1, 2))
+                            row[0, bit] = 1.0
+                            builder.emit(Prim.from_matrix(row), (out,))
+                continue
+            passed = _wide(_params_of(continuous))
+            indices = [w for p in passed for w in index[p]]
+            if not self.reads_index(inner):
+                child, _ = self.lower(inner, passed)
+                for _ in range(count):
+                    builder.emit(child, tuple(arguments + indices))
+                continue
+            # Each call reads values sampled for it, so each has a site of its own.
+            assert site is not None
+            for _ in range(count):
+                below = _Site(inner)
+                site.records.setdefault(j, []).append(below)
+                child, _ = self.lower(inner, passed, below)
+                builder.emit(child, tuple(list(sample) + arguments + indices))
 
     @staticmethod
     def _drawn(builder: BodyBuilder, p: Param) -> tuple[int, ...]:

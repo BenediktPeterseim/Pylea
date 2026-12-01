@@ -1626,6 +1626,15 @@ class Traced(ABC):
         return {f"{prefix}/{name}": type(x)
                 for name, x in call[1]._named_variables().items()}
 
+    def given(self, records, count: str | None = None):
+        """This definition observed on `records`: called once per record, with the
+        record's values for the inputs that have a column, its outputs observed to the
+        record's values (`pylea.syntax.given`).  The result's inputs are those without a
+        column, and it returns nothing.  `count` names a column of the number of times
+        each record occurs."""
+        from pylea.syntax.given import given
+        return given(self, records, count)
+
     def make_output(self, *names: str) -> Self:
         """This definition, also returning each variable one of `names` names, after its own
         outputs and in the order given.
