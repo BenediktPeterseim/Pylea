@@ -198,3 +198,26 @@ def test_engine_two_draws_choosing_variables_from_their_exact_posterior():
     for x in (0.3, 0.45, 0.6, 0.75):
         estimate = found.cdf(x)
         assert estimate.low <= mixture(x) <= estimate.high
+
+
+@PP
+def learnt() -> tuple[Parents, Tables]:
+    s = Parents.uniform()
+    t = _tables()
+    RECORDS(s, t)
+    return s, t
+
+
+def test_a_choosing_variable_a_call_returns_is_followed():
+    @PP
+    def woman() -> Probability:
+        s, t = learnt()
+        return prob(survival, "3rd", "Female", "Adult", s, t)  # pyright: ignore[reportReturnType]
+
+    # The structure with every parent has posterior probability 1 - 2.3e-10, under which
+    # the probability is Beta(77, 90).
+    from scipy.stats import beta
+    found = distribution(woman, abs_err=0.02, seed=0)
+    for x in (0.4, 0.46, 0.52):
+        estimate = found.cdf(x)
+        assert estimate.low <= beta(77, 90).cdf(x) <= estimate.high

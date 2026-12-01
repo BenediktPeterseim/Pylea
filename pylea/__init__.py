@@ -477,6 +477,66 @@ probability they have there, and an interval narrows as the square root of the s
 times their mean weight: many such observations make sampled answers costly
 (`pylea.pp.certified`).
 
+## Learning from records
+
+**`f.given(records)` is the program `f` observed on records: called once per record, its
+outputs observed to the record's values** (`pylea.syntax.given`).  ``E.cpt_prior(parents,
+concentration)`` draws a table of parameters, one row per value of the parents, and
+``E.cpt(table)`` draws from the row its arguments choose; the type of such a table is
+``Probabilities[E, P_1, ..., P_k]``.  The people aboard the Titanic by sex and survival
+(R's ``datasets::Titanic``, from [2]), as counts:
+
+    >>> from pylea import Enum, Probabilities
+    >>> class Sex(Enum):
+    ...     elements = ["Male", "Female"]
+    >>> ABOARD = {"sex": ["Male", "Male", "Female", "Female"],
+    ...           "survived": [True, False, True, False], "n": [367, 1364, 344, 126]}
+    >>> @PP
+    ... def survival(sex: Sex, by_sex: Probabilities[Bool, Sex]) -> Bool:
+    ...     survived = Bool.cpt(by_sex)(sex)
+    ...     return survived
+    >>> records = survival.given(ABOARD, count="n")
+    >>> @PP
+    ... def next_woman() -> Bool:
+    ...     by_sex = Bool.cpt_prior([Sex], 1)
+    ...     records(by_sex)
+    ...     return Bool.cpt(by_sex)("Female")
+    >>> round(prob(next_woman), 6)
+    0.730932
+
+That is ``345 / 472``: each record fixes the coin flip of its row, so elimination updates
+the row's prior, ``Beta(1, 1)`` to ``Beta(345, 127)``, rather than keeping the records,
+and the cost of `given` grows with the number of distinct records, four here, not with
+the 2201 people.  A missing value of an output leaves it unobserved; a missing value of
+an input raises.
+
+**A discrete variable drawn with numbers may choose which table a draw reads.**  Rule 2
+then updates the tables for each of its values, and its posterior probability given the
+records is exact: the marginal likelihood of each structure.  Whether survival depends on
+sex at all:
+
+    >>> class Parents(Enum):
+    ...     elements = ["sex", "none"]
+    >>> @PP
+    ... def survival_either(sex: Sex, parents: Parents, by_sex: Probabilities[Bool, Sex],
+    ...                     overall: Probabilities[Bool]) -> Bool:
+    ...     survived = parents.match({"sex": Bool.cpt(by_sex)(sex),
+    ...                               "none": Bool.cpt(overall)()})
+    ...     return survived
+    >>> either = survival_either.given(ABOARD, count="n")
+    >>> @PP
+    ... def structure() -> Parents:
+    ...     parents = Parents.uniform()
+    ...     either(parents, Bool.cpt_prior([Sex], 1), Bool.cpt_prior([], 1))
+    ...     return parents
+    >>> pmf = probability_mass_function(structure)
+    >>> pmf["sex"], f"{pmf['none']:.3g}"
+    (1.0, '8.99e-94')
+
+A known joint distribution of several variables, such as a census table to
+poststratify to, is drawn by ``T.random(counts)`` of a `pylea.syntax.tuple.Tuple` type
+`T`, and per region by ``T.cpt``.
+
 ## Drawing a DPP
 
 `pylea.syntax.dpp.DPP.diagram` draws a DPP as a diagram: one dot per variable, one box per
@@ -542,6 +602,9 @@ conditioning is not drawn at all.
 [1] Industry-average performance for components and initiating events at U.S. commercial
 nuclear power plants: 2020 update.  Idaho National Laboratory, INL/EXT-21-65055, 2021.
 https://nrcoe.inl.gov/publicdocs/AvgPerf/AvgPara2020.pdf
+
+[2] R. J. MacG. Dawson.  The "unusual episode" data revisited.  *Journal of Statistics
+Education* 3(3), 1995.  https://doi.org/10.1080/10691898.1995.11910499
 """
 from typing import TYPE_CHECKING
 

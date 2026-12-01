@@ -6,6 +6,10 @@ eligible for a Gauss rule.  `Batched` prepares a PP for parts of ``N = 2**k`` sa
 
 1. Rule 2 has updated the priors; the eligible parameters get Gauss rules, those the
    caller asks to sample excepted; the others are sampled from their updated priors.
+   Where the updates depend on a choosing variable (`pylea.pp.eliminate`), the choosing
+   variables are drawn per sample first, from their exact posterior given the observations
+   rule 2 absorbed, and the parameters from their priors updated for each sample's
+   choice; the variables' draws are then `DATA` tables over the index.
 2. The PP is lowered to a DPP program with a hidden input, the sample index of `k`
    one-bit wires.  Each op that turns sampled values into discrete ones (a coin flip, a
    categorical draw, a comparison, a `map` into a discrete type) becomes a `DATA` table

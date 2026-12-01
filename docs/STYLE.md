@@ -89,6 +89,19 @@ the paper's title anywhere in the repository.
 * **batched evaluation**: the engine that samples the parameters elimination cannot
   remove and computes everything else exactly at each sample, in **parts** of samples;
   ``method="batched"``.  The **parameter fragment** is the PPs it computes.
+* **table of parameters**: the parameters of a conditional probability table, one point of
+  a simplex per value of the parents, drawn by `cpt_prior`; of type
+  ``Probabilities[E, P_1, ..., P_k]``.  A **row** is the point of one value of the parents.
+* **record**: one row of data, a value per column, each column naming an input or an
+  output of a program; ``f.given(records)`` observes `f` on each.  A record is
+  **complete** where its values fix every coin flip of parameters its call makes, which
+  rule 2 then absorbs, and **kept** otherwise.  Write "record", not "data point".
+* **choosing variable**: a discrete variable drawn with numbers that no parameter
+  reaches, such as one choosing which table a draw reads; a **choice between
+  structures** is such a variable choosing among tables of different parents.  Rule 2
+  updates parameters for each of its values, which gives its exact posterior.
+* **population frame**: a known joint distribution of several variables, such as a census
+  table, drawn by `random` or `cpt` of a `Tuple` type.
 * **distribution** of a continuous output: its normalised semantics, a probability
   distribution on the real line or on a simplex; its **distribution function** at `t` is
   the probability of a value at most `t`, and its **u-quantile** the least `t` where that

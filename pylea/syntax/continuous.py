@@ -5,7 +5,7 @@ and `Real` are real numbers within ``[0, 1]``, ``[0, inf)`` and the real line, a
 `Probabilities[E]` is a point of the probability simplex over the elements of the `Enum`
 `E`.  A parameter is drawn from its prior, as a coin flip is drawn:
 
-    >>> from pylea import PP, Bool, Enum, flip, prob
+    >>> from pylea import PP, Bool, Enum, flip, prob, probability_mass_function
     >>> @PP
     ... def line_fails() -> Bool:
     ...     fails_to_open = Probability.beta(2.48, 7220)
@@ -64,6 +64,24 @@ not values of a PP; computing one raises `ValueError`.
 Besides the priors above, `Real.uniform` draws from an interval, which elimination covers
 where the interval lies within ``[0, 1]``, and `Real.normal` and `Rate.lognormal` draw
 parameters that have no Gauss rule.
+
+**A table of parameters** holds one point of a simplex per value of its parents: its type
+is ``Probabilities[E, P_1, ..., P_k]``.  ``E.cpt_prior(parents, concentration, allowed)``
+draws one, each row from a Dirichlet distribution over the values `allowed` gives it;
+``E.cpt(table)(p_1, ..., p_k)`` draws from the row its arguments choose, and
+``table[(v_1, ..., v_k)]`` is a row:
+
+    >>> class Party(Enum):
+    ...     elements = ["Con", "Lab", "SNP"]
+    >>> class Nation(Enum):
+    ...     elements = ["England", "Scotland"]
+    >>> @PP
+    ... def vote() -> Party:
+    ...     table = Party.cpt_prior([Nation], 1, allowed=lambda nation: (
+    ...         ["Con", "Lab", "SNP"] if nation == "Scotland" else ["Con", "Lab"]))
+    ...     return Party.cpt(table)("England")
+    >>> probability_mass_function(vote)
+    {'Con': 0.5, 'Lab': 0.5, 'SNP': 0.0}
 """
 from __future__ import annotations
 

@@ -203,6 +203,141 @@ from pylea.utility.bif_to_dpp import bif_to_python
 print(bif_to_python(Path("asia.bif").read_text(), network_name="asia_network"))
 
 # %% [markdown]
+# ## Learning tables from records
+#
+# Where the probabilities of a table are not known, a PP draws them from a prior:
+# `cpt_prior` draws one row per value of the parents, and `given` observes a program on
+# records.  The people aboard the Titanic by class, sex, age and survival [3], as counts:
+
+# %%
+from pylea import PP, Bool, Probabilities, Probability, Tuple, distribution, prob
+
+
+class Class(Enum):
+    elements = ["1st", "2nd", "3rd", "Crew"]
+
+
+class Sex(Enum):
+    elements = ["Male", "Female"]
+
+
+class Age(Enum):
+    elements = ["Child", "Adult"]
+
+
+# (class, sex, age): (survived, died)
+COUNTS = {("1st", "Male", "Child"): (5, 0), ("2nd", "Male", "Child"): (11, 0),
+          ("3rd", "Male", "Child"): (13, 35), ("1st", "Female", "Child"): (1, 0),
+          ("2nd", "Female", "Child"): (13, 0), ("3rd", "Female", "Child"): (14, 17),
+          ("1st", "Male", "Adult"): (57, 118), ("2nd", "Male", "Adult"): (14, 154),
+          ("3rd", "Male", "Adult"): (75, 387), ("Crew", "Male", "Adult"): (192, 670),
+          ("1st", "Female", "Adult"): (140, 4), ("2nd", "Female", "Adult"): (80, 13),
+          ("3rd", "Female", "Adult"): (76, 89), ("Crew", "Female", "Adult"): (20, 3)}
+TITANIC = {"cls": [], "sex": [], "age": [], "survived": [], "n": []}
+for (cls, sex, age), outcomes in COUNTS.items():
+    for survived, n in zip((True, False), outcomes):
+        for column, value in zip(TITANIC, (cls, sex, age, survived, n)):
+            TITANIC[column].append(value)
+
+# %% [markdown]
+# Which of three sets of parents survival has is itself uncertain: a variable drawn
+# uniformly chooses the table.  The posterior probability of each set is exact.
+
+# %%
+class Parents(Enum):
+    elements = ["class, sex, age", "sex, age", "class, sex"]
+
+
+@PP
+def survival(parents: Parents, cls: Class, sex: Sex, age: Age,
+             by_all: Probabilities[Bool, Class, Sex, Age],
+             by_sex_and_age: Probabilities[Bool, Sex, Age],
+             by_class_and_sex: Probabilities[Bool, Class, Sex]) -> Bool:
+    survived = parents.match({"class, sex, age": Bool.cpt(by_all)(cls, sex, age),
+                              "sex, age": Bool.cpt(by_sex_and_age)(sex, age),
+                              "class, sex": Bool.cpt(by_class_and_sex)(cls, sex)})
+    return survived
+
+
+records = survival.given(TITANIC, count="n")
+
+
+@PP
+def learnt():
+    parents = Parents.uniform()
+    by_all = Bool.cpt_prior([Class, Sex, Age], 1)
+    by_sex_and_age = Bool.cpt_prior([Sex, Age], 1)
+    by_class_and_sex = Bool.cpt_prior([Class, Sex], 1)
+    records(parents, by_all, by_sex_and_age, by_class_and_sex)
+    return parents, by_all, by_sex_and_age, by_class_and_sex
+
+
+@PP
+def structure() -> Parents:
+    parents, *_tables = learnt()
+    return parents
+
+
+probability_mass_function(structure)
+
+# %% [markdown]
+# The probability that a third-class adult woman survived, averaged over the three:
+
+# %%
+@PP
+def third_class_woman() -> Bool:
+    parents, *tables = learnt()
+    return survival(parents, "3rd", "Female", "Adult", *tables)
+
+
+prob(third_class_woman)
+
+# %% [markdown]
+# The people aboard as a population frame, a `Tuple` drawn from their counts: the
+# probability that one of them, drawn at random, survived.
+
+# %%
+class Person(Tuple):
+    types = (Class, Sex, Age)
+
+
+ABOARD = {person: sum(outcomes) for person, outcomes in COUNTS.items()}
+
+
+@PP
+def anyone() -> Bool:
+    parents, *tables = learnt()
+    cls, sex, age = Person.random(ABOARD).components()
+    return survival(parents, cls, sex, age, *tables)
+
+
+prob(anyone)
+
+# %% [markdown]
+# The survival probability of third-class adult women is itself uncertain; its
+# distribution, with a band holding the distribution function with probability 0.95:
+
+# %%
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+@PP
+def their_probability() -> Probability:
+    parents, *tables = learnt()
+    return prob(survival, parents, "3rd", "Female", "Adult", *tables)
+
+
+d = distribution(their_probability, abs_err=0.01, seed=0)
+xs = np.linspace(0.3, 0.6, 61)
+estimates = [d.cdf(x) for x in xs]
+plt.fill_between(xs, [e.low for e in estimates], [e.high for e in estimates], alpha=0.3)
+plt.plot(xs, [float(e) for e in estimates])
+plt.xlabel("probability that a third-class adult woman survived")
+plt.ylabel("distribution function")
+plt.show()
+
+# %% [markdown]
 # ## References
 #
 # [1] S. L. Lauritzen, D. J. Spiegelhalter.  Local computations with probabilities on
@@ -211,3 +346,7 @@ print(bif_to_python(Path("asia.bif").read_text(), network_name="asia_network"))
 #
 # [2] M. Scutari.  bnlearn Bayesian Network Repository.
 # <https://www.bnlearn.com/bnrepository/>
+#
+# [3] R. J. MacG. Dawson.  The "unusual episode" data revisited.  *Journal of Statistics
+# Education* 3(3), 1995.  <https://doi.org/10.1080/10691898.1995.11910499>; the table is R's
+# `datasets::Titanic`.

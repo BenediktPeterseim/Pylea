@@ -10,9 +10,9 @@ by discrete variables with these moments, each preserving the semantics:
 
 1. A parameter of degree 1 is replaced by the mean of `u`, the Gauss rule of one point.
 2. A coin flip of ``u`` or ``1 - u`` (Beta, stick), or of the survival ``exp(-t lam)`` of a
-   Gamma rate, observed to a single value and read by nothing else, is removed, and the
-   prior updated: ``Beta(a, b)`` to ``Beta(a + 1, b)`` or ``Beta(a, b + 1)``, ``Gamma(shape,
-   rate)`` to ``Gamma(shape, rate + t)``.  The normalising constant, the probability of the
+   Gamma rate, whose result observations fix, is removed, and the prior updated:
+   ``Beta(a, b)`` to ``Beta(a + 1, b)`` or ``Beta(a, b + 1)``, ``Gamma(shape, rate)`` to
+   ``Gamma(shape, rate + t)``.  The normalising constant, the probability of the
    observation under the prior, is kept as an observation of constant weight.  A
    categorical draw observed to equal one element updates its sticks likewise.
 3. A parameter of degree `m` is replaced by its Gauss rule of ``ceil((m + 1) / 2)`` points
@@ -24,6 +24,24 @@ in every call, as if every call of a PP were spliced in, and so does the analysi
 the rules; the result keeps the calls, one DPP body per call, and interning merges the
 bodies of calls in equal contexts, so that a PP of systems and trains gives a DPP of the
 same systems and trains.
+
+**What fixes a coin flip's result for rule 2.**  Each call is analysed for what its caller
+knows about it: the constant bits of its inputs, and for each output whether the caller
+observes it to a value, reads it, or ignores it (`pylea.pp.partial`).  Within the call,
+observations, those the caller makes of its outputs included, fix (*pin*) results: one or
+several coin flips observed together, as in ``observe(a & b)``, or through a `match` whose
+selector they fix.  A pinned result is its value for every other step reading it, and a
+step whose results nothing reads, such as a draw in a branch a known selector does not
+choose, is dropped.  A record of `pylea.syntax.given` is such a call, repeated as often as
+the record occurs: its updates are counted as often.
+
+**Updates per choice.**  Where the observations reach a coin flip through a variable drawn
+with numbers that no parameter reaches, as a variable choosing which table a draw reads,
+rule 2 applies for each value of that *choosing variable*: the parameter's updates, its
+Gauss rule and its factor become tables over the choice, and the factors give the exact
+marginal likelihood of each structure.  This needs the choosing variable where the
+parameter is drawn; otherwise the coin flips stay, and rule 3 gives the same answer at a
+higher cost.
 
 **Which coin flips are covered.**  A coin flip's probability is computed exactly, in
 rational arithmetic, as a polynomial in the basis functions of the parameters it reads;
@@ -671,6 +689,12 @@ class _Eliminator:
                                                [instance.choice_of.get(w) for w in op.args])
                     instance.calls[j] = inner
                     values.update(zip(op.outs, outs))
+                    # A choosing variable the call returns, unless calls share its analysis
+                    # and so each draws a variable of its own under one name.
+                    if not inner.shared:
+                        instance.choice_of.update(
+                            (w, inner.choice_of[v]) for w, v in zip(op.outs, callee_body.outputs)
+                            if v in inner.choice_of)
             elif isinstance(callee, Given):
                 self._given(callee, op.args, values, seen, j, instance)
             elif isinstance(callee, Draw):
