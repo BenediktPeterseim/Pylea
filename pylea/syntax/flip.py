@@ -61,27 +61,7 @@ def flip(p: "float | Fraction | Real") -> Bool:
         raise TypeError("flip: the probability must be a number; a probability that "
                         "depends on a variable is written with match, as "
                         "x.match({True: flip(0.9), False: flip(0.1)})")
-    if not isinstance(p, numbers.Real):
-        raise TypeError(f"flip: the probability must be a real number; got {p!r} "
-                        f"({type(p).__name__})")
-    if isinstance(p, numbers.Rational):
-        exact = Fraction(int(p.numerator), int(p.denominator))
-        if not 0 <= exact <= 1:
-            raise ValueError(f"Expected a probability between 0 and 1; got {p}.")
-        value = exact.numerator / exact.denominator
-        if value == 0.0 and exact > 0:
-            raise ValueError(
-                f"flip({p}): probability is below {_MIN_P:.3e}, the smallest a float "
-                f"tells from 0, and would be indistinguishable from an impossible event.")
-        if value == 1.0 and exact < 1:
-            raise ValueError(
-                f"flip({p}): probability is within 2**-53 of 1 and would be "
-                f"indistinguishable from a certain event.")
-    else:
-        value = float(p)
-        if not 0.0 <= value <= 1.0:
-            raise ValueError(f"Expected a probability between 0 and 1; got {p}.")
-
+    value = checked_probability(p, f"flip({p!r})")
     return Primitive(
         input_types=tuple(),
         output_types=(Bool,),
@@ -89,3 +69,41 @@ def flip(p: "float | Fraction | Real") -> Bool:
         prim=Prim.flip(value),
         label=f"flip({value!r})",
     )()
+
+
+def checked_probability(p, where: str) -> float:
+    """`p`, a probability given as a number, as a float; `flip` and the rows of
+    `pylea.syntax.dpp.Bool.cpt` take probabilities this way.
+
+    `p` is a Python or numpy integer or float, or a `Fraction`.  An integer or a `Fraction`
+    is tested against [0, 1] before it is rounded, so a fraction just above 1 is refused
+    rather than rounded to 1.
+
+        >>> checked_probability(Fraction(1, 4), "flip")
+        0.25
+
+    Raises `ValueError`, starting with `where`, for a number outside [0, 1], a positive one
+    too small for a double to tell from 0, and one below 1 too close to 1 to tell from
+    certainty; `TypeError` for anything that is not a real number, a `bool` included.
+    """
+    if is_bool(p) or not isinstance(p, numbers.Real):
+        raise TypeError(f"{where}: the probability must be a real number; got {p!r} "
+                        f"({type(p).__name__})")
+    if isinstance(p, numbers.Rational):
+        exact = Fraction(int(p.numerator), int(p.denominator))
+        if not 0 <= exact <= 1:
+            raise ValueError(f"{where}: expected a probability between 0 and 1; got {p}.")
+        value = exact.numerator / exact.denominator
+        if value == 0.0 and exact > 0:
+            raise ValueError(
+                f"{where}: probability is below {_MIN_P:.3e}, the smallest a float "
+                f"tells from 0, and would be indistinguishable from an impossible event.")
+        if value == 1.0 and exact < 1:
+            raise ValueError(
+                f"{where}: probability is within 2**-53 of 1 and would be "
+                f"indistinguishable from a certain event.")
+        return value
+    value = float(p)
+    if not 0.0 <= value <= 1.0:
+        raise ValueError(f"{where}: expected a probability between 0 and 1; got {p}.")
+    return value

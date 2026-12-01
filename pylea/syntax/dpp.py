@@ -56,9 +56,10 @@ narrower primitives is refused when it is recorded.
 from __future__ import annotations
 from typing import Any, Callable, Iterable, Literal, TypeVar, overload
 from abc import ABC, abstractmethod
-from collections.abc import Iterable as _IterableABC
+from collections.abc import Iterable as _IterableABC, Mapping, Sequence
 import numbers
 import sys
+from fractions import Fraction
 from pylea.syntax.variable import DataType, Variable, as_variable, is_bool
 from pylea.syntax.traced import Traced, _overridden, _shown
 from pylea.syntax.compiled import Compiled, DEFAULT_KAPPA, check_compile_options
@@ -982,6 +983,41 @@ class Bool(Variable):
             label="match",
         )
         return ite(self, then_var, else_var)  # type: ignore[return-value]
+
+    @classmethod
+    def cpt(cls, parent_types: Sequence[DataType],
+            rows: Mapping[tuple, float | Fraction]) -> Primitive:
+        """A conditional probability table of a `Bool` as a single dense matrix: each row
+        is the probability of true, as `pylea.syntax.flip.flip` takes it.
+
+        `parent_types` and the keys of `rows` are as for `pylea.syntax.enum.Enum.cpt`:
+
+            >>> from pylea import Enum, prob
+            >>> class Weather(Enum):
+            ...     elements = ["dry", "wet"]
+            >>> damp_given_weather = Bool.cpt([Weather], {("dry",): 0.1, ("wet",): 0.9})
+            >>> @DPP
+            ... def damp() -> Bool:
+            ...     return damp_given_weather(Weather.random({"dry": 0.8, "wet": 0.2}))
+            >>> round(prob(damp), 6)
+            0.26
+
+        Raises as `pylea.syntax.enum.Enum.cpt` does, and as `flip` does for a row that is
+        not a probability.
+        """
+        import numpy as np
+        from pylea.syntax.enum import _parent_rows, _require_table_fits
+        from pylea.syntax.flip import checked_probability
+
+        where = "Bool.cpt"
+        parents, row_of_column, found = _parent_rows(where, parent_types, rows)
+        _require_table_fits(where, parents, 1)
+        R = np.zeros((2, len(found)))
+        for row, key, spec in found:
+            p = checked_probability(spec, f"{where}: row {key!r}")
+            R[:, row] = (1.0 - p, p)
+        return Primitive(input_types=parents, output_types=(Bool,), name="_CPT_Bool_",
+                         prim=_Prim.from_matrix(R[:, row_of_column]))
 
     def __bool__(self) -> bool:
         raise TypeError(

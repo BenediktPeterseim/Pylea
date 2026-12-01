@@ -197,11 +197,21 @@ def _weights(spec, cls: type[Enum], where: str) -> np.ndarray:
         raise TypeError(f"{where}: weights must be a dict from element to weight, or a list "
                         f"of {n} weights in the order of the elements; got a "
                         f"{type(spec).__name__}")
+    return _normalised(raw, elements, where)
+
+
+def _normalised(raw: Sequence[float], values: Sequence, where: str) -> np.ndarray:
+    """The weights `raw` of `values`, checked by `_weight`, divided by their sum.
+
+    Raises `ValueError`, starting with `where`, where every weight is zero and where a
+    positive weight underflows to zero once normalised, since that would make an
+    improbable outcome an impossible one with no warning.
+    """
     total = math.fsum(raw)
     if total <= 0.0:
         raise ValueError(f"{where}: every weight is zero, so there is no distribution")
-    out = np.array(raw) / total
-    for e, p, q in zip(elements, raw, out):
+    out = np.array(raw, dtype=float) / total
+    for e, p, q in zip(values, raw, out):
         if p > 0.0 and q == 0.0:
             raise ValueError(
                 f"{where}: the weight {p!r} of {e!r} underflows to 0 once normalised by "
@@ -226,6 +236,70 @@ def _value_rows(types: Sequence[type[Variable]]) -> tuple[np.ndarray, list[dict]
         row_of_column = (row_of_column[:, None] * len(decoded) + ordinal[None, :]).ravel()
         positions.append({v: i for i, v in enumerate(decoded.values())})
     return row_of_column, positions
+
+
+def _parent_rows(where: str, parent_types, rows) -> tuple[tuple, np.ndarray, list]:
+    """The parents `parent_types` lists, the row each of their bit patterns reads (see
+    `_value_rows`), and one ``(row, key, specification)`` per entry of `rows`, a mapping
+    from a tuple of parent values to a row's specification, in the order of the rows.
+
+    Raises `TypeError`, starting with `where`, where `parent_types` is not a list or tuple
+    of variable types or `rows` is not a mapping; `ValueError` for a key naming no values
+    of the parents, two keys naming the same values, and a row missing.
+    """
+    if isinstance(parent_types, type) or not isinstance(parent_types, (list, tuple)):
+        shown = (parent_types.__name__ if isinstance(parent_types, type)
+                 else type(parent_types).__name__)
+        raise TypeError(f"{where}: parent_types must be a list of types, such as "
+                        f"[{shown}]; got {shown}")
+    parents = tuple(parent_types)
+    for i, p in enumerate(parents):
+        require_variable_type(p, f"{where}: parent_types[{i}]")
+    if not isinstance(rows, Mapping):
+        raise TypeError(f"{where}: rows must be a dict from a tuple of parent values to "
+                        f"a distribution; got a {type(rows).__name__}")
+    row_of_column, positions = _value_rows(parents)
+    n_rows = math.prod(len(p) for p in positions)
+    found: dict[int, tuple] = {}
+    unknown = []
+    for key, spec in rows.items():
+        row = 0
+        if isinstance(key, tuple) and len(key) == len(parents):
+            for value, position in zip(key, positions):
+                j = _lookup(position, value)
+                if j is None:
+                    break
+                row = row * len(position) + j
+            else:
+                if row in found:
+                    raise ValueError(f"{where}: two rows, one of them {key!r}, name the "
+                                     "same parent values")
+                found[row] = (row, key, spec)
+                continue
+        unknown.append(key)
+    if unknown:
+        hint = ""
+        if len(parents) == 1 and not isinstance(unknown[0], tuple):
+            hint = f"; key each row by a tuple of one value, such as ({unknown[0]!r},)"
+        raise ValueError(f"{where}: the rows for {_listed(unknown)} name no values of "
+                         f"the parents {', '.join(p.__name__ for p in parents)}{hint}")
+    if len(found) < n_rows:
+        combos = itertools.product(*(list(p) for p in positions))
+        absent = [c for r, c in enumerate(combos) if r not in found]
+        raise ValueError(f"{where}: no row for {_listed(absent)}; give one for every "
+                         "combination of parent values")
+    return parents, row_of_column, [found[r] for r in range(n_rows)]
+
+
+def _require_table_fits(where: str, parents: tuple, out_bits: int) -> None:
+    """Nothing, or `ValueError` naming `where` where a table over `parents` and
+    `out_bits` output bits would exceed the bound on dense tables."""
+    in_bits = sum(p.nbits() for p in parents)
+    if not _table_fits(in_bits, out_bits):
+        raise ValueError(
+            f"{where}: the parents and the child span {in_bits} + {out_bits} bits, so "
+            f"the table would have 2**{in_bits + out_bits} entries, more than the "
+            f"2**{_TABLE_BITS} a table may have.")
 
 
 def _deterministic_table(input_types, output_patterns: np.ndarray,
@@ -697,57 +771,12 @@ class Enum(Variable, metaclass=EnumMeta):
 
         where = f"{cls.__name__}.cpt"
         _require_elements(cls, where)
-        if isinstance(parent_types, type) or not isinstance(parent_types, (list, tuple)):
-            shown = (parent_types.__name__ if isinstance(parent_types, type)
-                     else type(parent_types).__name__)
-            raise TypeError(f"{where}: parent_types must be a list of types, such as "
-                            f"[{shown}]; got {shown}")
-        parents = tuple(parent_types)
-        for i, p in enumerate(parents):
-            require_variable_type(p, f"{where}: parent_types[{i}]")
-        in_bits = sum(p.nbits() for p in parents)
+        parents, row_of_column, found = _parent_rows(where, parent_types, rows)
         out_bits = cls.nbits()
-        if not _table_fits(in_bits, out_bits):
-            raise ValueError(
-                f"{where}: the parents and the child span {in_bits} + {out_bits} bits, so "
-                f"the table would have 2**{in_bits + out_bits} entries, more than the "
-                f"2**{_TABLE_BITS} a table may have.")
-        if not isinstance(rows, Mapping):
-            raise TypeError(f"{where}: rows must be a dict from a tuple of parent values to "
-                            f"a distribution; got a {type(rows).__name__}")
-
-        row_of_column, positions = _value_rows(parents)
-        n_rows = math.prod(len(p) for p in positions)
-        R = np.zeros((1 << out_bits, n_rows))
-        filled = np.zeros(n_rows, dtype=bool)
-        unknown = []
-        for key, spec in rows.items():
-            row = 0
-            if isinstance(key, tuple) and len(key) == len(parents):
-                for value, position in zip(key, positions):
-                    j = _lookup(position, value)
-                    if j is None:
-                        break
-                    row = row * len(position) + j
-                else:
-                    if filled[row]:
-                        raise ValueError(f"{where}: two rows, one of them {key!r}, name the "
-                                         "same parent values")
-                    R[:len(cls), row] = _weights(spec, cls, f"{where}: row {key!r}")
-                    filled[row] = True
-                    continue
-            unknown.append(key)
-        if unknown:
-            hint = ""
-            if len(parents) == 1 and not isinstance(unknown[0], tuple):
-                hint = f"; key each row by a tuple of one value, such as ({unknown[0]!r},)"
-            raise ValueError(f"{where}: the rows for {_listed(unknown)} name no values of "
-                             f"the parents {', '.join(p.__name__ for p in parents)}{hint}")
-        if not filled.all():
-            combos = itertools.product(*(list(p) for p in positions))
-            absent = [c for c, f in zip(combos, filled) if not f]
-            raise ValueError(f"{where}: no row for {_listed(absent)}; give one for every "
-                             "combination of parent values")
+        _require_table_fits(where, parents, out_bits)
+        R = np.zeros((1 << out_bits, len(found)))
+        for row, key, spec in found:
+            R[:len(cls), row] = _weights(spec, cls, f"{where}: row {key!r}")
         return Primitive(
             input_types=parents,
             output_types=(cls,),

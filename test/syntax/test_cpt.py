@@ -439,3 +439,18 @@ class TestEnumCptParentTypes:
                             for b_value in Bin.elements})
 
         self._agree(cpt, by_match)
+
+
+# -- Bool.cpt ------------------------------------------------------------------------------
+
+def test_a_bool_cpt_row_is_the_probability_of_true():
+    from pylea import Bool
+
+    table = Bool.cpt([Tri], {("a",): 0.25, ("b",): Fraction(1, 3), ("c",): 1})
+    assert table.prim is not None
+    assert np.allclose(table.prim.matrix, [[0.75, 2 / 3, 0.0, 0.75],
+                                           [0.25, 1 / 3, 1.0, 0.25]], rtol=0, atol=1e-15)
+    with pytest.raises(ValueError, match=r"Bool.cpt: row \('a',\): expected a probability"):
+        Bool.cpt([Tri], {("a",): 1.5, ("b",): 0, ("c",): 0})
+    with pytest.raises(TypeError, match=r"Bool.cpt: row \('a',\): the probability must be"):
+        Bool.cpt([Tri], {("a",): True, ("b",): 0, ("c",): 0})
