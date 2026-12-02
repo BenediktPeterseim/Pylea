@@ -67,3 +67,13 @@ def test_a_nested_term_inside_the_program_of_a_nested_term_is_refused():
     with pytest.raises(BatchedEvaluationInfeasible, match="estimates terms by sampling at one "
                                                           "depth only"):
         prob(twice, method="batched", seed=0)
+
+
+@pytest.mark.slow
+def test_the_band_of_a_nested_term_holds_at_the_stated_rate_over_seeds(monkeypatch):
+    monkeypatch.setattr(batched, "INNER_BITS", 10)
+    held = 0
+    for seed in range(20):
+        d = distribution(spread, abs_err=0.05, seed=seed, max_time=30)
+        held += all(d.cdf(t).low <= 2 * t - 1 <= d.cdf(t).high for t in (0.6, 0.75, 0.9))
+    assert held >= 19
