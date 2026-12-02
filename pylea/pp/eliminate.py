@@ -529,7 +529,7 @@ class _Instance:
                  "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
                  "known", "contexts", "facts", "call_contexts", "moved", "absorbed",
                  "accounted", "weighty", "count", "given", "choice_of", "choice_factors",
-                 "shared", "sampled_choices", "nested")
+                 "shared", "sampled_choices", "nested", "merged")
 
     def __init__(self, body: int):
         self.body = body
@@ -559,6 +559,9 @@ class _Instance:
         # For the batched evaluation: the terms of `terms` whose programs draw parameters
         # that are sampled, which each sample estimates by sampling them (nested).
         self.nested: set[int] = set()
+        # For the batched evaluation: the groups of `pylea.pp.selections` lowered as one
+        # data table, by the position of their first copy.
+        self.merged: dict = {}
         self.removed: set[int] = set()
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
@@ -608,6 +611,8 @@ class _Eliminator:
         # Whether the analysis is that of the batched evaluation, in which what the rules
         # do not cover is sampled rather than refused.
         self.sampling = sampling
+        # The groups of steps read through selections, by body (`pylea.pp.selections`).
+        self.groups: dict = {}
         self._changed = False
         self._analysed_root = False
         self.params: list[Param] = []
@@ -877,6 +882,7 @@ class _Eliminator:
         # A DPP has discrete inputs only, which are constants here, so its term is a number.
         assert isinstance(program, PPBody)
         sub = _Eliminator(self.program, self.describe, sampling=True)
+        sub.groups = self.groups
         inputs: list[Value | None] = []
         for w in program.inputs:
             if isinstance(kinds_of(program)[w], int):
@@ -1690,12 +1696,28 @@ class _Lowering:
                          and instance.choice_of[w].instance is instance for w in op.outs)]
         firsts = set(first)
         order = first + [j for j in range(len(body.ops)) if j not in firsts]
+        instance.merged = self._merged(instance)
+        merged_away = {k for g in instance.merged.values()
+                       for k in g.copies[1:] + g.choosers}
         for j in order:
             op = body.ops[j]
             draw_pending()
-            if j in instance.removed:
+            if j in instance.removed or j in merged_away:
                 continue
             callee = op.callee
+            if j in instance.merged:
+                # The copies of a step read through a selection, each a data table: one
+                # table over the sample index and the selector bits.
+                group = instance.merged[j]
+                assert site is not None
+                site.slots[j] = len(self.slots)
+                self.slots.append((site, j))
+                selector = tuple(read(j, w) for w in group.bits)
+                outs = builder.emit(Prim.data_table(
+                    site.slots[j], self.index_bits + len(selector), len(op.outs),
+                    discardable=True), sample + selector)
+                wires.update(zip(group.outputs, outs))
+                continue
             if j in instance.sampled_choices:
                 # A choosing variable drawn per sample from its posterior.
                 assert site is not None
@@ -1870,6 +1892,17 @@ class _Lowering:
                 site.records.setdefault(j, []).append(below)
                 child, _ = self.lower(inner, passed, below)
                 builder.emit(child, tuple(list(sample) + arguments + indices))
+
+    def _merged(self, instance: _Instance) -> dict:
+        """The groups of `instance`'s body (`pylea.pp.selections.Group`) whose copies are
+        all data tables over the sample index alone, which the batched evaluation lowers as
+        one table, by the position of their first copy."""
+        found = {}
+        for group in self.e.groups.get(instance.body, []):
+            if all(c in instance.data and c not in instance.removed
+                   and c not in instance.reading for c in group.copies):
+                found[group.copies[0]] = group
+        return found
 
     @staticmethod
     def _drawn(builder: BodyBuilder, p: Param) -> tuple[int, ...]:
@@ -2063,7 +2096,7 @@ def eliminated_program(program: PPProgram,
     kinds = kinds_of(root)
     if any(isinstance(kinds[w], (Scalar, Simplex)) for w in root.inputs + root.outputs):
         raise ValueError("elimination needs a PP whose inputs and outputs are discrete")
-    program, describe, _ = rewritten(program, describe, ExactInferenceInfeasible)
+    program, describe, _, _ = rewritten(program, describe, ExactInferenceInfeasible)
     eliminator = _Eliminator(program, describe)
     instance, _ = eliminator.analyse(program.root, [None] * len(root.inputs))
     eliminator.decide(instance)

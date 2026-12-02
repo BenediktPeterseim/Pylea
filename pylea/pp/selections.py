@@ -112,14 +112,28 @@ def _a_call(program: PPProgram, term) -> bool:
             and observes_nothing(program, term.body))
 
 
+class Group(NamedTuple):
+    """A step with discrete results read through a selection, as the rewrite leaves it, by
+    op positions in its body: the selector bits, the copies of the step, one per bit pattern
+    of them in order, the if-then-else steps choosing among their results, and the wires of
+    the results chosen.  The batched evaluation makes such a group one data table over the
+    sample index and the selector bits, where every copy is a data table."""
+
+    bits: tuple[int, ...]
+    copies: tuple[int, ...]
+    choosers: tuple[int, ...]
+    outputs: tuple[int, ...]
+
+
 class Rewritten(NamedTuple):
-    """A program rewritten by `rewritten`: the program, `describe` for it, and for each
-    output of the main body of the program given, the number of selector bits it became
-    where it is a selection, `None` otherwise."""
+    """A program rewritten by `rewritten`: the program, `describe` for it, for each output
+    of the main body of the program given the number of selector bits it became where it is
+    a selection, `None` otherwise, and the `Group`s of each body rewritten."""
 
     program: PPProgram
     describe: Callable[[int, int], str]
     outputs: tuple[int | None, ...]
+    groups: dict[int, list[Group]]
 
 
 def rewritten(program: PPProgram, describe: Callable[[int, int], str],
@@ -135,7 +149,7 @@ def rewritten(program: PPProgram, describe: Callable[[int, int], str],
     """
     plain = (None,) * len(program.main.outputs)
     if not needs_rewriting(program):
-        return Rewritten(program, describe, plain)
+        return Rewritten(program, describe, plain, {})
     writer = _Rewriter(program, describe, refused)
     root, shape = writer.version(program.root, (None,) * len(program.main.inputs))
     assert root == program.root
@@ -148,7 +162,8 @@ def rewritten(program: PPProgram, describe: Callable[[int, int], str],
         ops = origin_ops.get(body)
         return describe(origin_body[body], ops[j] if ops is not None and 0 <= j < len(ops)
                         else j)
-    return Rewritten(PPProgram(tuple(writer.bodies), program.root), described, shape)
+    return Rewritten(PPProgram(tuple(writer.bodies), program.root), described, shape,
+                     writer.groups)
 
 
 class _Rewriter:
@@ -165,6 +180,7 @@ class _Rewriter:
         # each op comes from.
         self.origin_body: list[int] = list(range(len(program.bodies)))
         self.origin_ops: dict[int, list[int]] = {}
+        self.groups: dict[int, list[Group]] = {}
         # Each version written: by body and shape of its inputs, its index and the shape of
         # its outputs.  A shape holds, per input or output, the bits of its selector, or
         # `None` for a value that is not a selection.
@@ -200,6 +216,8 @@ class _Rewriter:
             self.bodies.append(new)
             self.origin_body.append(index)
         self.origin_ops[at] = body.origins
+        if body.groups:
+            self.groups[at] = body.groups
         self._versions[key] = (at, out_shape)
         return self._versions[key]
 
@@ -222,6 +240,9 @@ class _Body:
         self.kinds = kinds_of(writer.program.bodies[index])
         # The term and arguments of each result of a term a coin flip of which is a call.
         self._calls: dict[int, tuple[Term, tuple[int, ...]]] = {}
+        # Each group as its ops, until the body's ops are final, then by position.
+        self._groups: list[tuple[tuple[int, ...], list, list, tuple[int, ...]]] = []
+        self.groups: list[Group] = []
 
     # -- the interface ------------------------------------------------------------------
 
@@ -245,6 +266,10 @@ class _Body:
         self._drop_unread_terms([self.wire.get(w) for w in old.outputs]
                                 + [v for w in old.outputs if w in self.selected
                                    for v in self.selected[w].selector + self.selected[w].values])
+        position = {id(op): k for k, op in enumerate(self.b.ops)}
+        self.groups = [Group(bits, tuple(position[id(op)] for op in copies),
+                             tuple(position[id(op)] for op in choosers), outputs)
+                       for bits, copies, choosers, outputs in self._groups]
         for w in old.outputs:
             s = self.selected.get(w)
             if s is None:
@@ -451,6 +476,7 @@ class _Body:
         self.changed = True
         bits = self._combined(free, op.args)
         per: list[tuple[int, ...]] = []
+        copies: list = []
         for at in self._patterns(bits):
             def value(a: int) -> int:
                 s = self.selected.get(a)
@@ -473,12 +499,16 @@ class _Body:
                 args = [value(a) if not isinstance(kinds[a], int) else self.wire[a]
                         for a in op.args]
             per.append(self.emit(step, args))
+            copies.append(self.b.ops[-1])
         out_kinds = [kinds[w] for w in op.outs]
         if len(op.outs) == 1 and not isinstance(out_kinds[0], int):
             self._result_selected(op.outs[0], bits, [outs[0] for outs in per])
         else:
+            first = len(self.b.ops)
             chosen = self._chosen(bits, per)
             self.wire.update(zip(op.outs, chosen))
+            if bits:
+                self._groups.append((tuple(bits), copies, self.b.ops[first:], chosen))
 
     def _chosen(self, bits: list[int], groups: list[tuple[int, ...]]) -> tuple[int, ...]:
         """The discrete results the pattern of `bits` chooses among `groups`, one group

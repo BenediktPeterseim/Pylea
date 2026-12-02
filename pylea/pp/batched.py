@@ -594,9 +594,11 @@ class _Lowered:
         found = set()
         for slot, (site, j) in enumerate(self.slots):
             instance = site.instance
-            if j not in instance.data or any(
-                    p.kind != "argument" for p in _read_params(instance.data[j])):
-                found.add(slot)
+            group = instance.merged.get(j)
+            for k in group.copies if group is not None else (j,):
+                if k not in instance.data or any(
+                        p.kind != "argument" for p in _read_params(instance.data[k])):
+                    found.add(slot)
         return found
 
     def _plans(self, matrices: dict[int, np.ndarray]) -> tuple[dict, int]:
@@ -627,13 +629,20 @@ class _Lowered:
             constant = _constant(v, self.N)
             if constant is not None:
                 values[w] = constant
+        merged_away = {k for g in instance.merged.values() for k in g.copies[1:]}
         for j, op in enumerate(body.ops):
             if j in instance.removed:
                 self._draws.extend([None] * _draws_in(program, op.callee))
                 continue
+            if j in merged_away:
+                continue
             callee = op.callee
             args = [values.get(w) for w in op.args]
             where = lambda: self.e.describe(instance.body, j)  # noqa: E731
+            if j in instance.merged:
+                assert site is not None
+                self._merged_matrix(instance, site, j, values, matrices)
+                continue
             if isinstance(callee, int):
                 inner = instance.calls.get(j)
                 if inner is not None and not self.numeric(inner):
@@ -714,6 +723,33 @@ class _Lowered:
                 matrices[site.slots[j]] = _data_matrix(callee, op, args, self.N, where,
                                                        instance.rows.get(j))
         return values
+
+    def _merged_matrix(self, instance: _Instance, site: _Site, j: int, values: dict,
+                       matrices: dict[int, np.ndarray]) -> None:
+        """Nothing, having filled the data table of the group whose first copy is at `j`:
+        the copies' matrices side by side, a column per sample and bit pattern of the
+        selector, the sample most significant; their lower and upper ends too where a
+        copy reads a nested term's value."""
+        body = self.e.program.bodies[instance.body]
+        group = instance.merged[j]
+        points, lows, highs = [], [], []
+        bounded = False
+        for k in group.copies:
+            op = body.ops[k]  # type: ignore[union-attr]
+            args = [values.get(w) for w in op.args]
+            where = lambda k=k: self.e.describe(instance.body, k)  # noqa: E731
+            if any(isinstance(a, Bounded) for a in args):
+                point, low, high = _bounded_matrices(op.callee, op, args, self.N, where,
+                                                     None)
+                bounded = True
+            else:
+                point = low = high = _data_matrix(op.callee, op, args, self.N, where, None)
+            points.append(point)
+            lows.append(low)
+            highs.append(high)
+        matrices[site.slots[j]] = _side_by_side(points)
+        if bounded:
+            self.bounds[site.slots[j]] = (_side_by_side(lows), _side_by_side(highs))
 
     def _records(self, instance: _Instance, site: _Site | None, j: int, given: Given,
                  args: list, rng: np.random.Generator, matrices: dict) -> None:
@@ -960,6 +996,13 @@ def _component(point: np.ndarray, index: int) -> Real:
     """Component `index` of a point per sample, with the sum of the others as complement."""
     others = np.delete(point, index, axis=1).sum(axis=1)
     return Real(point[:, index], others)
+
+
+def _side_by_side(matrices: list[np.ndarray]) -> np.ndarray:
+    """One matrix per bit pattern of a selector, each a column per sample, as one matrix
+    with a column per sample and pattern, the sample's bits most significant."""
+    stacked = np.stack(matrices, axis=2)
+    return stacked.reshape(stacked.shape[0], -1)
 
 
 def _repeated(a: Numeric, m: int) -> Numeric:
