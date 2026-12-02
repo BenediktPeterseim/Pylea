@@ -680,3 +680,35 @@ def test_seeded_auto_results_with_different_compile_options_are_cached_apart():
     assert not other.trace[-1].startswith("result cache")
     # The other contraction tree rounds differently, in the last digits only.
     assert float(other) == pytest.approx(float(first), rel=1e-12)
+
+
+class _Lane:
+    """A second sampling lane whose prediction and answer are given."""
+
+    def __init__(self, seconds: float):
+        self.predicted = seconds
+        self.runs = 0
+
+    def seconds(self) -> tuple[float, str]:
+        return self.predicted, f"the second lane predicts {self.predicted} s"
+
+    def run(self, stop, remaining: float) -> Estimate:
+        self.runs += 1
+        return Estimate(0.5, low=0.4, high=0.6, confidence=0.95, engine="batched",
+                        n_samples=1, elapsed=0.0, target_met=True, trace=("second lane",))
+
+
+def test_a_second_sampling_lane_answers_only_where_predicted_faster():
+    from pylea.sample.portfolio import decide_scalar
+
+    model = grid_model(24)
+    for seconds, seed in ((1e-3, 11), (1e6, 12)):
+        lane = _Lane(seconds)
+        p = decide_scalar(model, np.array([0.0, 1.0]), rel_err=0.05, confidence=0.95,
+                          floor=None, max_time=None, seed=seed, what="a second lane",
+                          exact_value=lambda: 0.0, exact_from_matrix=lambda a, s: 0.0,
+                          compile_kwargs={}, alternative=lane)
+        faster = seconds < 1.0
+        assert (p.engine == "batched") == faster and lane.runs == int(faster)
+        assert f"auto: the second lane predicts {seconds} s" in p.trace
+        assert ("auto: the second sampling lane is predicted faster" in p.trace) == faster

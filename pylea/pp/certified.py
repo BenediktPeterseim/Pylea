@@ -190,19 +190,21 @@ class _Bracket:
 
 def _certified_mean(pp: PP, numerator, *, rel_err: float, confidence: float,
                     floor: float | None, max_time: float | None, seed: int | None, what: str,
-                    affine: tuple[float, float], forbidden) -> Estimate:
+                    affine: tuple[float, float], forbidden, stop=None) -> Estimate:
     """The certified quotient of the means of ``numerator(part, masses, end)`` and of the
     total mass over the samples, mapped by `affine` as ``a x + b``: parts are drawn until
     the interval meets `rel_err` on the returned scale or lies below `floor` on the sampled
-    one, or `max_time` seconds have passed.  `end` is ``"point"``, or where a term is
-    nested ``"low"`` or ``"high"`` for the masses at the ends (`_bracketed_mean`)."""
+    one, or `max_time` seconds have passed, or `stop()` is true, as when the exact engine
+    answered first.  `end` is ``"point"``, or where a term is nested ``"low"`` or
+    ``"high"`` for the masses at the ends (`_bracketed_mean`)."""
     started = time.perf_counter()
     batched = prepared(pp)
     _refuse_zero_total(batched, pp, what)
     if batched.eta > 0:
         return _bracketed_mean(batched, numerator, rel_err=rel_err, confidence=confidence,
                                floor=floor, max_time=max_time, seed=seed, what=what,
-                               affine=affine, forbidden=forbidden, started=started)
+                               affine=affine, forbidden=forbidden, started=started,
+                               stop=stop)
     rng = np.random.default_rng(seed)
     _, (stream,), total = _streams(batched, confidence, 1)
     a, b = affine
@@ -219,7 +221,8 @@ def _certified_mean(pp: PP, numerator, *, rel_err: float, confidence: float,
             total.add(w.size, float(w.sum()), float((w * w).sum()))
             low, high = ratio_interval(stream.interval(), total.interval())
         met = met_relative(a * low + b, a * high + b, rel_err) or met_floor(high, floor)
-        if met or (max_time is not None and time.perf_counter() - started >= max_time):
+        if met or (max_time is not None and time.perf_counter() - started >= max_time) or (
+                stop is not None and stop()):
             break
     point = stream.mean if total is None else (
         stream.mean / total.mean if total.mean > 0 else (low + high) / 2)
@@ -234,7 +237,7 @@ def _certified_mean(pp: PP, numerator, *, rel_err: float, confidence: float,
 def _bracketed_mean(batched: Batched, numerator, *, rel_err: float, confidence: float,
                     floor: float | None, max_time: float | None, seed: int | None,
                     what: str, affine: tuple[float, float], forbidden,
-                    started: float) -> Estimate:
+                    started: float, stop=None) -> Estimate:
     """`_certified_mean` where a term is nested: the numerator and the total each a
     `_Bracket`, half the budget each."""
     rng = np.random.default_rng(seed)
@@ -255,7 +258,8 @@ def _bracketed_mean(batched: Batched, numerator, *, rel_err: float, confidence: 
         met = met_relative(a * low + b, a * high + b, rel_err) or met_floor(high, floor)
         stalled = top.stalled or total.stalled
         if met or stalled or (max_time is not None
-                              and time.perf_counter() - started >= max_time):
+                              and time.perf_counter() - started >= max_time) or (
+                stop is not None and stop()):
             break
     point = top.mean / total.mean if total.mean > 0 else (low + high) / 2
     point = min(max(point, low), high)
@@ -270,19 +274,104 @@ def _bracketed_mean(batched: Batched, numerator, *, rel_err: float, confidence: 
                     elapsed=time.perf_counter() - started, target_met=met, trace=trace)
 
 
+def _pilot(pp: PP, seed: int | None, what: str, forbidden=None):
+    """One part of `pp` for a prediction: the prepared PP, the masses at the point and at
+    the ends, the seconds preparing it took and those the part took."""
+    started = time.perf_counter()
+    batched = prepared(pp)
+    _refuse_zero_total(batched, pp, what)
+    before = time.perf_counter()
+    _, masses, ends = _masses(batched, np.random.default_rng(seed), forbidden, what)
+    return batched, masses, ends, before - started, time.perf_counter() - before
+
+
+def _seconds(batched: Batched, streams: list[np.ndarray], err: float, confidence: float,
+             masses: np.ndarray, preparing: float, per_part: float) -> tuple[float, str]:
+    """The predicted seconds of certifying the means of `streams` to the relative error
+    `err`, from one part's values, and a line saying so."""
+    from pylea.sample.cost_model import iid_particles
+
+    if any(s.mean() <= 0 for s in streams):
+        return math.inf, "batched evaluation: no mass in the pilot part"
+    pairs = [(float(s.mean()), float(s.var() / s.mean() ** 2)) for s in streams]
+    size = masses.shape[1]
+    parts = max(1.0, math.ceil(iid_particles(pairs, err, 1.0 - confidence, size) / size))
+    seconds = preparing + parts * per_part
+    return seconds, (f"batched evaluation: predicted {seconds:.3g} s, {parts:.0f} parts of "
+                     f"{size} samples at {per_part:.3g} s each")
+
+
+def batched_seconds(pp: PP, values: np.ndarray, *, rel_err: float, confidence: float,
+                    seed: int | None, what: str, forbidden: np.ndarray | None = None,
+                    affine: tuple[float, float] = (1.0, 0.0)) -> tuple[float, str]:
+    """The predicted seconds `batched_scalar` takes for this query, and a line saying so:
+    one part of samples is drawn, and the means and relative variances of its numerator's
+    and total's values per sample price the samples the certificate needs
+    (`pylea.sample.cost_model.iid_particles`), at the part's time each; preparing the PP
+    and the part itself count too.  Infinite where a mean is 0, or where a term is nested
+    and the gap between the part's two ends is wider than the target allows.  An estimate
+    for choosing the engine, never part of a certificate."""
+    batched, masses, ends, preparing, per_part = _pilot(pp, seed, what, forbidden)
+    x = values @ masses
+    w = masses.sum(axis=0)
+    if x.mean() <= 0 or w.mean() <= 0:
+        return math.inf, "batched evaluation: no mass in the pilot part"
+    a, b = affine
+    point = x.mean() if batched.equal_weights else x.mean() / w.mean()
+    # The relative error on the sampled scale that meets `rel_err` on the returned one.
+    err = rel_err * abs(a * point + b) / abs(a * point) if a * point != 0 else rel_err
+    if ends is not None:
+        lower, upper = ends
+        gap = float((values @ upper).mean() - (values @ lower).mean())
+        if gap >= err * x.mean():
+            return math.inf, (f"batched evaluation: the nested terms' intervals leave a gap "
+                              f"of {gap:.3g}, wider than the target")
+    streams = [x] if batched.equal_weights else [x, w]
+    return _seconds(batched, streams, err, confidence, masses, preparing, per_part)
+
+
+def batched_table_seconds(pp: PP, *, rel_err: float, confidence: float,
+                          floor: float | None, seed: int | None,
+                          what: str) -> tuple[float, str]:
+    """The predicted seconds `batched_table` takes, as `batched_seconds` predicts a
+    scalar's: priced by the rarest entry whose share of the pilot part's total is not
+    below `floor`, as the table's certificate is."""
+    from pylea.sample.query import resolved_floor
+
+    batched, masses, ends, preparing, per_part = _pilot(pp, seed, what)
+    floor = resolved_floor(rel_err, floor, pp.output_types())
+    w = masses.sum(axis=0)
+    if w.mean() <= 0:
+        return math.inf, "batched evaluation: no mass in the pilot part"
+    shares = masses.mean(axis=1) / w.mean()
+    entries = [k for k in range(masses.shape[0]) if shares[k] > 0 and shares[k] >= floor]
+    if not entries:
+        return preparing + per_part, "batched evaluation: every entry below the floor"
+    if ends is not None:
+        lower, upper = ends
+        if any(upper[k].mean() - lower[k].mean() >= rel_err * masses[k].mean()
+               for k in entries):
+            return math.inf, ("batched evaluation: the nested terms' intervals leave a gap "
+                              "wider than the target")
+    rarest = min(entries, key=lambda k: shares[k])
+    streams = [masses[rarest]] if batched.equal_weights else [masses[rarest], w]
+    return _seconds(batched, streams, rel_err, confidence, masses, preparing, per_part)
+
+
 def batched_scalar(pp: PP, values: np.ndarray, *, rel_err: float, confidence: float,
                    floor: float | None, max_time: float | None, seed: int | None, what: str,
                    forbidden: np.ndarray | None = None,
-                   affine: tuple[float, float] = (1.0, 0.0)) -> Estimate:
+                   affine: tuple[float, float] = (1.0, 0.0), stop=None) -> Estimate:
     """The certified answer of the batched evaluation to a scalar query of `pp`, a PP
     without inputs: ``sum_o values[o] P(o)`` over the output patterns, mapped by `affine`
     as ``a x + b``, as `pylea.sample.query.certified_scalar` takes these.  Parts of samples
     are drawn until the interval meets `rel_err` on the returned scale or lies below
     `floor`, or `max_time` seconds have passed; `seed` makes the answer reproducible where
-    no deadline stops it."""
+    no deadline stops it; `stop()`, where given, stops it after a part."""
     return _certified_mean(pp, lambda part, masses, end: values @ masses, rel_err=rel_err,
                            confidence=confidence, floor=floor, max_time=max_time,
-                           seed=seed, what=what, affine=affine, forbidden=forbidden)
+                           seed=seed, what=what, affine=affine, forbidden=forbidden,
+                           stop=stop)
 
 
 def batched_mean(pp: PP, *, rel_err: float, confidence: float, floor: float | None,
@@ -323,13 +412,14 @@ def batched_mean(pp: PP, *, rel_err: float, confidence: float, floor: float | No
 
 
 def batched_table(pp: PP, *, rel_err: float, confidence: float, floor: float | None,
-                  max_time: float | None, seed: int | None, what: str):
+                  max_time: float | None, seed: int | None, what: str, stop=None):
     """The certified answer of the batched evaluation to a table query of `pp`, a PP
     without inputs, as a `pylea.sample.run.TableOutcome` of the normalised contract: the
     mass of every output pattern and the total mass, each a mean of values in ``[0, 1]``
     with its interval, the failure budget split over them, drawn until every pattern's
     share of the total meets `rel_err` or lies below `floor`, which defaults as for a DPP
-    (`pylea.sample.query.resolved_floor`), or `max_time` seconds have passed."""
+    (`pylea.sample.query.resolved_floor`), or `max_time` seconds have passed, or `stop()`
+    is true."""
     from pylea.sample.query import resolved_floor
     from pylea.sample.run import TableOutcome
 
@@ -342,7 +432,7 @@ def batched_table(pp: PP, *, rel_err: float, confidence: float, floor: float | N
     if batched.eta > 0:
         return _bracketed_table(batched, entries, rng, rel_err=rel_err,
                                 confidence=confidence, floor=floor, max_time=max_time,
-                                what=what, started=started)
+                                what=what, started=started, stop=stop)
     _, numerators, total = _streams(batched, confidence, entries)
     met = False
     total_low = total_high = 1.0
@@ -358,7 +448,8 @@ def batched_table(pp: PP, *, rel_err: float, confidence: float, floor: float | N
         shares = [ratio_interval(s.interval(), (total_low, total_high)) for s in numerators]
         met = all(met_relative(low, high, rel_err) or met_floor(high, floor)
                   for low, high in shares)
-        if met or (max_time is not None and time.perf_counter() - started >= max_time):
+        if met or (max_time is not None and time.perf_counter() - started >= max_time) or (
+                stop is not None and stop()):
             break
     lower = np.array([s.interval()[0] for s in numerators])
     upper = np.array([s.interval()[1] for s in numerators])
@@ -372,7 +463,7 @@ def batched_table(pp: PP, *, rel_err: float, confidence: float, floor: float | N
 
 def _bracketed_table(batched: Batched, entries: int, rng: np.random.Generator, *,
                      rel_err: float, confidence: float, floor: float, max_time: float | None,
-                     what: str, started: float):
+                     what: str, started: float, stop=None):
     """`batched_table` where a term is nested: each entry's mass and the total each a
     `_Bracket`, the budget split over them."""
     from pylea.sample.run import TableOutcome
@@ -394,7 +485,8 @@ def _bracketed_table(batched: Batched, entries: int, rng: np.random.Generator, *
                   for low, high in shares)
         stalled = total.stalled or any(b.stalled for b in masses_of)
         if met or stalled or (max_time is not None
-                              and time.perf_counter() - started >= max_time):
+                              and time.perf_counter() - started >= max_time) or (
+                stop is not None and stop()):
             break
     lower_ends = np.array([b.interval()[0] for b in masses_of])
     upper_ends = np.array([b.interval()[1] for b in masses_of])

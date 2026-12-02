@@ -344,7 +344,7 @@ class ExactTable:
 
 
 def table_query(dpp, contract: Contract, compile_kwargs: dict, *,
-                normalised_contract: bool, what: str):
+                normalised_contract: bool, what: str, alternative=None):
     """The answer to one table query over a DPP without inputs under `contract`: an
     `ExactTable`, or the `pylea.sample.run.TableOutcome` of a certified sampling run.
 
@@ -352,12 +352,14 @@ def table_query(dpp, contract: Contract, compile_kwargs: dict, *,
     its subprocess; under ``"smc"`` the sampling engine does; under ``"auto"``
     `pylea.sample.portfolio.decide_table` chooses between them.  `normalised_contract`
     says whether the table's entries are certified relative to its total, as a
-    distribution wants.
+    distribution wants.  `alternative` is the batched evaluation of the PP whose
+    eliminated DPP `dpp` is, the second sampling lane of ``"auto"``.
     """
     if not _is_dpp(dpp):
+        lane = _BatchedLane(dpp, contract, what, table=True) if normalised_contract else None
         return _of_a_pp(dpp, contract, what, lambda eliminated: table_query(
             eliminated, contract, compile_kwargs, normalised_contract=normalised_contract,
-            what=what), lambda: _batched_table(dpp, contract, what))
+            what=what, alternative=lane), lambda: _batched_table(dpp, contract, what))
     _refuse_batched(dpp, contract, what)
     if contract.method == "smc":
         from pylea.sample.query import certified_table
@@ -373,7 +375,7 @@ def table_query(dpp, contract: Contract, compile_kwargs: dict, *,
             dpp, rel_err=contract.rel_err, confidence=contract.confidence,
             floor=contract.floor, max_time=contract.max_time, seed=contract.seed,
             normalised_contract=normalised_contract, what=what,
-            compile_kwargs=compile_kwargs)
+            compile_kwargs=compile_kwargs, alternative=alternative)
     started = time.perf_counter()
     if contract.max_time is None:
         array, log_scale = dpp.compiled(**compile_kwargs).matrix()
@@ -412,7 +414,7 @@ def refuse_stray_mass(distribution: np.ndarray, patterns, type_name: str,
 
 def scalar_query(dpp, contract: Contract, compile_kwargs: dict, *, what: str, values,
                  exact_value, exact_from_matrix, forbidden=None,
-                 affine: tuple[float, float] = (1.0, 0.0)) -> Estimate:
+                 affine: tuple[float, float] = (1.0, 0.0), alternative=None) -> Estimate:
     """The answer to one scalar query under `contract`.
 
     `exact_value` computes the exact answer in this process and `exact_from_matrix`
@@ -420,13 +422,17 @@ def scalar_query(dpp, contract: Contract, compile_kwargs: dict, *, what: str, va
     `affine` describe the sampled quantity as `pylea.sample.query.certified_scalar`
     takes them.  The result is an `pylea.syntax.estimate.Estimate` under every method.
 
-    For a PP, `dpp` is a PP without inputs, answered as `_of_a_pp` says.
+    For a PP, `dpp` is a PP without inputs, answered as `_of_a_pp` says; `alternative` is
+    then, for its eliminated DPP, its batched evaluation, the second sampling lane of
+    ``"auto"`` (`pylea.sample.portfolio.decide_scalar`).
     """
     if not _is_dpp(dpp):
+        lane = _BatchedLane(dpp, contract, what, values=values, forbidden=forbidden,
+                            affine=affine)
         return _of_a_pp(dpp, contract, what, lambda eliminated: scalar_query(
             eliminated, contract, compile_kwargs, what=what, values=values,
             exact_value=exact_value, exact_from_matrix=exact_from_matrix,
-            forbidden=forbidden, affine=affine), lambda: _batched_scalar(
+            forbidden=forbidden, affine=affine, alternative=lane), lambda: _batched_scalar(
             dpp, values, contract, what, forbidden, affine))
     _refuse_batched(dpp, contract, what)
     if contract.method == "exact":
@@ -447,7 +453,7 @@ def scalar_query(dpp, contract: Contract, compile_kwargs: dict, *, what: str, va
             floor=contract.floor, max_time=contract.max_time, seed=contract.seed,
             what=what, exact_value=exact_value,
             exact_from_matrix=exact_from_matrix, compile_kwargs=compile_kwargs,
-            forbidden=forbidden, affine=affine)
+            forbidden=forbidden, affine=affine, alternative=alternative)
     else:
         from pylea.sample.query import certified_scalar
 
@@ -510,6 +516,50 @@ def _of_a_pp(pp, contract: Contract, what: str, of_the_dpp, batched):
                 "method='batched' or 'auto' samples its parameters instead") from None
         raise
     return of_the_dpp(eliminated)
+
+
+class _BatchedLane:
+    """The batched evaluation of the PP `pp` as the second sampling lane of the portfolio
+    algorithm on its eliminated DPP (`pylea.sample.portfolio.decide_scalar`): `seconds`
+    predicts its time from one part (`pylea.pp.certified.batched_seconds`), infinite where
+    it refuses the PP; `run` answers the query, a scalar or, with `table`, a table."""
+
+    def __init__(self, pp, contract: Contract, what: str, *, values=None, forbidden=None,
+                 affine: tuple[float, float] = (1.0, 0.0), table: bool = False):
+        self.pp, self.contract, self.what = pp, contract, what
+        self.values, self.forbidden, self.affine, self.table = values, forbidden, affine, table
+
+    def seconds(self) -> tuple[float, str]:
+        from pylea.pp.certified import batched_seconds, batched_table_seconds
+        from pylea.pp.fragment import BatchedEvaluationInfeasible
+
+        c = self.contract
+        try:
+            if self.table:
+                return batched_table_seconds(self.pp, rel_err=c.rel_err,
+                                             confidence=c.confidence, floor=c.floor,
+                                             seed=c.seed, what=self.what)
+            assert self.values is not None
+            return batched_seconds(self.pp, self.values, rel_err=c.rel_err,
+                                   confidence=c.confidence, seed=c.seed, what=self.what,
+                                   forbidden=self.forbidden, affine=self.affine)
+        except BatchedEvaluationInfeasible as exc:
+            return math.inf, f"batched evaluation refused: {exc}"
+
+    def run(self, stop, remaining: float):
+        from pylea.pp.certified import batched_scalar, batched_table
+
+        max_time = None if math.isinf(remaining) else remaining
+        if self.table:
+            return batched_table(self.pp, rel_err=self.contract.rel_err,
+                                 confidence=self.contract.confidence,
+                                 floor=self.contract.floor, max_time=max_time,
+                                 seed=self.contract.seed, what=self.what, stop=stop)
+        assert self.values is not None
+        return batched_scalar(self.pp, self.values, rel_err=self.contract.rel_err,
+                              confidence=self.contract.confidence, floor=self.contract.floor,
+                              max_time=max_time, seed=self.contract.seed, what=self.what,
+                              forbidden=self.forbidden, affine=self.affine, stop=stop)
 
 
 def _batched_scalar(pp, values, contract: Contract, what: str, forbidden, affine):

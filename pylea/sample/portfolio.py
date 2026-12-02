@@ -101,13 +101,20 @@ def decide_scalar(dpp, values: np.ndarray, *, rel_err: float, confidence: float,
                   floor: float | None, max_time: float | None, seed: int | None,
                   what: str, exact_value, exact_from_matrix,
                   compile_kwargs: dict, forbidden: np.ndarray | None = None,
-                  affine: tuple[float, float] = (1.0, 0.0)) -> Estimate:
+                  affine: tuple[float, float] = (1.0, 0.0), alternative=None) -> Estimate:
     """One ``method="auto"`` scalar query, decided and answered.
 
     `exact_value` computes the answer in this process when the procedure commits to the
     exact lane without a deadline; `exact_from_matrix` maps a subprocess result's
     ``(array, scale)`` to the answer.  Relative error is met on the scale `affine` maps
     to, as `pylea.sample.query.certified_scalar` meets it.
+
+    `alternative`, where given, is a second sampling lane, as for a PP its batched
+    evaluation (`pylea.syntax.method._of_a_pp`): `alternative.seconds()` gives its
+    predicted seconds and a trace line, priced only where the exact lane does not commit
+    at once, and ``alternative.run(stop, max_time)`` its `Estimate`; the procedure takes it
+    as the sampling lane where it is predicted faster than sampling `dpp`, or where `dpp`
+    has no sampling lane.
     """
     origin = origin_of(affine)
 
@@ -117,17 +124,22 @@ def decide_scalar(dpp, values: np.ndarray, *, rel_err: float, confidence: float,
         choice = _choose(
             dpp, values, lambda report: report.predicted_seconds, rel_err=rel_err,
             confidence=confidence, deadline=deadline, seed=seed,
-            compile_kwargs=compile_kwargs, origin=origin)
+            compile_kwargs=compile_kwargs, origin=origin, alternative=alternative)
         trace = choice.trace
 
-        def sampled(stop=None) -> RunOutcome:
+        def sampled(stop=None) -> RunOutcome | Estimate:
+            if choice.alternative:
+                assert alternative is not None
+                return alternative.run(stop, deadline.remaining())
             program, report, run_sequence = choice.pilot()
             return run_lane(program, values, report, rel_err=rel_err,
                             confidence=confidence, floor=floor, deadline=deadline,
                             seed_sequence=run_sequence, forbidden=forbidden, stop=stop,
                             origin=origin)
 
-        def estimate(outcome: RunOutcome) -> Estimate:
+        def estimate(outcome) -> Estimate:
+            if isinstance(outcome, Estimate):
+                return _traced(outcome, tuple(trace))
             return smc_estimate(outcome, affine=affine, confidence=confidence,
                                 trace=tuple(trace))
 
@@ -152,7 +164,8 @@ def decide_scalar(dpp, values: np.ndarray, *, rel_err: float, confidence: float,
 
 def decide_table(dpp, *, rel_err: float, confidence: float, floor: float | None,
                  max_time: float | None, seed: int | None, normalised_contract: bool,
-                 what: str, compile_kwargs: dict) -> ExactTable | TableOutcome:
+                 what: str, compile_kwargs: dict,
+                 alternative=None) -> ExactTable | TableOutcome:
     """One ``method="auto"`` table query over a DPP without inputs, decided and answered
     by the procedure `decide_scalar` follows, priced by
     `pylea.sample.pilot.PilotReport.table_seconds`.
@@ -160,6 +173,8 @@ def decide_table(dpp, *, rel_err: float, confidence: float, floor: float | None,
     The answer is the exact engine's `pylea.syntax.method.ExactTable`, or the
     `pylea.sample.run.TableOutcome` of a certified sampled table.  A table of more than
     ``2**pylea.sample.cost_model.TABLE_OUT_BITS_CAP`` entries has no sampling lane.
+    `alternative` is a second sampling lane, as `decide_scalar` takes it, whose run gives
+    a `pylea.sample.run.TableOutcome`.
     """
     from pylea.syntax.method import ExactTable
 
@@ -184,10 +199,13 @@ def decide_table(dpp, *, rel_err: float, confidence: float, floor: float | None,
             lambda report: report.table_seconds(floor, rel_err, confidence,
                                                 normalised_contract),
             rel_err=rel_err, confidence=confidence, deadline=deadline, seed=seed,
-            compile_kwargs=compile_kwargs, guard=guard)
+            compile_kwargs=compile_kwargs, guard=guard, alternative=alternative)
         trace = choice.trace
 
         def sampled(stop=None) -> TableOutcome:
+            if choice.alternative:
+                assert alternative is not None
+                return alternative.run(stop, deadline.remaining())
             program, report, run_sequence = choice.pilot()
             return table_lane(program, report, rel_err=rel_err, confidence=confidence,
                               floor=floor, normalised_contract=normalised_contract,
@@ -244,16 +262,20 @@ class _Choice:
     pilot: Callable[[], tuple]
     fallback: bool = True
     alone: str = ""
+    # Whether the sampling lane is the caller's second lane rather than `dpp`'s.
+    alternative: bool = False
 
 
 def _choose(dpp, pilot_values: np.ndarray, price, *, rel_err: float, confidence: float,
             deadline: Deadline, seed: int | None, compile_kwargs: dict,
-            origin: float = 0.0, guard: str | None = None) -> _Choice:
+            origin: float = 0.0, guard: str | None = None, alternative=None) -> _Choice:
     """Stages 1 to 5 of the procedure in the module docstring.
 
     `pilot_values` is the pilot's [0, 1] vector over output patterns, and `price` maps
     the pilot report to the predicted sampling seconds; `guard`, where given, says why
-    the query has no sampling lane besides the unfolding guard.
+    the query has no sampling lane besides the unfolding guard.  `alternative`, as
+    `decide_scalar` takes it, is priced after the exact lane's fast path, and becomes the
+    sampling lane where it is predicted faster, or where a guard leaves none.
     """
     trace: list[str] = []
     piloted_once: list[tuple] = []
@@ -271,9 +293,16 @@ def _choose(dpp, pilot_values: np.ndarray, price, *, rel_err: float, confidence:
         if unfolded > UNFOLDED_OPS_CAP:
             guard = (f"sampling would run {unfolded} assignments, more than the "
                      f"sampling engine accepts ({UNFOLDED_OPS_CAP})")
-    if guard is not None:
+    if guard is not None and alternative is None:
         trace.append(f"auto: exact engine chosen; {guard}")
         return _Choice("exact", trace, pilot, fallback=False, alone=guard)
+    second = guard is not None
+
+    def priced() -> float:
+        assert alternative is not None
+        seconds, line = alternative.seconds()
+        trace.append(f"auto: {line}")
+        return seconds
 
     pred_exact = math.nan
     exact_bound = math.nan
@@ -287,16 +316,27 @@ def _choose(dpp, pilot_values: np.ndarray, price, *, rel_err: float, confidence:
                          f"{T_FAST_S:g} s")
             return _Choice("exact", trace, pilot)
 
-    _program, report, _run_sequence = pilot()
-    if report.drawn == 0:
-        trace.append("auto: the deadline passed while the DPP was prepared for sampling")
-        return _Choice("sampling", trace, pilot)
-    pred_mc = price(report)
-    trace.append(f"auto: predicted sampling time {pred_mc:.3g} s")
+    if second:
+        trace.append(f"auto: the second sampling lane is the only one; {guard}")
+        pred_mc = priced()
+    else:
+        _program, report, _run_sequence = pilot()
+        if report.drawn == 0:
+            trace.append("auto: the deadline passed while the DPP was prepared for "
+                         "sampling")
+            return _Choice("sampling", trace, pilot)
+        pred_mc = price(report)
+        trace.append(f"auto: predicted sampling time {pred_mc:.3g} s")
+        if alternative is not None:
+            pred_alternative = priced()
+            if pred_alternative < pred_mc:
+                trace.append("auto: the second sampling lane is predicted faster")
+                pred_mc = pred_alternative
+                second = True
     if pred_mc < T_FAST_S:
         trace.append(f"auto: sampling engine chosen; its predicted time is below "
                      f"{T_FAST_S:g} s")
-        return _Choice("sampling", trace, pilot)
+        return _Choice("sampling", trace, pilot, alternative=second)
 
     if not math.isnan(exact_bound) and math.isnan(pred_exact):
         # The lane chosen moves only from exact through hedge to sampling as the
@@ -317,7 +357,7 @@ def _choose(dpp, pilot_values: np.ndarray, price, *, rel_err: float, confidence:
             return _Choice("exact", trace, pilot, fallback=False, alone=(
                 "its predicted time is unbounded, and without max_time it would run "
                 "indefinitely; pass max_time to receive the interval standing at the "
-                "deadline"))
+                "deadline"), alternative=second)
         budget = max(PREDICTOR_BUDGET_MIN_S, PREDICTOR_BUDGET_FACTOR * pred_mc)
         # The probe may never spend the query's own time budget.
         budget = min(budget, deadline.remaining() / DEADLINE_HEADROOM)
@@ -331,11 +371,12 @@ def _choose(dpp, pilot_values: np.ndarray, price, *, rel_err: float, confidence:
         trace.append("auto: sampling engine chosen")
     else:
         trace.append("auto: exact and sampling engines run in parallel")
-    return _Choice(lane, trace, pilot)
+    return _Choice(lane, trace, pilot, alternative=second)
 
 
-def _race(dpp, compile_kwargs: dict, trace: list[str], started: float, sampled,
-          from_sampling, from_matrix, from_exact):
+def _race[R](dpp, compile_kwargs: dict, trace: list[str], started: float, sampled,
+             from_sampling: Callable[..., R], from_matrix,
+             from_exact: Callable[..., R]) -> R:
     """Stage 6: the exact engine in its subprocess against the sampling engine here.
 
     `sampled(stop)` runs the sampling lane until `stop` says the exact engine answered;
@@ -365,6 +406,14 @@ def _race(dpp, compile_kwargs: dict, trace: list[str], started: float, sampled,
     finally:
         if lane is not None:
             lane.kill()
+
+
+def _traced(estimate: Estimate, prefix: tuple[str, ...]) -> Estimate:
+    """`estimate` with `prefix` before its trace."""
+    return Estimate(float(estimate), low=estimate.low, high=estimate.high,
+                    confidence=estimate.confidence, engine=estimate.engine,
+                    n_samples=estimate.n_samples, elapsed=estimate.elapsed,
+                    target_met=estimate.target_met, trace=prefix + tuple(estimate.trace))
 
 
 def _alone(refusal: ExactInferenceInfeasible, why: str) -> ExactInferenceInfeasible:
