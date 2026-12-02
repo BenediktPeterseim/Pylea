@@ -908,7 +908,7 @@ class _Lowered:
         return Bounded(Real(least + span * p), least + span * low, least + span * high), weight
 
     def _ceiling(self, site: _Site, j: int, args: list, sub_top: _Instance,
-                 program: PPBody) -> np.ndarray:
+                 program: PPBody | Body) -> np.ndarray:
         """Per output pattern and sample, a bound of the masses the program of the nested
         term at op `j` gives at any inner sample: its masses at the sample's arguments with
         every data table depending on its draws held at 1, divided by its mass bound and
