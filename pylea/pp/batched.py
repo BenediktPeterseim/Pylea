@@ -64,7 +64,7 @@ from pylea.ir.prim import Prim, Tag
 from pylea.ir.program import Program, discardable, intern
 from pylea.pp.eliminate import (Choice, Linear, Opaque, Param, Point, Poly, Table,
                                 _Eliminator, _Instance, _beta_log_moment,
-                                _Lowering, _Site, _number_of)
+                                _Lowering, _Site, _number_of, _read_params)
 from pylea.pp.fragment import BatchedEvaluationInfeasible, analysis
 from pylea.pp.ir import (Apply, Categorical, Compare, Component, Constant, Draw, Flip,
                          Given, Map, Operation, PPBody, PPProgram, Row, Scalar, Simplex, Term,
@@ -456,8 +456,11 @@ class _Lowered:
         # The nested terms a sample computes, each a slot.
         self.nested_count = sum(1 for site, j in self.slots if j in site.instance.nested)
         self._bound: float | None = None
-        # The analysis of each term computed per sample, lowered in turn, by site and op.
+        # The analysis of each term computed per sample, lowered in turn, by site and op;
+        # for a nested term also lowered over the samples alone, for the bound of its
+        # inner values.
         self.terms: dict[tuple[int, int], _Lowered] = {}
+        self.bounding: dict[tuple[int, int], _Lowered] = {}
         self._numeric: dict[int, bool] = {}
         # The plans of the program, compiled for the first part and kept for every other.
         self._compiled: tuple[dict, int] | None = None
@@ -572,6 +575,29 @@ class _Lowered:
             lowered = self.terms[key] = _Lowered(sub, sub_top, bits, sub_top.known,
                                                  self.kappa)
         return lowered
+
+    def _bound_program(self, site: _Site, j: int) -> _Lowered:
+        """The program of the nested term at op `j` of `site`, lowered over the samples
+        alone, once."""
+        key = (id(site), j)
+        lowered = self.bounding.get(key)
+        if lowered is None:
+            _term, sub, sub_top = site.instance.terms[j]
+            lowered = self.bounding[key] = _Lowered(sub, sub_top, self.index_bits,
+                                                    sub_top.known, self.kappa)
+        return lowered
+
+    def drawn_slots(self) -> set[int]:
+        """The slots of the data tables whose entries depend on the draws of this program,
+        not only on its arguments: those reading a parameter that is not an argument, the
+        weights of terms, and the choosing variables drawn per sample."""
+        found = set()
+        for slot, (site, j) in enumerate(self.slots):
+            instance = site.instance
+            if j not in instance.data or any(
+                    p.kind != "argument" for p in _read_params(instance.data[j])):
+                found.add(slot)
+        return found
 
     def _plans(self, matrices: dict[int, np.ndarray]) -> tuple[dict, int]:
         """The plans of the program with its `DATA` tables holding `matrices`: compiled for
@@ -808,7 +834,13 @@ class _Lowered:
         probability at least ``1 - eta``, `eta` its share of `NESTED_ETA`.  Where its
         program observes something, the interval is the quotient of those of its numerator
         and of its total, each with half the share, and the weight's lower end is 0 where
-        the total's interval reaches 0."""
+        the total's interval reaches 0.
+
+        Each inner value, a mass of the program at one inner sample, is at most the
+        program's mass at the sample's arguments with every data table that depends on its
+        draws held at 1, a contraction growing with its entries; the interval is that of
+        the inner values divided by this bound, times the bound, so that the bound's range
+        and not 1 sets the interval's width where the values are small."""
         from pylea.pp.mean import observes_nothing
 
         term, _, sub_top = instance.terms[j]
@@ -836,25 +868,28 @@ class _Lowered:
                              "probability on bit patterns that encode no value of its "
                              "output")
         observes = not observes_nothing(self.e.program, term.body)
+        ceiling = self._ceiling(site, j, args, sub_top, program)
         least, span = 0.0, 1.0                  # the range of an expectation's values
         if term.kind == "prob":
-            numerators = [masses[1]]
+            numerators = [(masses[1], ceiling[1])]
         elif term.kind == "probability_mass_function":
-            numerators = [masses[q] for q in term.patterns]
+            numerators = [(masses[q], ceiling[q]) for q in term.patterns]
         else:
             v = np.asarray(term.values, dtype=float)
             least, span = float(v.min()), float(v.max() - v.min())
             scale = (v - least) / span if span > 0 else np.zeros_like(v)
-            numerators = [np.tensordot(scale, masses[list(term.patterns)], axes=1)]
+            numerators = [(np.tensordot(scale, masses[list(term.patterns)], axes=1),
+                           np.tensordot(scale, ceiling[list(term.patterns)], axes=1))]
         share = NESTED_ETA / self.nested_count / (len(numerators) + int(observes))
         if observes:
-            total, total_low, total_high = _inner_interval(masses.sum(axis=0), share)
+            total, total_low, total_high = _inner_interval(masses.sum(axis=0), share,
+                                                           ceiling.sum(axis=0))
         else:
             total = total_low = total_high = np.ones(self.N)
         known = total_low > 0
         points, lows, highs = [], [], []
-        for x in numerators:
-            mean, low, high = _inner_interval(x, share)
+        for x, bound in numerators:
+            mean, low, high = _inner_interval(x, share, bound)
             low = np.where(known, low / np.where(known, total_high, 1.0), 0.0)
             high = np.where(known, np.minimum(1.0, high / np.where(known, total_low, 1.0)),
                             1.0)
@@ -871,6 +906,28 @@ class _Lowered:
                            np.stack(highs, axis=1)), weight
         (p,), (low,), (high,) = points, lows, highs
         return Bounded(Real(least + span * p), least + span * low, least + span * high), weight
+
+    def _ceiling(self, site: _Site, j: int, args: list, sub_top: _Instance,
+                 program: PPBody) -> np.ndarray:
+        """Per output pattern and sample, a bound of the masses the program of the nested
+        term at op `j` gives at any inner sample: its masses at the sample's arguments with
+        every data table depending on its draws held at 1, divided by its mass bound and
+        capped at 1.  Its draws are made with a generator of its own, since only the tables
+        that do not depend on them are read."""
+        bound = self._bound_program(site, j)
+        arguments: dict = {}
+        for w, a in zip(program.inputs, args):
+            v = sub_top.values.get(w)
+            if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
+                arguments[v.params[0]] = a
+        matrices, _ = bound.data(np.random.default_rng(0), arguments)
+        drawn = bound.drawn_slots()
+        matrices = {s: np.ones_like(m) if s in drawn else m for s, m in matrices.items()}
+        plans, root = bound._plans(matrices)
+        result = evaluate_certified(plans, root)
+        ceiling = np.minimum(result.array * math.exp(result.log_scale
+                                                     - bound.log_mass_bound), 1.0)
+        return np.repeat(ceiling, self.N, axis=1) if not bound.reads else ceiling
 
     def _term(self, instance: _Instance, site: _Site, j: int, args: list,
               rng: np.random.Generator) -> tuple[Numeric, np.ndarray]:
@@ -914,17 +971,21 @@ def _repeated(a: Numeric, m: int) -> Numeric:
     return np.repeat(np.asarray(a), m, axis=0)
 
 
-def _inner_interval(x: np.ndarray, delta: float
+def _inner_interval(x: np.ndarray, delta: float, bound: np.ndarray
                     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """For each row of `x`, values in ``[0, 1]`` of the inner samples of one sample: their
-    mean and the empirical Bernstein interval of their expectation at failure probability
-    `delta`."""
+    """For each row of `x`, values of the inner samples of one sample, at most `bound` at
+    that sample: their mean and the empirical Bernstein interval of their expectation at
+    failure probability `delta`, for the values divided by the bound, times the bound."""
     from pylea.sample.certify import eb_bounds
 
     m = x.shape[1]
-    mean = x.mean(axis=1)
-    low, high = eb_bounds(m, mean, x.var(axis=1, ddof=1), delta)
-    return mean, low, high
+    positive = bound > 0
+    scale = np.where(positive, bound, 1.0)[:, None]
+    y = np.where(positive[:, None], np.clip(x / scale, 0.0, 1.0), 0.0)
+    mean = y.mean(axis=1)
+    low, high = eb_bounds(m, mean, y.var(axis=1, ddof=1), delta)
+    factor = np.where(positive, bound, 0.0)
+    return mean * factor, low * factor, high * factor
 
 
 def _ends(a: Numeric) -> tuple[np.ndarray, np.ndarray]:
