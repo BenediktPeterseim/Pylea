@@ -1171,9 +1171,7 @@ def _beta(p: Param, rng: np.random.Generator, n: int,
     `choice_bits`."""
     a, b = p.prior
     if not p.conditional:
-        a, b = a + p.observed_true, b + p.observed_false
-        log_x, log_y = _log_gamma(a, rng, n), _log_gamma(b, rng, n)
-        return _expit(log_x - log_y), _expit(log_y - log_x)
+        return beta_draws(a + p.observed_true, b + p.observed_false, rng, n)
     assert choice_bits is not None
     true = np.full(n, a + p.observed_true)
     false = np.full(n, b + p.observed_false)
@@ -1184,6 +1182,20 @@ def _beta(p: Param, rng: np.random.Generator, n: int,
         true += t * match
         false += f * match
     log_x, log_y = _log_gammas(true, rng), _log_gammas(false, rng)
+    return _expit(log_x - log_y), _expit(log_y - log_x)
+
+
+def beta_draws(a: float, b: float, rng: np.random.Generator, n: int
+               ) -> tuple[np.ndarray, np.ndarray]:
+    """`n` draws from ``Beta(a, b)`` and their complements, each to relative precision:
+    ``X / (X + Y)`` and ``Y / (X + Y)`` for Gamma draws `X` and `Y`, in logarithms, so
+    that a small shape does not underflow.
+
+        >>> v, c = beta_draws(2.0, 98.0, np.random.default_rng(0), 4)
+        >>> bool(np.allclose(v + c, 1.0))
+        True
+    """
+    log_x, log_y = _log_gamma(a, rng, n), _log_gamma(b, rng, n)
     return _expit(log_x - log_y), _expit(log_y - log_x)
 
 

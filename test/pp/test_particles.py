@@ -1,0 +1,276 @@
+"""Particles (`pylea.pp.particles`): each certified interval holds the value the PP has, the
+exact one where elimination computes it and a closed form otherwise, for every kind of step;
+coin flips of a probability per particle are exact; observed steps weigh particles."""
+from typing import NamedTuple
+
+import numpy as np
+import pytest
+from scipy.stats import beta, norm
+
+from pylea import (DPP, PP, Bool, Enum, Phi, Probabilities, Probability, Rate, Real, exp,
+                   flip, log, maximum, minimum, observe, prob, probability_mass_function)
+from pylea.pp.particles import (Observed, ParticleProgram, _below, _bernoulli,
+                                certified_scalar, unfolded)
+from pylea.sample.run import run_sweeps
+from pylea.syntax.integer import UInt
+
+
+class Party(Enum):
+    elements = ("con", "lab", "lib")
+
+
+class Tri(Enum):
+    elements = ("a", "b", "c")
+
+
+class Twelve(UInt):
+    width = 12
+
+
+def _particles(pp, values, rel_err: float = 0.02, seed: int = 0):
+    return certified_scalar(pp, np.asarray(values, dtype=float), rel_err=rel_err,
+                            confidence=0.999, floor=None, max_time=None, seed=seed,
+                            what="test")
+
+
+def _holds(pp, values, exact: float, rel_err: float = 0.02) -> None:
+    estimate = _particles(pp, values, rel_err)
+    assert estimate.target_met
+    assert estimate.low <= exact <= estimate.high, (estimate.low, exact, estimate.high)
+
+
+@PP
+def shared() -> Bool:
+    theta = Probability.beta(2, 8)
+    first, second, third = flip(theta), flip(theta), flip(theta)
+    observe(first | second)
+    return third
+
+
+@PP
+def survives() -> Bool:
+    lam = Rate.gamma(2, 3)
+    fails = flip(1 - exp(-lam))
+    observe(~flip(1 - exp(-2 * lam)))
+    return fails
+
+
+@PP
+def voted() -> Party:
+    w = Probabilities.dirichlet(Party, [2.0, 1.0, 1.5])
+    observe(Party.random(w) == "lab")
+    observe(Party.random(w) == "lib")
+    return Party.random(w)
+
+
+@PP
+def from_table() -> Bool:
+    table = Bool.cpt_prior([Tri], [2, 3])
+    first = Bool.cpt(table)(Tri.random({"a": 0.2, "b": 0.5, "c": 0.3}))
+    observe(first)
+    return Bool.cpt(table)(Tri.random({"a": 0.2, "b": 0.5, "c": 0.3}))
+
+
+@DPP
+def wide_or(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: Bool, h: Bool,
+            i: Bool, j: Bool, k: Bool, l: Bool, m: Bool) -> Bool:
+    return a | b | c | d | e | f | g | h | i | j | k | l | m
+
+
+@DPP
+def noisy(x: Bool) -> Bool:
+    y = flip(0.3)
+    observe(x | y)
+    return x & flip(0.6)
+
+
+@PP
+def calls_dpps() -> Bool:
+    theta = Probability.beta(1, 3)
+    xs = [flip(theta) for _ in range(13)]
+    return noisy(wide_or(*xs))
+
+
+class Tables(NamedTuple):
+    chance: Probability
+    colours: Probabilities[Party, Tri]
+
+
+@PP
+def answer(kind: Tri, t: Tables) -> tuple[Bool, Party]:
+    lucky = flip(t.chance)
+    drawn = Party.cpt(t.colours)(kind)
+    colour = lucky.match({True: drawn, False: Party.const("con")})
+    return lucky, colour
+
+
+_RECORDS = [{"kind": "a", "lucky": True, "colour": "lab"},
+            {"kind": "b", "lucky": None, "colour": "lib"},
+            {"kind": "a", "lucky": False, "colour": None}]
+
+
+@PP
+def after_records() -> Party:
+    t = Tables(Probability.beta(2, 3), Party.cpt_prior([Tri], [1, 2, 1]))
+    answer.given(_RECORDS)(t)
+    return answer("a", t)[1]
+
+
+@pytest.mark.parametrize("pp, values, element, rel_err", [
+    (shared, [0, 1], None, 0.02), (survives, [0, 1], None, 0.02),
+    (from_table, [0, 1], None, 0.02), (calls_dpps, [0, 1], None, 0.02),
+    (voted, [0, 1, 0, 0], "lab", 0.02), (after_records, [0, 1, 0, 0], "lab", 0.05)])
+def test_particles_hold_the_exact_value_of_a_pp_elimination_computes(pp, values, element,
+                                                                    rel_err):
+    if element is None:
+        exact = float(prob(pp, method="exact"))
+    else:
+        exact = probability_mass_function(pp, method="exact")[element]
+    _holds(pp, values, exact, rel_err)
+
+
+@PP
+def wide() -> Bool:
+    n = Twelve.uniform_bits()
+    u = Probability.beta(1, 1)
+    return flip(u.map(lambda x, k: x * k / 4095, n, data_type=Probability))
+
+
+def test_a_selection_beyond_the_bits_the_rewrite_spells_out_is_computed_by_particles():
+    _holds(wide, [0, 1], 0.25)
+
+
+@PP
+def posterior_below_half() -> Bool:
+    theta = Probability.beta(2, 8)
+    observe(flip(theta))
+    return theta <= 0.5
+
+
+@PP
+def mapped_into_bool() -> Bool:
+    theta = Probability.beta(2, 8)
+    return theta.map(lambda x: x > 0.3, data_type=Bool)
+
+
+@PP
+def mixture() -> Bool:
+    s = flip(0.3)
+    return flip(s.match({True: Probability.beta(2, 1), False: Probability.beta(1, 2)}))
+
+
+@PP
+def normal_tail() -> Bool:
+    z = Real.normal(0, 1)
+    return (z > 1.0) | ~flip(Phi(z))
+
+
+@PP
+def coin_pair(p: Probability) -> Bool:
+    return flip(p) | flip(p)
+
+
+@PP
+def term_at_a_constant() -> Bool:
+    q = prob(coin_pair, 0.3)
+    return flip(q) & (q > 0.5)
+
+
+@PP
+def assorted() -> Bool:
+    u = Real.uniform(0, 2)
+    ratio = log(Rate.lognormal(1e-3, 3.0) / 1e-3)
+    w = Probabilities.dirichlet(Party, [1.0, 1.0, 1.0])
+    return (maximum(u, 1.5) > 1.5) & flip(w["lab"]) & (minimum(ratio, 1.0) > 0.0)
+
+
+@pytest.mark.parametrize("pp, exact", [
+    (posterior_below_half, float(beta.cdf(0.5, 3, 8))),
+    (mapped_into_bool, float(beta.sf(0.3, 2, 8))),
+    (mixture, 0.3 * 2 / 3 + 0.7 / 3),
+    (term_at_a_constant, 0.51),
+    (assorted, 0.25 / 3 * 0.5)])
+def test_particles_hold_the_value_of_each_kind_of_step(pp, exact):
+    _holds(pp, [0, 1], exact)
+
+
+def test_comparisons_and_phi_of_a_normal_draw_hold_their_value():
+    # P(z > 1 or not flip(Phi(z))) = P(z > 1) + E[(1 - Phi(z)) 1{z <= 1}].
+    zs = np.linspace(-12, 1, 200_001)
+    inner = float(np.trapezoid((1 - norm.cdf(zs)) * norm.pdf(zs), zs))
+    _holds(normal_tail, [0, 1], float(norm.sf(1.0)) + inner)
+
+
+def test_particles_with_resampling_hold_the_exact_value():
+    program = ParticleProgram(shared.program(), shared._describe)
+    outcome = run_sweeps(program, np.array([0.0, 1.0]), rel_err=0.02, confidence=0.999,
+                         n_particles=64, seed_sequence=np.random.SeedSequence(3))
+    exact = float(prob(shared, method="exact"))
+    assert outcome.target_met and outcome.low <= exact <= outcome.high
+
+
+def test_an_observed_coin_flip_weighs_the_particles_and_draws_nothing():
+    flat = unfolded(posterior_below_half.program(), posterior_below_half._describe)
+    assert flat.named() == ["Draw", "Observed", "Constant", "Compare"]
+    (observed,) = [o.callee for o in flat.operations if isinstance(o.callee, Observed)]
+    assert observed.pattern == 1
+
+
+@PP
+def two_calls() -> Bool:
+    first = flip(Probability.beta(2, 8))
+    second = flip(Probability.beta(2, 8))
+    return first & second
+
+
+def test_each_call_of_a_pp_draws_its_own_parameter():
+    assert unfolded(two_calls.program(), two_calls._describe).named().count("Draw") == 2
+    _holds(two_calls, [0, 1], 0.04)
+
+
+def test_a_coin_flip_of_a_prob_term_whose_program_observes_nothing_is_a_call_of_it():
+    @PP
+    def flipped() -> Bool:
+        return flip(prob(coin_pair, Probability.beta(2, 8)))
+    assert "Term" not in unfolded(flipped.program(), flipped._describe).named()
+    # P = E[1 - (1 - theta)**2] = 2 E[theta] - E[theta**2] for theta ~ Beta(2, 8).
+    _holds(flipped, [0, 1], 2 * 0.2 - 2 * 3 / (10 * 11))
+
+
+class _Fixed:
+    """A generator whose integers are given in turn."""
+
+    def __init__(self, *draws: list[int]) -> None:
+        self.draws = list(draws)
+
+    def integers(self, low, high, size, dtype):
+        return np.array(self.draws.pop(0), dtype=dtype)
+
+
+def test_a_coin_flip_at_the_boundary_of_its_integers_draws_again_against_the_rest():
+    q = np.array([5.5, 5.5, 5.0, 5.0]) / 2.0**53
+    rng = _Fixed([5, 5, 5, 4], [2**52 - 1, 2**52])
+    # The first two meet floor(q 2**53) = 5 and draw against the rest 0.5; the third meets
+    # it with no rest, so is false; the fourth lies below it.
+    assert _below(rng, q).tolist() == [True, False, False, True]  # type: ignore[arg-type]
+
+
+def test_a_coin_flip_near_1_draws_its_rare_outcome_from_the_complement():
+    p, complement = np.array([1.0]), np.array([2.0**-60])
+    rng = _Fixed([0], [0])
+    assert _bernoulli(rng, p, complement).tolist() == [0]  # type: ignore[arg-type]
+    assert _bernoulli(_Fixed([0]), p, None).tolist() == [1]  # type: ignore[arg-type]
+
+
+def test_a_main_body_with_inputs_is_refused():
+    with pytest.raises(ValueError, match="without inputs"):
+        unfolded(coin_pair.program(), coin_pair._describe)
+
+
+def test_a_draw_below_the_smallest_float_raises_naming_it():
+    @PP
+    def tiny() -> Bool:
+        return flip(Probability.beta(0.001, 1))
+    program = ParticleProgram(tiny.program(), tiny._describe)
+    with pytest.raises(ValueError, match="Probability.beta.*range of float64"):
+        program.run(4096, np.random.default_rng(0))

@@ -7,6 +7,9 @@
      `pylea.simplify` on the wrapped body.  A traced comparison against a constant
      carries the constant's bits through an equality circuit; folding reduces that
      circuit to a conjunction of literals, which is what the two passes below match on.
+     With `propagate`, as particles of a PP (`pylea.pp.particles`) ask, every other
+     reader of an observed wire also reads its observed value, so that an observation
+     made through a gate reaches the step it fixes.
   2. `split_observes`: an OBSERVE whose argument is the single-use output of an AND
      becomes two OBSERVEs on the AND's inputs, recursively, and the consumed AND is
      dropped.  One terminal rejection test becomes one survival test per conjunct.
@@ -52,10 +55,12 @@ from pylea.simplify.absorb import idempotence
 from pylea.simplify.boolean import bool_rules
 from pylea.simplify.dce import dce
 from pylea.simplify.driver import fixpoint
+from pylea.simplify.observe import observe_rules
 
 
-def schedule(body: Body) -> Body:
-    """`body` rewritten by all four passes, ready for `pylea.sample.sweep.SweepProgram`.
+def schedule(body: Body, propagate: bool = False) -> Body:
+    """`body` rewritten by all four passes, ready for `pylea.sample.sweep.SweepProgram`;
+    with `propagate`, `fold` also propagates observations (`fold`).
 
         >>> from pylea import DPP, Bool, Enum, flip, observe
         >>> from pylea.sample.sweep import unfold
@@ -74,21 +79,23 @@ def schedule(body: Body) -> Body:
     table, a soft weight that no particle can miss.  The constant standing for the observed
     value was read by nothing further and folded away with it.
     """
-    body = fold(body)
+    body = fold(body, propagate)
     body = split_observes(body)
     body = push_evidence(body)
-    body = fold(body)
+    body = fold(body, propagate)
     return asap_observes(body)
 
 
-def fold(body: Body) -> Body:
+def fold(body: Body, propagate: bool = False) -> Body:
     """`body` with constants propagated through its gates and dead deterministic ops gone.
 
     Runs `pylea.simplify.boolean.bool_rules`, `pylea.simplify.absorb.idempotence` and
-    `pylea.simplify.dce.dce` on the wrapped body until none of them changes it; all three
-    preserve the unnormalised semantics exactly.  Multi-bit constants are split into one
-    CONST per bit first, since the propagation tracks single-bit wires; without the split,
-    a comparison against a wide value never folds.
+    `pylea.simplify.dce.dce` on the wrapped body until none of them changes it, and with
+    `propagate` also `pylea.simplify.observe.observe_rules`, by which every other reader of
+    an observed wire reads its observed value; all of them preserve the unnormalised
+    semantics exactly.  Multi-bit constants are split into one CONST per bit first, since
+    the propagation tracks single-bit wires; without the split, a comparison against a wide
+    value never folds.
 
         >>> from pylea.ir.body import BodyBuilder
         >>> b = BodyBuilder()
@@ -98,7 +105,9 @@ def fold(body: Body) -> Body:
         >>> [op.callee.tag.name for op in fold(b.finish((), (x,))).ops]
         ['FLIP', 'OBSERVE']
     """
-    prog = fixpoint(Program((_split_constants(body),), root=0), (bool_rules, idempotence, dce))
+    rules = (bool_rules, idempotence, observe_rules, dce) if propagate else (
+        bool_rules, idempotence, dce)
+    prog = fixpoint(Program((_split_constants(body),), root=0), rules)
     return prune_wires(prog.main)
 
 

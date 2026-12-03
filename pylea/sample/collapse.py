@@ -70,13 +70,13 @@ def collapse(prog: Program) -> Program:
     tables: dict[int, Prim] = {}
     bodies = list(prog.bodies)
     for i in reachable(prog):
-        rewritten = _with_tables(bodies[i], tables)
+        rewritten = with_tables(bodies[i], tables)
         bodies[i] = rewritten
         if i == prog.root:
             continue
         if any(op.is_call for op in rewritten.ops):
             continue                    # an uncollapsed callee survives inside
-        table = _exact_table(rewritten)
+        table = exact_table(rewritten)
         if table is not None:
             tables[i] = table
     if not tables:
@@ -84,7 +84,7 @@ def collapse(prog: Program) -> Program:
     return intern(Program(tuple(bodies), prog.root))
 
 
-def _with_tables(body: Body, tables: dict[int, Prim]) -> Body:
+def with_tables(body: Body, tables: dict[int, Prim]) -> Body:
     """`body` with every call to a collapsed callee replaced by its table primitive."""
     if not any(not isinstance(op.callee, Prim) and op.callee in tables
                for op in body.ops):
@@ -95,7 +95,7 @@ def _with_tables(body: Body, tables: dict[int, Prim]) -> Body:
     return Body(body.bits, body.inputs, body.outputs, ops)
 
 
-def _exact_table(body: Body) -> Prim | None:
+def exact_table(body: Body) -> Prim | None:
     """The MATRIX primitive standing for `body`, or None where it is not affordable.
 
     Affordability is decided before evaluating: the interface must be single-bit wires

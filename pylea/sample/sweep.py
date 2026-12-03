@@ -293,7 +293,7 @@ class SweepProgram:
         self.log_scale = 0.0
         self._binary = True
         self._inputs = _input_values(body, input_pattern or 0)
-        steps, self.n_stages = self._preprocess(prims)
+        steps, self.n_stages = self._preprocess(body.ops, body.outputs, body.inputs)
         self._steps = tuple(steps)
         self.binary_weights = self._binary
         self.peak_planes = self._peak_planes()
@@ -309,43 +309,41 @@ class SweepProgram:
         entry the step kind."""
         return self._steps
 
-    def _preprocess(self, prims: list[Prim]):
-        body = self.body
+    def _preprocess(self, ops, outputs, inputs):
         first_read: dict[int, int] = {}
-        for i, op in enumerate(body.ops):
+        for i, op in enumerate(ops):
             for w in op.args:
                 first_read.setdefault(w, i)
 
         # Movable ops, keyed by the op index they now precede; `len(ops)` is the end.
         moved_to: dict[int, list] = {}
         dropped_or_moved: set[int] = set()
-        for i, op in enumerate(body.ops):
-            prim = prims[i]
+        for i, op in enumerate(ops):
             # A zero-input op's single column mass is a state-independent factor, so
             # after the mass moves into the static log factor the op is a pure
             # independent draw: movable to its first reader, droppable when unread.
-            if prim.in_bits == 0 and _single_column_mass(prim) > 0.0:
+            mass = self._movable_mass(op)
+            if mass is not None and mass > 0.0:
                 dropped_or_moved.add(i)
                 reads = [first_read[w] for w in op.outs if w in first_read]
-                if not reads and not any(w in body.outputs for w in op.outs):
-                    mass = _single_column_mass(prim)
+                if not reads and not any(w in outputs for w in op.outs):
                     if mass != 1.0:
                         self.log_scale += math.log(mass)
                     continue           # read by nothing: only its mass factor remains
-                moved_to.setdefault(min(reads) if reads else len(body.ops), []).append(op)
+                moved_to.setdefault(min(reads) if reads else len(ops), []).append(op)
 
         ordered: list = []
-        for i, op in enumerate(body.ops):
+        for i, op in enumerate(ops):
             ordered.extend(moved_to.get(i, ()))
             if i not in dropped_or_moved:
                 ordered.append(op)
-        ordered.extend(moved_to.get(len(body.ops), ()))
+        ordered.extend(moved_to.get(len(ops), ()))
 
         last_read: dict[int, int] = {}
         for i, op in enumerate(ordered):
             for w in op.args:
                 last_read[w] = i
-        keep = set(body.outputs) | set(body.inputs)
+        keep = set(outputs) | set(inputs)
 
         steps: list = []
         n_stages = 0
@@ -358,6 +356,19 @@ class SweepProgram:
             if frees:
                 steps.append((_FREE, frees))
         return steps, n_stages
+
+    def _movable_mass(self, op) -> float | None:
+        """The mass of `op` where it reads nothing, so that it can move to its first reader;
+        `None` where it reads something."""
+        prim = op.callee
+        return _single_column_mass(prim) if prim.in_bits == 0 else None
+
+    def _extended(self, step: tuple, vals: dict, weights: np.ndarray,
+                  rng: np.random.Generator, n: int) -> bool:
+        """Nothing in a program of primitives, whose steps are all of the kinds above; a
+        subclass with steps of further kinds runs them here, returning whether the step
+        changed the weights."""
+        raise AssertionError(f"unknown step kind {step[0]}")
 
     def _encode(self, op) -> tuple[tuple, bool]:
         """One preprocessed step for `op`, and whether the op can change weights."""
@@ -428,7 +439,7 @@ class SweepProgram:
         sweep.  `squares` additionally accumulates squared-weight sums, and
         `record_stages` the surviving weight fraction at each weight-changing op.
         """
-        counts, counts_sq, log_z, fractions = self._execute(
+        counts, counts_sq, log_z, fractions, _kept = self._execute(
             1, n, rng, resample=resample, squares=squares,
             record_stages=record_stages)
         row = counts[0]
@@ -448,13 +459,17 @@ class SweepProgram:
         statistically correct small sweep size pays Python dispatch once per op rather
         than once per sweep.
         """
-        counts, _sq, log_z, _fractions = self._execute(
+        counts, _sq, log_z, _fractions, _kept = self._execute(
             n_sweeps, n, rng, resample=True, squares=False, record_stages=False)
         return BlockResult(counts, log_z, n)
 
     def _execute(self, blocks: int, n: int, rng: np.random.Generator, *,
-                 resample: bool, squares: bool, record_stages: bool):
-        """The op loop over ``blocks * n`` particles; see `run` and `run_blocks`."""
+                 resample: bool, squares: bool, record_stages: bool,
+                 keep: tuple[int, ...] | None = None):
+        """The op loop over ``blocks * n`` particles; see `run` and `run_blocks`.  With
+        `keep`, of one block without resampling, also each particle's weight, its output
+        pattern and the planes of the wires in `keep`, which a subclass reads for outputs
+        that are not bits."""
         if record_stages and blocks != 1:
             raise ValueError("stage recording is defined for a single sweep")
         total_n = blocks * n
@@ -479,7 +494,7 @@ class SweepProgram:
                 vals[step[2]] = vals[step[1]] ^ 1
             elif kind is _FREE:
                 for w in step[1]:
-                    del vals[w]
+                    vals.pop(w, None)
                 continue
             elif kind is _CONST:
                 # A constant is one scalar shared by all particles, exactly like a root
@@ -492,7 +507,7 @@ class SweepProgram:
             elif kind is _OBSERVE:
                 np.multiply(weights, vals[step[1]], out=weights)
                 weighted = True
-            else:
+            elif kind is _COLUMN:
                 sampler, masses, args, outs, weighting, deterministic = step[1:7]
                 pattern = _pack(vals, args, bits, total_n)
                 if weighting:
@@ -503,6 +518,8 @@ class SweepProgram:
                                             deterministic, rng)
                     for w, plane in _bit_planes(chosen, outs):
                         vals[w] = plane
+            else:
+                weighted = self._extended(step, vals, weights, rng, total_n)
 
             if not weighted or not (resample or record_stages):
                 # Independent particles need no per-op bookkeeping: a dead particle
@@ -515,13 +532,13 @@ class SweepProgram:
                 fractions[stage_at] = total / previous_total if previous_total else 0.0
                 stage_at += 1
                 previous_total = total
-            if not totals.any():
+            if not totals.any() and keep is None:
                 # Every block is dead: the value is exactly zero, so the remaining ops
                 # are skipped.
                 size = 1 << self.out_bits
                 zeros = np.zeros((blocks, size))
                 return zeros, (np.zeros((blocks, size)) if squares else None), \
-                    np.zeros(blocks), fractions
+                    np.zeros(blocks), fractions, None
             if resample:
                 tops = by_block.max(axis=1)
                 renormalise = (tops > 0.0) & (tops < _RENORMALISE_BELOW)
@@ -555,10 +572,12 @@ class SweepProgram:
                     # untouched.  Writing over the rows being read is safe because fancy
                     # indexing copies first, and writing in place is safe because every
                     # wire owns its plane: no step ever aliases one array to two wires.
+                    # A plane holds one entry, or one array of entries, per particle.
                     for plane in vals.values():
                         if isinstance(plane, np.ndarray):
-                            plane.reshape(blocks, n)[hit] = \
-                                plane[flat].reshape(hit.size, n)
+                            rest = plane.shape[1:]
+                            plane.reshape((blocks, n) + rest)[hit] = \
+                                plane[flat].reshape((hit.size, n) + rest)
                     if record_stages:
                         previous_total = float(weights.reshape(blocks, n)[0].sum())
 
@@ -572,7 +591,9 @@ class SweepProgram:
         if squares:
             counts_sq = np.bincount(out_pattern, weights=weights * weights,
                                     minlength=blocks * size).reshape(blocks, size)
-        return counts, counts_sq, log_z, fractions
+        kept = None if keep is None else (weights, out_pattern,
+                                          {w: vals[w] for w in keep if w in vals})
+        return counts, counts_sq, log_z, fractions, kept
 
 
 def _input_values(body: Body, input_pattern: int) -> dict[int, int]:

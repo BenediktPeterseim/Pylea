@@ -286,8 +286,10 @@ def constant_value(prim: Prim) -> int | None:
         (0, None)
         >>> constant_value(Prim.const(3, 2))
         3
+
+    A `DATA` table is never taken for a constant, its matrix being supplied anew.
     """
-    if prim.in_bits:
+    if prim.in_bits or prim.tag is Tag.DATA:
         return None
     column = np.asarray(prim.matrix, dtype=float)[:, 0]
     (nonzero,) = np.nonzero(column)
