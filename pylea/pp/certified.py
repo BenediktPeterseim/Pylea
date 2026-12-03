@@ -1,5 +1,9 @@
 """Certified answers of the batched evaluation (`pylea.pp.batched`) for discrete outputs.
 
+Particles (`pylea.pp.particles.ParticleParts`) give their samples in the same parts, a
+particle's table holding its weight at the pattern of its outputs, so that every function
+here takes its parts from them as well, by its `source`.
+
 Each sample `i` of the batched evaluation gives the table ``T_i`` over the outputs, exact
 given the sample, whose total ``w_i`` is the weight of the observations at the sample.
 The samples are independent, so a query whose answer is ``sum_o v_o E[T(o)] / E[w]``, for

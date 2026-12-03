@@ -20,6 +20,10 @@ the true remaining conditional expectation is a martingale in the op index, and
 resampling at an effective-sample-size trigger, a stopping time of the particle history,
 preserves its conditional mean.
 
+A subclass may add step kinds of its own, run by `SweepProgram._extended`, and planes of
+any shape, which resampling gathers as it gathers the bit planes: particles of a PP
+(`pylea.pp.particles`) hold continuous values so.
+
 Fast paths cover FLIP, UNIFORM, AND, OR, NOT, CONST and OBSERVE.  Every other primitive
 goes through one generic path that needs no per-tag knowledge: gather the matrix column
 each particle's input pattern selects, multiply the particle's weight by the column mass,

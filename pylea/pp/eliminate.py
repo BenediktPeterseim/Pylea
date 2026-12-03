@@ -59,6 +59,12 @@ Beta(1, 1)``.  The rules do not see through a comparison, `map`, `log`, `Phi`, `
 `maximum` or a division by a parameter, nor through a normal or lognormal prior: a
 parameter read through one of them makes elimination raise likewise.  Where their
 arguments are numbers, their values are computed instead.
+
+The analysis behind the rules also serves the two engines that sample: the batched
+evaluation (`pylea.pp.batched`) samples the parameters it does not cover and computes the
+rest by the rules, and particles (`pylea.pp.particles`) sample every parameter, from its
+prior as rule 2 updated it, with a selection (`pylea.pp.selections`) a value the rules do
+not see through rather than a refusal.
 """
 from __future__ import annotations
 

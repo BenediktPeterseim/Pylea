@@ -1,43 +1,56 @@
 """Particles: the sampling engine for every PP.
 
-A particle is one run of a PP forward: each parameter drawn from its prior, each continuous
-value computed from the draws, each discrete variable drawn, and each observation
-multiplied into the particle's weight `w`.  Over the particles, ``E[w 1{y in A}]`` is the
-unnormalised mass of an event `A` of the outputs `y`, and ``E[w]`` the total.  Each step is
-a kernel applied to each particle, so the argument of `pylea.sample.sweep` for estimates
-unbiased for the unnormalised semantics holds step by step, with and without resampling,
-and the certificates of `pylea.sample` apply as they do to a DPP.  Particles serve every PP;
-where the batched evaluation (`pylea.pp.batched`) applies, it computes exactly the discrete
-part that particles sample.
+A particle is one run of a PP forward: each parameter drawn, each continuous value computed
+from the draws, each discrete variable drawn, and each observation multiplied into the
+particle's weight `w`.  Over the particles, ``E[w 1{y in A}]`` is the unnormalised mass of
+an event `A` of the outputs `y`, and ``E[w]`` the total.  Each step is a kernel applied to
+each particle, so the argument of `pylea.sample.sweep` for estimates unbiased for the
+unnormalised semantics holds step by step, with and without resampling, and the
+certificates of `pylea.sample` apply as they do to a DPP.  Particles serve every PP; where
+the batched evaluation (`pylea.pp.batched`) applies, it computes exactly the discrete part
+that particles sample.
 
-**The program a particle runs** (`unfolded`) is the PP with every call spliced in, written
-as a DPP body in which each continuous operation is a `DATA` primitive, identified by its
-slot, and each continuous value a one-bit wire standing for it.  Each call of a PP body
-draws its own parameters, as the semantics says; a call of a DPP body is its exact table
-where `pylea.sample.collapse` affords one, and its primitives otherwise; each record of
-`pylea.pp.ir.Given` is a call per occurrence, its inputs constants and its outputs
-observed; a term whose arguments are constants is its value
-(`pylea.pp.terms.exact_value`); and a coin flip of a `prob` term whose program observes
-nothing is a call of that program, both being true with the probability that the program
-returns true.  A continuous value that depends on a discrete one is computed per particle
-from the particle's bits, so selections (`pylea.pp.selections`) need no rewriting.
+**What is sampled.**  Every exact replacement that applies is made first, and the rest is
+sampled (`unfolded`).  Where elimination's analysis accepts the PP (`pylea.pp.eliminate`,
+every parameter sampled, a selection a value its rules do not see through), rule 2 applies:
+observed coin flips of a parameter are absorbed, the parameter drawn from its prior as
+they update it, and the choosing variables whose values the updates depend on drawn
+together from their exact posterior (`Updated`, `JointChoices`); the constants of the
+updates cancel in every answer, which is normalised.  Otherwise the PP as written is
+sampled.  A call that keeps the weight of observations and whose discrete part is small is
+computed exactly at each particle (`CallAt`), as `pylea.sample.collapse` replaces a DPP
+body by its table: the particle is weighed by the call's total probability at its values
+rather than by 0 or 1.  A term is computed exactly at each particle where its program
+eliminates the parameters it draws (`TermAt`), and estimated within an interval otherwise
+(`TermNested`, `ParticleProgram`); a coin flip of a `prob` term whose program observes
+nothing is a call of that program (`pylea.pp.selections.with_calls`).
 
-Written so, the program goes through the rewrites the sampling engine applies to a DPP,
-`pylea.sample.schedule.schedule`, with observations propagated: every other reader of an
-observed wire reads its observed value, an observation of a conjunction is one of each
-conjunct, an observed table becomes its observed row.  None of them reads a `DATA`
-primitive.  Then each coin flip and categorical draw whose every result observations fix
-to a bit pattern draws nothing: it multiplies the weight by the probability of that
-pattern (`Observed`), as `pylea.sample.schedule.push_evidence` does for a table.  An
-observation of a coin flip of a parameter thus weighs each particle by its probability,
-and no particle is lost to it.
+**The program a particle runs** is the PP with every call spliced in, written as a DPP
+body in which each continuous operation is a `DATA` primitive, identified by its slot, and
+each continuous value a one-bit wire standing for it.  Each call of a PP body draws its own
+parameters, as the semantics says; a call of a DPP body is its exact table where
+`pylea.sample.collapse` affords one, and its primitives otherwise; each record of
+`pylea.pp.ir.Given` is a call per occurrence.  A continuous value that depends on a
+discrete one is computed per particle from the particle's bits, so selections
+(`pylea.pp.selections`) need no rewriting.  Written so, the program goes through the
+rewrites the sampling engine applies to a DPP, `pylea.sample.schedule.schedule`, with
+observations propagated: every other reader of an observed wire reads its observed value,
+an observation of a conjunction is one of each conjunct, an observed table becomes its
+observed row.  None of them reads a `DATA` primitive, and none removes one that weighs.
+Then each coin flip and categorical draw whose every result observations fix to a bit
+pattern draws nothing: it multiplies the weight by the probability of that pattern
+(`Observed`), as `pylea.sample.schedule.push_evidence` does for a table, so that no
+particle is lost to it.
 
 `ParticleProgram` is a `pylea.sample.sweep.SweepProgram` that runs each `DATA` primitive as
-its continuous operation: `pylea.sample.run` and `pylea.sample.pilot` run it as they run a
-DPP, in both modes, for queries of discrete outputs.  A particle holds a byte per one-bit
-wire, as in `pylea.sample.sweep`; a float per real value, with its complement where an
-operation gives one without cancellation, as the batched evaluation computes it, under the
-key ``~w`` for the wire `w`; and an array per point of a simplex or table.
+its operation: `pylea.sample.run` and `pylea.sample.pilot` run it as they run a DPP, in both
+modes, for queries of discrete outputs; `ParticleParts` gives independent particles in the
+format of the batched evaluation's parts, for continuous outputs and for terms estimated
+within intervals.  A particle holds a byte per one-bit wire, as in `pylea.sample.sweep`; a
+float per real value, with its complement where an operation gives one without
+cancellation, as the batched evaluation computes it, under the key ``~w`` for the wire
+`w`; an array per point of a simplex or table; and the ends of a value known within an
+interval under ``("lo", w)`` and ``("hi", w)``.
 
 **Exact coin flips.**  A coin flip of probability `q` per particle compares a 53-bit integer
 `K` with ``floor(q 2**53)`` and, where the two are equal, draws again against the rest of

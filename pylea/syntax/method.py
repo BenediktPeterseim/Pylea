@@ -33,7 +33,9 @@ query builds one value per bit pattern of the output.
 
 `scalar_query` is the one dispatch every scalar entry point runs: the exact value in
 this process or, under `max_time`, in the killable subprocess; the portfolio algorithm
-under ``"auto"``; the certified sampling run under ``"smc"``.
+under ``"auto"``; the certified sampling run under ``"smc"``.  A PP is answered through
+its eliminated DPP where elimination covers it, and otherwise by the batched evaluation or
+by particles, the two sampling lanes of a PP (`_of_a_pp`).
 
 This module imports nothing from `pylea.sample` at module level: resolving to
 ``"exact"`` must leave the sampling machinery unimported, so that Python programs never

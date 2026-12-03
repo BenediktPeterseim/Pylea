@@ -26,6 +26,16 @@ eligible for a Gauss rule.  `Batched` prepares a PP for parts of ``N = 2**k`` sa
 4. Contracting the program gives, per sample, the table over the discrete outputs, whose
    total is the weight of the sample; the continuous outputs' values come from step 3.
 
+**Terms estimated by sampling.**  A term whose program draws parameters that are sampled
+(nested, `pylea.pp.eliminate._Instance.nested`) is estimated at each sample from
+``2**INNER_BITS`` inner samples of those parameters (`nested_estimate`): an interval
+holding its value with probability at least ``1 - eta``, `eta` a share of `NESTED_ETA`.
+Values computed from it are known within ends (`Bounded`), by interval arithmetic, and a
+part also gives the tables at the lower and at the upper ends of the entries depending on
+them, which bracket the exact table wherever the intervals hold
+(`pylea.pp.certified`).  Particles (`pylea.pp.particles`) compute terms and small calls at
+each particle with the same lowering, its discrete inputs varying per sample.
+
 A value in ``[0, 1]`` is carried with its complement where an operation gives one without
 cancellation: a Beta draw as ``X / (X + Y)`` and ``Y / (X + Y)`` from two Gamma draws,
 ``1 - x`` by exchanging the two, a product ``x y`` with ``(1 - x) + x (1 - y)``,

@@ -89,6 +89,15 @@ the paper's title anywhere in the repository.
 * **batched evaluation**: the engine that samples the parameters elimination cannot
   remove and computes everything else exactly at each sample, in **parts** of samples;
   ``method="batched"``.  The **parameter fragment** is the PPs it computes.
+* **selection**: a continuous value that depends on a discrete variable: among values that
+  do not, the one the variable's bit pattern chooses; written as `match` of continuous
+  values or `map` with a discrete argument.
+* **term estimated by sampling**: a term whose program draws parameters that are sampled,
+  so that each sample estimates it from inner samples of them, within an interval.  In
+  code, *nested*.
+* **particle**: one run of a program forward, every random choice drawn and the
+  observations multiplied into its **weight**; the unit of the sampling engine, which runs
+  **particles** of a PP that elimination refuses.
 * **table of parameters**: the parameters of a conditional probability table, one point of
   a simplex per value of the parents, drawn by `cpt_prior`; of type
   ``Probabilities[E, P_1, ..., P_k]``.  A **row** is the point of one value of the parents.

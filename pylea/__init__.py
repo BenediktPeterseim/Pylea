@@ -461,9 +461,7 @@ further parameters.  Elimination does not see through these, nor through a term 
 arguments are variables.  Queries of such a PP are answered by the batched evaluation
 (`pylea.pp.batched`, ``method="batched"``): the parameters elimination cannot remove are
 sampled, everything else is computed exactly at each sample, and the samples give a
-certified interval.  Under ``method="auto"`` a PP that elimination covers is answered
-through its eliminated DPP, any other by the batched evaluation.  A probability of a value
-a parameter takes is such a query:
+certified interval.  A probability of a value a parameter takes is such a query:
 
     >>> @PP
     ... def rare() -> Bool:
@@ -476,6 +474,54 @@ Observations that rule 2 of elimination does not absorb weigh each sample by the
 probability they have there, and an interval narrows as the square root of the samples
 times their mean weight: many such observations make sampled answers costly
 (`pylea.pp.certified`).
+
+**A continuous value may depend on a discrete one.**  ``s.match(values)`` with continuous
+values selects the one of `s`'s value, and ``x.map(f, s, data_type=T)`` passes `s`'s value
+to `f`.  Seismic risk analysis divides earthquakes into bins of peak ground acceleration
+and evaluates each fragility curve at one acceleration per bin.  The bins of the generic
+PWR model from 0.1 to 3 g [3, 4], with their frequencies per year, their accelerations, and
+the lognormal fragility curve of a loss of offsite power fitted to the model's values,
+median 0.298 g and log standard deviation 0.429:
+
+    >>> from pylea import Enum, Phi, Real, log
+    >>> class Bin(Enum):
+    ...     elements = ["0.1-0.3 g", "0.3-0.5 g", "0.5-0.75 g", "0.75-1 g", "1-1.5 g",
+    ...                 "1.5-3 g"]
+    >>> FREQUENCY = [9.95e-5, 8.26e-6, 2.17e-6, 6.12e-7, 3.31e-7, 1.17e-7]
+    >>> ACCELERATION = [0.17, 0.39, 0.61, 0.87, 1.22, 2.12]
+    >>> @PP
+    ... def offsite_power_lost() -> Bool:
+    ...     b = Bin.random(dict(zip(Bin, FREQUENCY)))
+    ...     acceleration = b.match(dict(zip(Bin, ACCELERATION)), data_type=Real)
+    ...     return flip(Phi(log(acceleration / 0.298) / 0.429))
+    >>> round(prob(offsite_power_lost), 7)
+    0.1683155
+
+Each step reading such a value is computed for each value it selects among, so that
+elimination and the batched evaluation compute it as any other step
+(`pylea.pp.selections`).  The [fault trees example](examples/fault_trees.html) takes the
+acceleration within its bin as continuous instead.
+
+**A term whose program draws parameters that are sampled is estimated at each sample.**
+Inner samples of those parameters give the term an interval at each sample, holding its
+value with probability ``1 - 1e-6``; values computed from it are known within the
+intervals' ends, and the answer's interval brackets the exact answer.  More samples do not
+narrow the part of its width the inner intervals set; a query stops once they dominate it.
+
+**Particles sample every PP.**  ``method="smc"`` on a PP that elimination refuses runs
+particles (`pylea.pp.particles`): each run of the PP draws its parameters, from their priors
+as rule 2 updated them, and its discrete variables, and is weighed by the observations rule
+2 leaves.  They answer what the batched evaluation does not: a value selected by more than
+10 bits of discrete variables, and a discrete part too large to contract at each sample.
+
+    >>> q = prob(rare, method="smc", rel_err=0.05, seed=0)
+    >>> q.engine, bool(q.low <= 0.08302 <= q.high)
+    ('smc', True)
+
+Under ``method="auto"`` a PP that elimination covers is answered through its eliminated
+DPP, as a DPP is; any other by the batched evaluation where its first part predicts a time
+below 0.25 seconds, and otherwise by whichever of the batched evaluation and particles is
+predicted to be faster.
 
 ## Learning from records
 
@@ -587,7 +633,8 @@ conditioning is not drawn at all.
   * `pylea.semantics`, the matrices of the primitives and the semantics of a DPP.
   * `pylea.ir`, the intermediate representation in which a DPP is recorded.
   * `pylea.pp`, the intermediate representation of PPs, priors, Gauss rules, the
-    elimination of parameters, and the batched evaluation, which samples them.
+    elimination of parameters, the batched evaluation, which samples them, and particles,
+    which sample every variable of a PP.
   * `pylea.simplify`, the rewrite rules applied to a DPP before compilation.
   * `pylea.compile`, compilation: the tensor network and its contraction tree.
   * `pylea.eval`, the exact engine's contraction of a compiled DPP with numpy or torch.
@@ -605,6 +652,12 @@ https://nrcoe.inl.gov/publicdocs/AvgPerf/AvgPara2020.pdf
 
 [2] R. J. MacG. Dawson.  The "unusual episode" data revisited.  *Journal of Statistics
 Education* 3(3), 1995.  https://doi.org/10.1080/10691898.1995.11910499
+
+[3] OpenPRA.  Generic PWR model, version 1.2, Open-PSA format.
+https://github.com/openpra-org/generic-pwr-model, https://doi.org/10.5281/zenodo.14070454
+
+[4] C. L. Smith.  Generic pressurized water reactor model for SAPHIRE.  Idaho National
+Laboratory, INL/EXT-21-62553, 2021.  https://doi.org/10.2172/1804754
 """
 from typing import TYPE_CHECKING
 

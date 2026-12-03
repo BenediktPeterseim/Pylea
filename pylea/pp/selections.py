@@ -39,15 +39,15 @@ if-then-else by `s`, which elimination covers.
 A coin flip of a `prob` term whose program observes nothing is a call of that program at
 the term's arguments: both are true with the probability that the program returns true.
 `rewritten` makes it one, so that no term is computed for it, and drops a term no step
-reads any more, which such a program, of total probability 1, allows.
+reads any more, which such a program, of total probability 1, allows; `with_calls` does
+this alone, for particles (`pylea.pp.particles`), which compute each selection at each
+particle instead of rewriting it.
 
 A continuous output of the main body that is a selection becomes its selector bits and
 its values, which `Rewritten.outputs` records, for the batched evaluation to read as a
 mixture at each sample.  A selection by more than `MAX_SELECTOR_BITS` bits raises the
 given error, as does a continuous output of a term's program that is a selection.
 """
-from __future__ import annotations
-
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import NamedTuple

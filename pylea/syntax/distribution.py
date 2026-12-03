@@ -3,10 +3,11 @@
 `distribution(f, *values)` takes a PP with one continuous output, a `Real`, a
 `Probability`, a `Rate` or ``Probabilities[E]``, and the values of its inputs, and returns
 the normalised semantics of the output: its distribution given the observations of the PP.
-It is computed by the batched evaluation (`pylea.pp.batched`): samples of the parameters,
-each with the output's value and the weight of the observations, until a band holds the
-distribution function within `abs_err` at every point at once, with probability at least
-`confidence`.  Two valves of one type, whose failure probability to open on demand has the
+It is computed from samples, each with the output's value and the weight of the
+observations, until a band holds the distribution function within `abs_err` at every point
+at once, with probability at least `confidence`: samples of the parameters by the batched
+evaluation (`pylea.pp.batched`), or particles (`pylea.pp.particles`), which sample every
+variable, where the batched evaluation refuses the PP or ``method="smc"`` asks for them.  Two valves of one type, whose failure probability to open on demand has the
 industry prior of motor-operated valves (the `MOV-FTO` row of the 2020 data [1]), both
 fail with the probability ``theta**2``, whose distribution this is:
 
