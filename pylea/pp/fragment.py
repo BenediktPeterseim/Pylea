@@ -67,11 +67,12 @@ def analysis(program: PPProgram, describe: Callable[[int, int], str]
     if root.inputs:
         raise ValueError("the batched evaluation needs a PP without inputs; a query fixes "
                          "them first")
-    program, describe, shape, groups = rewritten(program, describe,
-                                                 BatchedEvaluationInfeasible,
-                                                 selected_outputs=True)
+    rewrite = rewritten(program, describe, BatchedEvaluationInfeasible,
+                        selected_outputs=True)
+    program, describe, shape = rewrite.program, rewrite.describe, rewrite.outputs
     eliminator = _Eliminator(program, describe, sampling=True)
-    eliminator.groups = groups
+    eliminator.groups = rewrite.groups
+    eliminator.guards = rewrite.guards
     top, outputs = eliminator.analyse(program.root, [])
     eliminator.decide(top)
     eliminator.classify(top, outputs)

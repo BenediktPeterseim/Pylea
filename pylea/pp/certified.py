@@ -410,7 +410,9 @@ def batched_mean(pp: PP, *, rel_err: float, confidence: float, floor: float | No
         return Estimate.from_exact(low)
 
     def numerator(part, masses, end: str) -> np.ndarray:
-        (y,) = part.outputs
+        # The output of the samples behind `masses`.
+        (y,) = (part.outputs if end == "point" or part.end_outputs is None
+                else part.end_outputs[end == "high"])
         if isinstance(y, Bounded):
             point = y.point.value if isinstance(y.point, PerSample) else y.point
             value = {"point": point, "low": y.low, "high": y.high}[end]

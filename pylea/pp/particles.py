@@ -651,6 +651,35 @@ class _Unfolder:
         return [read(None, w) for w, context in zip(body.outputs, instance.contexts)
                 if not isinstance(kinds[w], int) or context is READ]
 
+    def _term_step(self, term: Term, bits: list[int | None], where: str,
+                   observes: bool) -> TermAt | TermNested:
+        """The step computing `term` at each particle, its discrete inputs of the bits
+        `bits` where known: its program, rooted at its body and with its selections
+        rewritten (`pylea.pp.selections.rewritten`), as the batched evaluation computes a
+        term, analysed on its own (`pylea.pp.eliminate.term_analysis`); exactly where it
+        eliminates every parameter it draws (`TermAt`), within an interval otherwise
+        (`TermNested`).  Raises `ValueError` where the rewrite refuses the program, or where
+        it has a term estimated by sampling and draws parameters that are sampled itself."""
+        from pylea.pp.eliminate import term_analysis
+        from pylea.pp.fragment import BatchedEvaluationInfeasible
+        from pylea.pp.selections import rewritten
+
+        try:
+            rewrite = rewritten(PPProgram(self.program.bodies, term.body), self.describe,
+                                BatchedEvaluationInfeasible)
+            sub, top, nested = term_analysis(rewrite.program, rewrite.describe, term, bits,
+                                             where, groups=rewrite.groups,
+                                             guards=rewrite.guards)
+        except BatchedEvaluationInfeasible as exc:
+            raise ValueError(f"{where}: {exc}") from None
+        if nested and any(inner.nested for inner in sub._instances(top)):
+            raise ValueError(f"{where} is a term whose program has a term estimated by "
+                             "sampling and draws parameters that are sampled itself; "
+                             "particles estimate terms by sampling at one depth only")
+        if nested:
+            return TermNested(rewrite.program, term, sub, top, observes, where)
+        return TermAt(rewrite.program, term, sub, top, observes)
+
     def _exact(self, instance, count: int = 1) -> CallAt | None:
         """The call `instance` computed exactly at each particle (`CallAt`), where it carries
         the weight of observations, computes no continuous value from a discrete one and no
@@ -801,7 +830,7 @@ class _Unfolder:
         with `instance` as the analysis computed it; otherwise its value at each particle
         (`TermAt`).  Where its program has total probability 0 at constants, a step of
         weight 0 too, which with `instance` the instance's `zero` makes."""
-        from pylea.pp.eliminate import _raw, term_analysis
+        from pylea.pp.eliminate import _raw
         from pylea.pp.mean import observes_nothing
         from pylea.pp.terms import exact_value
 
@@ -811,28 +840,18 @@ class _Unfolder:
         observes = not observes_nothing(self.program, term.body)
         if instance is not None:
             if j in instance.terms:
-                _term, sub, top = instance.terms[j]
-                callee = (TermNested(self.program, term, sub, top, observes, where)
-                          if j in instance.nested
-                          else TermAt(self.program, term, sub, top, observes))
-                return self.emit(callee, args, where, takes, gives)
+                bits: list[int | None] = list(instance.terms[j][2].known)
+                return self.emit(self._term_step(term, bits, where, observes), args, where,
+                                 takes, gives)
             value = instance.values.get(out)
             raw = _raw(value) if value is not None else None
             assert raw is not None, where
             return self.emit(Constant(raw), (), where)
         if any(a not in self.known for a in args):
-            bits: list[int | None] = [
-                bit if isinstance(k, int) and isinstance(bit := self.known.get(a), int)
-                else None for a, k in zip(args, takes)]
-            sub, top, nested = term_analysis(self.program, self.describe, term, bits, where,
-                                             selections=True)
-            if nested and any(inner.nested for inner in sub._instances(top)):
-                raise ValueError(f"{where} is a term whose program has a term estimated by "
-                                 "sampling and draws parameters that are sampled itself; "
-                                 "particles estimate terms by sampling at one depth only")
-            callee = (TermNested(self.program, term, sub, top, observes, where) if nested
-                      else TermAt(self.program, term, sub, top, observes))
-            return self.emit(callee, args, where, takes, gives)
+            bits = [bit if isinstance(k, int) and isinstance(bit := self.known.get(a), int)
+                    else None for a, k in zip(args, takes)]
+            return self.emit(self._term_step(term, bits, where, observes), args, where,
+                             takes, gives)
         raws = [_raw_constant(self.known[a]) for a in args]
         value = exact_value(self.program, term, raws, self.describe)
         if value is None:
@@ -1688,8 +1707,9 @@ class ParticleParts:
     normalised answer cancels, so `log_mass_bound` is 0.  Where a term is estimated by
     sampling, a part also runs the program in modes ``"low"`` and ``"high"``
     (`ParticleProgram`), on particles of their own, for the tables at the lower and upper
-    ends; the upper ones are given divided by `upper_scale`, and `eta` is the probability,
-    per particle, that a term's interval misses its value."""
+    ends, with the outputs of those particles; the upper ones are given divided by
+    `upper_scale`, and `eta` is the probability, per particle, that a term's interval
+    misses its value."""
 
     engine = "smc"
     label = "particles"
@@ -1722,7 +1742,7 @@ class ParticleParts:
         n = 1 << self.index_bits
         keep = tuple(program.continuous_outputs) + tuple(
             key for w in program.continuous_outputs for key in (~w, ("lo", w), ("hi", w)))
-        tables, outputs = [], None
+        tables, outputs = [], []
         for mode in (_MODES if program.nested else _MODES[:1]):
             program.mode = mode
             try:
@@ -1735,11 +1755,11 @@ class ParticleParts:
             table = np.zeros((1 << program.out_bits, n))
             table[pattern, np.arange(n)] = weights
             tables.append(table)
-            if outputs is None:
-                outputs = self._outputs(planes)
-        assert outputs is not None
-        bounds = ((tables[1], 0.0), (tables[2], 0.0)) if program.nested else None
-        return Part(tables[0], 0.0, outputs, [], bounds)
+            outputs.append(self._outputs(planes))
+        if not program.nested:
+            return Part(tables[0], 0.0, outputs[0], [])
+        return Part(tables[0], 0.0, outputs[0], [], ((tables[1], 0.0), (tables[2], 0.0)),
+                    (outputs[1], outputs[2]))
 
     def _outputs(self, planes: dict) -> list:
         """The values of the main body's outputs at each particle: `None` for a discrete

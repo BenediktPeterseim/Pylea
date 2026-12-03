@@ -1,6 +1,7 @@
 """Particles (`pylea.pp.particles`): each certified interval holds the value the PP has, the
 exact one where elimination computes it and a closed form otherwise, for every kind of step;
 coin flips of a probability per particle are exact; observed steps weigh particles."""
+import math
 from typing import NamedTuple
 
 import numpy as np
@@ -508,3 +509,43 @@ def test_intervals_of_particles_hold_at_the_stated_rate_over_seeds():
                                         seed=seed, what="coverage")
             held += estimate.low <= value <= estimate.high
         assert held >= 19, (pp.name(), held)
+
+
+@PP
+def probit_observed(x: Probability) -> Bool:
+    z = Real.normal(0, 1)
+    a, b = flip(Phi(z)), flip(x)
+    observe(a | b)
+    return b                    # prob(probit_observed, x) = 2 x / (1 + x)
+
+
+def test_particles_bracket_the_mean_of_an_output_with_each_end_s_own_weights():
+    @PP
+    def weighed_term() -> Probability:
+        x = Probability.beta(1, 1)
+        t = prob(probit_observed, x)
+        observe(flip(x * x))
+        return t
+
+    # E[x**2 2 x / (1 + x)] / E[x**2], x uniform.
+    exact = 6 * (5 / 6 - math.log(2))
+    with pytest.warns(UserWarning):
+        mean = expectation(weighed_term, method="smc", rel_err=0.1, seed=0, max_time=30)
+    assert mean.low <= exact <= mean.high
+
+
+@PP
+def selects_its_input(p: Probability) -> Bool:
+    s = flip(0.5)
+    x = flip(s.match({True: p, False: 1 - p}))
+    observe(x)
+    return s                    # true with probability p
+
+
+def test_particles_compute_a_term_whose_program_has_a_selection():
+    @PP
+    def compared() -> Bool:
+        return prob(selects_its_input, Probability.beta(2, 5)) > 0.4
+
+    p = prob(compared, method="smc", rel_err=0.05, seed=0)
+    assert p.low <= float(beta.sf(0.4, 2, 5)) <= p.high

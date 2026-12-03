@@ -535,7 +535,7 @@ class _Instance:
                  "removed", "calls", "log_factors", "constants", "zero", "data", "terms",
                  "known", "contexts", "facts", "call_contexts", "moved", "absorbed",
                  "accounted", "weighty", "count", "given", "choice_of", "choice_factors",
-                 "shared", "sampled_choices", "nested", "merged")
+                 "shared", "sampled_choices", "nested", "merged", "zero_where")
 
     def __init__(self, body: int):
         self.body = body
@@ -568,6 +568,10 @@ class _Instance:
         # For the batched evaluation: the groups of `pylea.pp.selections` lowered as one
         # data table, by the position of their first copy.
         self.merged: dict = {}
+        # The terms at numbers whose programs have total probability 0 there and that are
+        # copies of a term read through a selection (`pylea.pp.selections.Rewritten`): by
+        # op position, the selector bits and the pattern where the run has weight 0.
+        self.zero_where: dict[int, tuple[tuple[int, ...], int]] = {}
         self.removed: set[int] = set()
         self.calls: dict[int, _Instance] = {}
         # The logarithms of the constants of the observations rule 2 removed here.
@@ -622,8 +626,10 @@ class _Eliminator:
         # which compute it per particle; otherwise it is refused, the rewrite of
         # selections (`pylea.pp.selections`) having removed every one it spells out.
         self.selections = selections
-        # The groups of steps read through selections, by body (`pylea.pp.selections`).
+        # The groups of steps read through selections, by body, and the guards of the copies
+        # of terms read through them (`pylea.pp.selections.Rewritten`).
         self.groups: dict = {}
+        self.guards: dict = {}
         self._changed = False
         self._analysed_root = False
         self.params: list[Param] = []
@@ -859,7 +865,11 @@ class _Eliminator:
                 raise ExactInferenceInfeasible(message) from None
         value = self._terms[key]
         if value is None:
-            instance.zero = True
+            guard = self.guards.get(body, {}).get(j)
+            if guard is None:
+                instance.zero = True
+            else:
+                instance.zero_where[j] = guard
             value = (tuple(1.0 / len(term.patterns) for _ in term.patterns)
                      if term.kind == "probability_mass_function"
                      else min(term.values) if term.values else 0.0)
@@ -894,7 +904,7 @@ class _Eliminator:
         self._sample(opaque.params)
         sub, top, nested = term_analysis(self.program, self.describe, term,
                                          [bits.get(w) for w in args], self.describe(body, j),
-                                         self.selections, self.groups)
+                                         self.selections, self.groups, self.guards)
         if nested:
             if any(inner.nested for inner in sub._instances(top)):
                 raise BatchedEvaluationInfeasible(
@@ -1315,6 +1325,8 @@ class _Eliminator:
                 instance.removed.add(j)
                 continue
             weighty = weighty or weight
+            if j in instance.zero_where:
+                live.update(instance.zero_where[j][0])
             live.update(found.effective[j])
             live.update(w for w in op.args if not isinstance(kinds[w], int))
         instance.weighty = weighty
@@ -1480,6 +1492,9 @@ class _Eliminator:
             for instance in self._instances(top):
                 instance.forms = {}
             self.bases(top)
+            if self._changed:
+                # A rate bases sampled is read by coin flips that become data ops first.
+                continue
             self.forms(top)
 
     # pass 3 -----------------------------------------------------------------------------
@@ -1538,18 +1553,20 @@ class _Eliminator:
 
 def term_analysis(program: PPProgram, describe: Callable[[int, int], str], term: Term,
                   bits: list[int | None], where: str, selections: bool = False,
-                  groups: dict | None = None) -> tuple[_Eliminator, _Instance, bool]:
+                  groups: dict | None = None, guards: dict | None = None
+                  ) -> tuple[_Eliminator, _Instance, bool]:
     """The analysis of the program of `term` for the batched evaluation: its continuous
     inputs parameters of kind ``"argument"``, given per sample, its discrete inputs of the
     bits `bits` where known, rule 2 decided and its parameters sorted; and whether it draws
     a parameter that is sampled, which makes the term nested, estimated by sampling at each
     sample.  `where` says what a message calls the term; `selections` and `groups` are
-    those of `_Eliminator`."""
+    those of `_Eliminator`, and so are `guards`."""
     target = program.bodies[term.body]
     # A DPP has discrete inputs only, which are constants where its term is per sample.
     assert isinstance(target, PPBody)
     sub = _Eliminator(program, describe, sampling=True, selections=selections)
     sub.groups = groups or {}
+    sub.guards = guards or {}
     inputs: list[Value | None] = []
     for w in target.inputs:
         if isinstance(kinds_of(target)[w], int):
@@ -1734,6 +1751,12 @@ class _Lowering:
             if j in instance.removed or j in merged_away:
                 continue
             callee = op.callee
+            if j in instance.zero_where:
+                # Weight 0 where the selector holds the pattern of this copy of a term.
+                guard_wires, pattern = instance.zero_where[j]
+                row = np.ones((1, 1 << len(guard_wires)))
+                row[0, pattern] = 0.0
+                builder.emit(Prim.from_matrix(row), tuple(read(j, w) for w in guard_wires))
             if j in instance.merged:
                 # The copies of a step read through a selection, each a data table: one
                 # table over the sample index and the selector bits.
@@ -1807,10 +1830,14 @@ class _Lowering:
                 site.slots[j] = len(self.slots)
                 self.slots.append((site, j))
                 # A draw from a table whose parents are not known reads them beside the
-                # sample index.
+                # sample index, and the weight of a copy of a term read through a selection
+                # the selector's bits, where only the copy's pattern weighs.
                 parents = (tuple(read(j, w) for w in op.args[1:])
                            if isinstance(callee, Categorical) and callee.row_of
                            and j not in instance.rows else ())
+                guard = self.e.guards.get(instance.body, {}).get(j)
+                if j in instance.terms and guard is not None:
+                    parents = tuple(read(j, w) for w in guard[0])
                 outs = builder.emit(Prim.data_table(
                     site.slots[j], self.index_bits + len(parents),
                     len(op.outs) if j in instance.data else 0,
@@ -2125,8 +2152,10 @@ def eliminated_program(program: PPProgram,
     kinds = kinds_of(root)
     if any(isinstance(kinds[w], (Scalar, Simplex)) for w in root.inputs + root.outputs):
         raise ValueError("elimination needs a PP whose inputs and outputs are discrete")
-    program, describe, _, _ = rewritten(program, describe, ExactInferenceInfeasible)
+    rewrite = rewritten(program, describe, ExactInferenceInfeasible)
+    program, describe = rewrite.program, rewrite.describe
     eliminator = _Eliminator(program, describe)
+    eliminator.guards = rewrite.guards
     instance, _ = eliminator.analyse(program.root, [None] * len(root.inputs))
     eliminator.decide(instance)
     eliminator.bases(instance)

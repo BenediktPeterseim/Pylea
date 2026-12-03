@@ -145,6 +145,9 @@ class Part:
     # Where a term is nested: the table with every entry that depends on one at its lower
     # end and at its upper end, each with its log scale.
     bounds: tuple[tuple[np.ndarray, float], tuple[np.ndarray, float]] | None = None
+    # The outputs of the samples behind the tables at the lower and upper ends, where they
+    # are not those behind `table`, as particles run each end on samples of its own.
+    end_outputs: tuple[list, list] | None = None
 
 
 class Batched:
@@ -753,12 +756,15 @@ class _Lowered:
             elif isinstance(callee, Term) and j in instance.nested:
                 assert site is not None
                 values[op.outs[0]], weight = self._nested_term(instance, site, j, args, rng)
-                matrices[site.slots[j]] = weight[0][None, :]
-                self.bounds[site.slots[j]] = (weight[1][None, :], weight[2][None, :])
+                guard = self.e.guards.get(instance.body, {}).get(j)
+                matrices[site.slots[j]] = _guarded(weight[0], guard)
+                self.bounds[site.slots[j]] = (_guarded(weight[1], guard),
+                                              _guarded(weight[2], guard))
             elif isinstance(callee, Term):
                 assert site is not None
                 values[op.outs[0]], weight = self._term(instance, site, j, args, rng)
-                matrices[site.slots[j]] = weight[None, :]
+                matrices[site.slots[j]] = _guarded(weight,
+                                                   self.e.guards.get(instance.body, {}).get(j))
             elif j in instance.data and any(isinstance(a, Bounded) for a in args):
                 assert site is not None
                 point, low, high = _bounded_matrices(callee, op, args, self.N, where,
@@ -785,10 +791,18 @@ class _Lowered:
             op = body.ops[k]  # type: ignore[union-attr]
             args = [values.get(w) for w in op.args]
             where = lambda k=k: self.e.describe(instance.body, k)  # noqa: E731
+            if any(isinstance(a, Bounded) for a in args) and isinstance(op.callee, Map):
+                raise BatchedEvaluationInfeasible(
+                    f"{where()} reads a value computed from a term estimated by sampling, "
+                    "which bounds it only within an interval; nothing bounds a map or a "
+                    "term of such a value")
             if any(isinstance(a, Bounded) for a in args):
                 point, low, high = _bounded_matrices(op.callee, op, args, self.N, where,
                                                      None)
                 bounded = True
+            elif isinstance(op.callee, Map):
+                point = low = high = _one_hot(np.asarray(_mapped(op.callee, args, self.N,
+                                                                 where)), len(op.outs))
             else:
                 point = low = high = _data_matrix(op.callee, op, args, self.N, where, None)
             points.append(point)
@@ -1064,6 +1078,19 @@ def _ceiling(bound: _Lowered, sub_top: _Instance, inputs: tuple[int, ...], args:
     ceiling = np.minimum(result.array * math.exp(result.log_scale - bound.log_mass_bound),
                          1.0)
     return np.repeat(ceiling, n, axis=1) if not bound.reads else ceiling
+
+
+def _guarded(weight: np.ndarray, guard: tuple[tuple[int, ...], int] | None) -> np.ndarray:
+    """The data table of the weight a term's run has at each sample: one row, a column per
+    sample; for a copy of a term read through a selection, whose `guard` gives the
+    selector's bits and the copy's pattern, a column per sample and pattern of those bits,
+    the sample's most significant, the weight at the copy's pattern and 1 at the others."""
+    if guard is None:
+        return weight[None, :]
+    bits, pattern = guard
+    table = np.ones((weight.size, 1 << len(bits)))
+    table[:, pattern] = weight
+    return table.reshape(1, -1)
 
 
 def _component(point: np.ndarray, index: int) -> Real:

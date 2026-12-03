@@ -11,7 +11,11 @@ terms at each pattern of them.
 
 A step reading a selection equals the selection of that step applied to each value: a
 kernel applied to the selected value is the selected kernel applied to each, the results
-not selected marginalising out, as for the branches of a `match` of discrete values.
+not selected marginalising out, as for the branches of a `match` of discrete values.  A
+term whose program observes something is a kernel of total mass 0 where that program has
+total probability 0, and the copies not selected do not marginalise out: the weight of
+each copy applies only where the selector holds its pattern, as its value does
+(`Rewritten.guards`).
 `rewritten` applies this until no step reads a continuous value through a selection: each
 such step is repeated once per bit pattern of the selector, and its results are selected
 by the pattern, a discrete result by a `match` of discrete values (if-then-else
@@ -103,6 +107,13 @@ def needs_rewriting(program: PPProgram) -> bool:
     return False
 
 
+def _observes_nothing(program: PPProgram, body: int) -> bool:
+    """Whether the program whose main body is `body` observes nothing."""
+    from pylea.pp.mean import observes_nothing
+
+    return observes_nothing(program, body)
+
+
 def _a_call(program: PPProgram, term) -> bool:
     """Whether a coin flip of `term`, a term or `None`, is a call of its program: a `prob`
     term of a program that observes nothing."""
@@ -176,12 +187,17 @@ class Group(NamedTuple):
 class Rewritten(NamedTuple):
     """A program rewritten by `rewritten`: the program, `describe` for it, for each output
     of the main body of the program given the number of selector bits it became where it is
-    a selection, `None` otherwise, and the `Group`s of each body rewritten."""
+    a selection, `None` otherwise, the `Group`s of each body rewritten, and its *guards*: by
+    body and op position, the selector bits and the bit pattern of each copy of a term
+    whose program observes something.  Such a term weighs a run 0 where its program has
+    total probability 0, and the copy's weight applies only where the selector holds the
+    copy's pattern, as its value does."""
 
     program: PPProgram
     describe: Callable[[int, int], str]
     outputs: tuple[int | None, ...]
     groups: dict[int, list[Group]]
+    guards: dict[int, dict[int, tuple[tuple[int, ...], int]]]
 
 
 def rewritten(program: PPProgram, describe: Callable[[int, int], str],
@@ -197,7 +213,7 @@ def rewritten(program: PPProgram, describe: Callable[[int, int], str],
     """
     plain = (None,) * len(program.main.outputs)
     if not needs_rewriting(program):
-        return Rewritten(program, describe, plain, {})
+        return Rewritten(program, describe, plain, {}, {})
     writer = _Rewriter(program, describe, refused)
     root, shape = writer.version(program.root, (None,) * len(program.main.inputs))
     assert root == program.root
@@ -211,7 +227,7 @@ def rewritten(program: PPProgram, describe: Callable[[int, int], str],
         return describe(origin_body[body], ops[j] if ops is not None and 0 <= j < len(ops)
                         else j)
     return Rewritten(PPProgram(tuple(writer.bodies), program.root), described, shape,
-                     writer.groups)
+                     writer.groups, writer.guards)
 
 
 class _Rewriter:
@@ -229,6 +245,7 @@ class _Rewriter:
         self.origin_body: list[int] = list(range(len(program.bodies)))
         self.origin_ops: dict[int, list[int]] = {}
         self.groups: dict[int, list[Group]] = {}
+        self.guards: dict[int, dict[int, tuple[tuple[int, ...], int]]] = {}
         # Each version written: by body and shape of its inputs, its index and the shape of
         # its outputs.  A shape holds, per input or output, the bits of its selector, or
         # `None` for a value that is not a selection.
@@ -266,6 +283,8 @@ class _Rewriter:
         self.origin_ops[at] = body.origins
         if body.groups:
             self.groups[at] = body.groups
+        if body.guards:
+            self.guards[at] = body.guards
         self._versions[key] = (at, out_shape)
         return self._versions[key]
 
@@ -291,6 +310,10 @@ class _Body:
         # Each group as its ops, until the body's ops are final, then by position.
         self._groups: list[tuple[tuple[int, ...], list, list, tuple[int, ...]]] = []
         self.groups: list[Group] = []
+        # Each copy of a term whose program observes something, with its selector bits and
+        # pattern, until the body's ops are final, then by position.
+        self._guards: list[tuple[PPOp, tuple[int, ...], int]] = []
+        self.guards: dict[int, tuple[tuple[int, ...], int]] = {}
 
     # -- the interface ------------------------------------------------------------------
 
@@ -318,6 +341,8 @@ class _Body:
         self.groups = [Group(bits, tuple(position[id(op)] for op in copies),
                              tuple(position[id(op)] for op in choosers), outputs)
                        for bits, copies, choosers, outputs in self._groups]
+        self.guards = {position[id(op)]: (bits, pattern)
+                       for op, bits, pattern in self._guards if id(op) in position}
         for w in old.outputs:
             s = self.selected.get(w)
             if s is None:
@@ -525,7 +550,9 @@ class _Body:
         bits = self._combined(free, op.args)
         per: list[tuple[int, ...]] = []
         copies: list = []
-        for at in self._patterns(bits):
+        guarded = isinstance(callee, Term) and not _observes_nothing(self.w.program,
+                                                                       callee.body)
+        for pattern, at in enumerate(self._patterns(bits)):
             def value(a: int) -> int:
                 s = self.selected.get(a)
                 return s.at(at) if s is not None else self.wire[a]
@@ -548,6 +575,8 @@ class _Body:
                         for a in op.args]
             per.append(self.emit(step, args))
             copies.append(self.b.ops[-1])
+            if guarded and bits:
+                self._guards.append((self.b.ops[-1], tuple(bits), pattern))
         out_kinds = [kinds[w] for w in op.outs]
         if len(op.outs) == 1 and not isinstance(out_kinds[0], int):
             self._result_selected(op.outs[0], bits, [outs[0] for outs in per])

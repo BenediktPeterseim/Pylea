@@ -388,3 +388,20 @@ def test_each_batched_table_with_records_equals_the_oracle():
                                                 per_sample(part, with_records.program(),
                                                            i)).ravel(),
                                    rtol=1e-12, atol=1e-300)
+
+
+def test_a_rate_read_at_times_with_no_common_base_is_sampled_without_its_rule():
+    @PP
+    def plain_times() -> Bool:
+        lam = Rate.gamma(2, 3)
+        observe(~flip(1 - exp(-2 * lam)))
+        observe(flip(1 - exp(-0.7 * lam)))
+        return flip(1 - exp(-lam))
+
+    # E[exp(-a lam)] = (3 / (3 + a))**2: the weight is exp(-2 lam) (1 - exp(-0.7 lam)).
+    def moment(a: float) -> float:
+        return (3 / (3 + a)) ** 2
+
+    exact = 1 - (moment(3.0) - moment(3.7)) / (moment(2.0) - moment(2.7))
+    p = prob(plain_times, method="batched", rel_err=0.02, seed=0, max_time=60)
+    assert p.target_met and p.low <= exact <= p.high
