@@ -424,10 +424,15 @@ class _Lowered:
     """A PP program, or the program of a term, lowered for the batched evaluation: the DPP
     program with `DATA` tables, and how a part computes the tables' matrices.  `known`
     holds the constant bits of the main body's discrete inputs, which a term's program has
-    and a queried PP does not."""
+    and a queried PP does not.  With `varying`, a discrete input whose bit `known` does not
+    give is a `DATA` table over the sample index, its bit at each sample given to `data`,
+    as particles (`pylea.pp.particles`) compute a program at each particle's values; and
+    `choices` (`_Choices`) are those of the analysis `top` belongs to, its bits given to
+    `data`, where `top` is not the main body of its analysis."""
 
     def __init__(self, eliminator: _Eliminator, top: _Instance, index_bits: int,
-                 known: tuple[int | None, ...] | None, kappa: int | None = None):
+                 known: tuple[int | None, ...] | None, kappa: int | None = None,
+                 varying: bool = False, choices: _Choices | None = None):
         from pylea.syntax.compiled import DEFAULT_KAPPA
 
         self.kappa = DEFAULT_KAPPA if kappa is None else kappa
@@ -436,7 +441,7 @@ class _Lowered:
         self.index_bits = index_bits
         self.N = 1 << index_bits
         # The choosing variables rule 2 updated parameters for, drawn per sample.
-        self.choices = _Choices(eliminator, top)
+        self.choices = _Choices(eliminator, top) if choices is None else choices
         # The constant factors of rule 2 cancel in every answer, which is normalised, and
         # its factors over choosing variables are in the distribution they are drawn from.
         lowering = self._lowering = _Lowering(eliminator, index_bits, factors=False)
@@ -449,13 +454,23 @@ class _Lowered:
         builder = BodyBuilder(table)
         main = eliminator.program.bodies[top.body]
         kinds = kinds_of(main)
-        self.reads = self.site is not None
+        bits = tuple(known) if known is not None else (None,) * len(main.inputs)
+        varied = [w for w, bit in zip(main.inputs, bits)
+                  if varying and isinstance(kinds[w], int) and bit is None]
+        self.reads = self.site is not None or bool(varied)
         index = tuple(builder.fresh(1) for _ in range(index_bits if self.reads else 0))
-        args = list(index)
-        for w, bit in zip(main.inputs, known or ()):
+        args = list(index) if self.site is not None else []
+        # The slot of the table of each discrete input varying per sample.
+        self.input_slots: dict[int, int] = {}
+        for w, bit in zip(main.inputs, bits if known is not None or varied else ()):
             if isinstance(kinds[w], int):
-                assert bit is not None
-                args.extend(builder.emit(Prim.const(bit, 1), ()))
+                if bit is None:
+                    assert varying
+                    slot = self.input_slots[w] = len(lowering.slots) + len(self.input_slots)
+                    args.extend(builder.emit(Prim.data_table(slot, index_bits, 1, True),
+                                             index))
+                else:
+                    args.extend(builder.emit(Prim.const(bit, 1), ()))
         outputs = builder.emit(body, tuple(args))
         assert len(outputs) == len(lowered.outputs)
         table.append(builder.finish(index, outputs))
@@ -482,22 +497,31 @@ class _Lowered:
             self._bound = _log_mass_bound(self.structure)
         return self._bound
 
-    def data(self, rng: np.random.Generator, arguments: dict[Param, Numeric]
+    def data(self, rng: np.random.Generator, arguments: dict[Param, Numeric],
+             given: dict[int, Numeric] | None = None, bits: dict[int, np.ndarray] | None = None,
+             choice_bits: dict[Choice, np.ndarray] | None = None
              ) -> tuple[dict[int, np.ndarray], list[Numeric | None]]:
         """The matrix of every `DATA` table for one part, by slot, and the values of the
         main body's continuous outputs: samples drawn from `rng`, the parameters of kind
-        ``"argument"`` given by `arguments`.  The lower and upper matrices of each table
+        ``"argument"`` given by `arguments`, or the main body's continuous inputs by
+        `given`, by wire; the bit at each sample of each discrete input varying per sample
+        by `bits`, by wire, and those of the choosing variables by `choice_bits` where the
+        choices are not this program's own.  The lower and upper matrices of each table
         depending on a nested term go to `self.bounds`."""
         matrices: dict[int, np.ndarray] = {}
         self.bounds: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._draws: list[Numeric | None] = []
-        self._choice_bits = self.choices.drawn(rng, self.N)
+        self._choice_bits = (self.choices.drawn(rng, self.N) if choice_bits is None
+                             else choice_bits)
         top = self.top
         body = self.e.program.bodies[top.body]
-        inputs: dict[int, Numeric | None] = {}
+        inputs: dict[int, Numeric | None] = dict(given or {})
         for w, v in zip(body.inputs, (top.values.get(w) for w in body.inputs)):
             if isinstance(v, Opaque) and len(v.params) == 1 and v.params[0] in arguments:
                 inputs[w] = arguments[v.params[0]]
+        for w, slot in self.input_slots.items():
+            assert bits is not None
+            matrices[slot] = _one_hot(np.asarray(bits[w], dtype=np.int64), 1)
         outputs = self._run(top, self.site, inputs, rng, matrices)
         return matrices, [outputs.get(w) for w in body.outputs]
 
@@ -521,11 +545,12 @@ class _Lowered:
                       contracted({**matrices, **{s: hi for s, (_, hi) in self.bounds.items()}}))
         return Part(table, log_scale, outputs, self._draws, bounds)
 
-    def by_column(self, rng: np.random.Generator, arguments: dict[Param, Numeric]
-                  ) -> np.ndarray:
+    def by_column(self, rng: np.random.Generator, arguments: dict[Param, Numeric],
+                  bits: dict[int, np.ndarray] | None = None) -> np.ndarray:
         """The table over the outputs per sample, each column to a scale of its own where
-        the common scale would lose a column, for a term to be normalised per sample."""
-        matrices, _ = self.data(rng, arguments)
+        the common scale would lose a column, for a term to be normalised per sample;
+        `bits` as `data` takes them."""
+        matrices, _ = self.data(rng, arguments, bits=bits)
         plans, root = self._plans(matrices)
         array = evaluate_certified(plans, root).array
         totals = array.sum(axis=0)

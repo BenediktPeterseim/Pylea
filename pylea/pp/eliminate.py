@@ -883,26 +883,13 @@ class _Eliminator:
                     "that its total probability, which weighs the run, depends on them; "
                     "elimination does not compute it")
             return opaque
-        program = self.program.bodies[term.body]
         kinds = kinds_of(self.program.bodies[body])
         assert self.selections or all(w in bits for w in args if isinstance(kinds[w], int))
         self._sample(opaque.params)
-        # A DPP has discrete inputs only, which are constants here, so its term is a number.
-        assert isinstance(program, PPBody)
-        sub = _Eliminator(self.program, self.describe, sampling=True,
-                          selections=self.selections)
-        sub.groups = self.groups
-        inputs: list[Value | None] = []
-        for w in program.inputs:
-            if isinstance(kinds_of(program)[w], int):
-                inputs.append(None)
-            else:
-                argument = sub._param("argument", None, f"an argument of {self.describe(body, j)}")
-                inputs.append(Opaque("an argument of the term", [Poly.atom((argument, None))]))
-        top, _ = sub.analyse(term.body, inputs, [bits.get(w) for w in args])
-        sub.decide(top)
-        sub.classify(top, [])
-        if any(p.sampled and p.kind != "argument" for p in sub.params):
+        sub, top, nested = term_analysis(self.program, self.describe, term,
+                                         [bits.get(w) for w in args], self.describe(body, j),
+                                         self.selections, self.groups)
+        if nested:
             if any(inner.nested for inner in sub._instances(top)):
                 raise BatchedEvaluationInfeasible(
                     f"{self.describe(body, j)} is a term whose program has a term estimated "
@@ -1541,6 +1528,33 @@ class _Eliminator:
                     p.rule = gauss.gamma_rule(shape, rate, float(p.base), degree)
                 except gauss.RuleNotCertified as exc:
                     raise ExactInferenceInfeasible(f"elimination of parameters: {exc}") from None
+
+
+def term_analysis(program: PPProgram, describe: Callable[[int, int], str], term: Term,
+                  bits: list[int | None], where: str, selections: bool = False,
+                  groups: dict | None = None) -> tuple[_Eliminator, _Instance, bool]:
+    """The analysis of the program of `term` for the batched evaluation: its continuous
+    inputs parameters of kind ``"argument"``, given per sample, its discrete inputs of the
+    bits `bits` where known, rule 2 decided and its parameters sorted; and whether it draws
+    a parameter that is sampled, which makes the term nested, estimated by sampling at each
+    sample.  `where` says what a message calls the term; `selections` and `groups` are
+    those of `_Eliminator`."""
+    target = program.bodies[term.body]
+    # A DPP has discrete inputs only, which are constants where its term is per sample.
+    assert isinstance(target, PPBody)
+    sub = _Eliminator(program, describe, sampling=True, selections=selections)
+    sub.groups = groups or {}
+    inputs: list[Value | None] = []
+    for w in target.inputs:
+        if isinstance(kinds_of(target)[w], int):
+            inputs.append(None)
+        else:
+            argument = sub._param("argument", None, f"an argument of {where}")
+            inputs.append(Opaque("an argument of the term", [Poly.atom((argument, None))]))
+    top, _ = sub.analyse(term.body, inputs, bits)
+    sub.decide(top)
+    sub.classify(top, [])
+    return sub, top, any(p.sampled and p.kind != "argument" for p in sub.params)
 
 
 def _rule_or_refusal(a: float, b: float, degree: int) -> gauss.Rule:

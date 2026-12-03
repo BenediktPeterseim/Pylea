@@ -33,13 +33,15 @@ def _particles(pp, values, rel_err: float = 0.02, seed: int = 0):
                             what="test")
 
 
-def _holds(pp, values, exact: float, rel_err: float = 0.02, rule_two: bool = True) -> None:
-    if rule_two:
+def _holds(pp, values, exact: float, rel_err: float = 0.02, rule_two: bool = True,
+           exact_calls: bool = True) -> None:
+    if rule_two and exact_calls:
         estimate = _particles(pp, values, rel_err)
         low, high, met = estimate.low, estimate.high, estimate.target_met
     else:
-        outcome = run_iid(ParticleProgram(pp.program(), pp._describe, rule_two=False),
-                          np.asarray(values, dtype=float), rel_err=rel_err,
+        program = ParticleProgram(pp.program(), pp._describe, rule_two=rule_two,
+                                  exact_calls=exact_calls)
+        outcome = run_iid(program, np.asarray(values, dtype=float), rel_err=rel_err,
                           confidence=0.999, batch=1 << 16,
                           seed_sequence=np.random.SeedSequence(0), deadline=Deadline.after(60))
         low, high, met = outcome.low, outcome.high, outcome.target_met
@@ -364,3 +366,72 @@ def test_a_pp_the_analysis_refuses_runs_as_written():
         return flip(a)
 
     assert not unfolded(many.program(), many._describe).rule_two
+
+
+@PP
+def top_event(a: Probability, b: Probability) -> Bool:
+    top = (flip(a) & flip(b)) | flip(a)
+    return top
+
+
+@PP
+def incomplete_records() -> Bool:
+    a, b = Probability.beta(2, 8), Probability.beta(3, 7)
+    for outcome in (True, False, False, True):
+        top = top_event(a, b)
+        observe(top if outcome else ~top)
+    return flip(b)
+
+
+def test_a_call_observed_only_through_its_output_is_computed_exactly_at_each_particle():
+    assert unfolded(incomplete_records.program(),
+                    incomplete_records._describe).named().count("CallAt") == 4
+    exact = float(prob(incomplete_records, method="exact"))
+    _holds(incomplete_records, [0, 1], exact)
+    _holds(incomplete_records, [0, 1], exact, rel_err=0.05, exact_calls=False)
+
+
+@PP
+def pair_of(p: Probability) -> Bool:
+    return flip(p) | flip(p)
+
+
+@PP
+def branch(b: Bool, p: Probability) -> Bool:
+    out = b.match({True: flip(p), False: flip(1 - p)})
+    return out
+
+
+@PP
+def either_observed(p: Probability) -> Bool:
+    a, c = flip(p), flip(p)
+    observe(a | c)
+    return a
+
+
+@PP
+def term_compared() -> Bool:
+    theta = Probability.beta(2, 8)
+    return prob(pair_of, theta) > 0.5
+
+
+@PP
+def term_of_a_bit() -> Bool:
+    b = flip(0.3)
+    return prob(branch, b, Probability.beta(2, 8)) > 0.5
+
+
+@PP
+def term_observing() -> Bool:
+    # P(a | a or c) = 1 / (2 - p), above 0.6 where p > 1/3.
+    return prob(either_observed, Probability.beta(2, 8)) > 0.6
+
+
+@pytest.mark.parametrize("rule_two", [True, False])
+@pytest.mark.parametrize("pp, exact", [
+    (term_compared, float(beta.sf(1 - 0.5 ** 0.5, 2, 8))),
+    (term_of_a_bit, 0.3 * float(beta.sf(0.5, 2, 8)) + 0.7 * float(beta.cdf(0.5, 2, 8))),
+    (term_observing, float(beta.sf(1 / 3, 2, 8)))])
+def test_a_term_is_computed_exactly_at_each_particle(pp, exact, rule_two):
+    assert "TermAt" in unfolded(pp.program(), pp._describe, rule_two).named()
+    _holds(pp, [0, 1], exact, rule_two=rule_two)
