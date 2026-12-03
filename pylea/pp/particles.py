@@ -828,6 +828,50 @@ def prepared(pp) -> ParticleProgram:
     return found
 
 
+def piloted(pp, values: np.ndarray, *, rel_err: float, confidence: float, deadline,
+            seed: int | None, origin: float = 0.0):
+    """The `ParticleProgram` of `pp`, its pilot report for `values`
+    (`pylea.sample.pilot.run_pilot`), and the seed sequence the certified run draws from,
+    as `pylea.sample.query.piloted` gives them for a DPP."""
+    from pylea.sample.pilot import run_pilot
+
+    pilot_sequence, run_sequence = np.random.SeedSequence(seed).spawn(2)
+    program = prepared(pp)
+    report = run_pilot(program, values, rel_err=rel_err, confidence=confidence,
+                       unfolded_ops=program.unfolded_ops, seed_sequence=pilot_sequence,
+                       deadline=deadline, origin=origin)
+    return program, report, run_sequence
+
+
+def scalar_run(program: ParticleProgram, report, run_sequence, values: np.ndarray, *,
+               rel_err: float, confidence: float, floor: float | None, deadline,
+               forbidden: np.ndarray | None = None,
+               affine: tuple[float, float] = (1.0, 0.0), stop=None):
+    """The certified run of a scalar query after its pilot (`piloted`), as an
+    `pylea.syntax.estimate.Estimate` of the engine ``"smc"``."""
+    from pylea.sample.query import origin_of, run_lane, smc_estimate
+
+    outcome = run_lane(program, values, report, rel_err=rel_err, confidence=confidence,
+                       floor=floor, deadline=deadline, seed_sequence=run_sequence,
+                       forbidden=forbidden, stop=stop, origin=origin_of(affine))
+    trace = (f"particles: {program.unfolded_ops} steps per sample",) + report.trace
+    return smc_estimate(outcome, affine=affine, confidence=confidence, trace=trace)
+
+
+def table_run(program: ParticleProgram, report, run_sequence, *, rel_err: float,
+              confidence: float, floor: float, normalised_contract: bool, deadline,
+              stop=None):
+    """The certified run of a table query after its pilot (`piloted`), as a
+    `pylea.sample.run.TableOutcome`."""
+    from pylea.sample.query import table_lane
+
+    return table_lane(program, report, rel_err=rel_err, confidence=confidence, floor=floor,
+                      normalised_contract=normalised_contract, deadline=deadline,
+                      seed_sequence=run_sequence, stop=stop,
+                      prefix=(f"particles: {program.unfolded_ops} steps per sample",)
+                      + report.trace)
+
+
 def certified_scalar(pp, values: np.ndarray, *, rel_err: float, confidence: float,
                      floor: float | None, max_time: float | None, seed: int | None,
                      what: str, forbidden: np.ndarray | None = None,
@@ -836,29 +880,38 @@ def certified_scalar(pp, values: np.ndarray, *, rel_err: float, confidence: floa
     as `pylea.sample.query.certified_scalar` runs one of a DPP: `values` the vector over
     the discrete output patterns in ``[0, 1]`` whose weighted mean, as a share of the total
     weight, is certified, mapped back by `affine` as ``a x + b``; the pilot chooses the
-    mode.  The result is an `pylea.syntax.estimate.Estimate` of the engine ``"smc"``."""
-    from pylea.sample.pilot import run_pilot
-    from pylea.sample.query import (certified, origin_of, result_cache_key, run_lane,
-                                    smc_estimate)
+    mode.  The result is an `pylea.syntax.estimate.Estimate` of the engine ``"smc"``.
+    Raises `ValueError` where `unfolded` does."""
+    from pylea.sample.query import certified, origin_of, result_cache_key
     from pylea.sample.run import Deadline
-
-    origin = origin_of(affine)
 
     def compute():
         deadline = Deadline.after(max_time)
-        program = prepared(pp)
-        pilot_sequence, run_sequence = np.random.SeedSequence(seed).spawn(2)
-        report = run_pilot(program, values, rel_err=rel_err, confidence=confidence,
-                           unfolded_ops=program.unfolded_ops,
-                           seed_sequence=pilot_sequence, deadline=deadline, origin=origin)
-        outcome = run_lane(program, values, report, rel_err=rel_err,
-                           confidence=confidence, floor=floor, deadline=deadline,
-                           seed_sequence=run_sequence, forbidden=forbidden, origin=origin)
-        trace = (f"particles: {program.unfolded_ops} steps per sample",) + report.trace
-        return smc_estimate(outcome, affine=affine, confidence=confidence, trace=trace)
+        program, report, run_sequence = piloted(
+            pp, values, rel_err=rel_err, confidence=confidence, deadline=deadline,
+            seed=seed, origin=origin_of(affine))
+        return scalar_run(program, report, run_sequence, values, rel_err=rel_err,
+                          confidence=confidence, floor=floor, deadline=deadline,
+                          forbidden=forbidden, affine=affine)
 
     key = result_cache_key(what, "smc", seed, max_time, rel_err, floor, confidence)
     return certified(pp, key, compute)
+
+
+def table_floor(pp, rel_err: float, floor: float | None) -> float:
+    """The floor of a table query of `pp` (`pylea.sample.query.resolved_floor`), having
+    checked that its discrete outputs have at most
+    ``pylea.sample.cost_model.TABLE_OUT_BITS_CAP`` bits: `ValueError` otherwise."""
+    from pylea.sample.cost_model import TABLE_OUT_BITS_CAP
+    from pylea.sample.query import resolved_floor
+
+    out_bits = sum(t.nbits() for t in pp.output_types())
+    if out_bits > TABLE_OUT_BITS_CAP:
+        raise ValueError(
+            f"a sampled table certifies each of its 2**{out_bits} output values "
+            f"separately, more than the sampling engine accepts "
+            f"(2**{TABLE_OUT_BITS_CAP}); use the exact engine")
+    return resolved_floor(rel_err, floor, pp.output_types())
 
 
 def certified_table(pp, *, rel_err: float, confidence: float, floor: float | None,
@@ -867,29 +920,20 @@ def certified_table(pp, *, rel_err: float, confidence: float, floor: float | Non
     """One table query of `pp`, a PP without inputs, run to certification by particles, as
     `pylea.sample.query.certified_table` runs one of a DPP: a
     `pylea.sample.run.TableOutcome` over the discrete output patterns."""
-    from pylea.sample.cost_model import TABLE_OUT_BITS_CAP
-    from pylea.sample.pilot import run_pilot
-    from pylea.sample.query import certified, resolved_floor, result_cache_key, table_lane
+    from pylea.sample.query import certified, result_cache_key
     from pylea.sample.run import Deadline
 
-    out_bits = sum(t.nbits() for t in pp.output_types())
-    if out_bits > TABLE_OUT_BITS_CAP:
-        raise ValueError(
-            f"a sampled table certifies each of its 2**{out_bits} output values "
-            f"separately, more than the sampling engine accepts "
-            f"(2**{TABLE_OUT_BITS_CAP}); use the exact engine")
-    floor = resolved_floor(rel_err, floor, pp.output_types())
+    floor = table_floor(pp, rel_err, floor)
+    entries = 1 << sum(t.nbits() for t in pp.output_types())
 
     def compute():
         deadline = Deadline.after(max_time)
-        program = prepared(pp)
-        pilot_sequence, run_sequence = np.random.SeedSequence(seed).spawn(2)
-        report = run_pilot(program, np.ones(1 << out_bits), rel_err=rel_err,
-                           confidence=confidence, unfolded_ops=program.unfolded_ops,
-                           seed_sequence=pilot_sequence, deadline=deadline)
-        return table_lane(program, report, rel_err=rel_err, confidence=confidence,
-                          floor=floor, normalised_contract=normalised_contract,
-                          deadline=deadline, seed_sequence=run_sequence)
+        program, report, run_sequence = piloted(
+            pp, np.ones(entries), rel_err=rel_err, confidence=confidence,
+            deadline=deadline, seed=seed)
+        return table_run(program, report, run_sequence, rel_err=rel_err,
+                         confidence=confidence, floor=floor,
+                         normalised_contract=normalised_contract, deadline=deadline)
 
     key = result_cache_key(what, "smc", seed, max_time, rel_err, floor, confidence)
     return certified(pp, key, compute)

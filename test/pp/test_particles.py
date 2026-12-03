@@ -274,3 +274,15 @@ def test_a_draw_below_the_smallest_float_raises_naming_it():
     program = ParticleProgram(tiny.program(), tiny._describe)
     with pytest.raises(ValueError, match="Probability.beta.*range of float64"):
         program.run(4096, np.random.default_rng(0))
+
+
+def test_smc_and_auto_answer_a_pp_only_particles_compute_through_prob():
+    for method in ("smc", "auto"):
+        p = prob(wide, method=method, rel_err=0.02, seed=0)
+        assert p.engine == "smc" and p.low <= 0.25 <= p.high
+    assert "particles chosen" in prob(wide, rel_err=0.02, seed=0).trace
+
+
+def test_auto_takes_the_batched_evaluation_where_it_is_predicted_fast():
+    p = prob(posterior_below_half, rel_err=0.02, seed=0)
+    assert p.engine == "batched" and p.low <= float(beta.cdf(0.5, 3, 8)) <= p.high

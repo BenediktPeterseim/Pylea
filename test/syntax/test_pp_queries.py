@@ -79,18 +79,19 @@ def test_probability_mass_function_and_expectation_of_a_pp():
     assert float(expectation(failures)) == pytest.approx(3 * 0.25, rel=1e-13)
 
 
-def test_a_coin_flip_outside_the_rules_raises_under_exact_and_smc_and_auto_samples_it():
+def test_a_coin_flip_outside_the_rules_raises_under_exact_and_is_sampled_otherwise():
     @PP
     def through_exp() -> Bool:
         return flip(exp(-Probability.beta(2, 3)))
 
-    for method in ("exact", "smc"):
-        with pytest.raises(ExactInferenceInfeasible, match="exp of a parameter"):
-            prob(through_exp, method=method)
+    with pytest.raises(ExactInferenceInfeasible, match="exp of a parameter"):
+        prob(through_exp, method="exact")
     from scipy.special import hyp1f1
 
-    p = prob(through_exp, rel_err=0.02, seed=0)          # E[exp(-p)] = 1F1(2; 5; -1)
-    assert p.engine == "batched" and p.low <= hyp1f1(2, 5, -1) <= p.high
+    exact = hyp1f1(2, 5, -1)                              # E[exp(-p)] = 1F1(2; 5; -1)
+    for method, engine in (("auto", "batched"), ("smc", "smc")):
+        p = prob(through_exp, method=method, rel_err=0.02, seed=0)
+        assert p.engine == engine and p.low <= exact <= p.high
 
 
 @pytest.mark.slow
@@ -234,13 +235,13 @@ def test_expectation_and_probability_mass_function_of_a_pp_by_engine_two():
     assert mean.low <= exact[1] + 2 * exact[2] <= mean.high
 
 
-def test_exact_and_smc_on_a_pp_elimination_refuses_raise_naming_the_parameter():
+def test_exact_on_a_pp_elimination_refuses_raises_naming_the_parameter_and_smc_samples_it():
     with pytest.raises(ExactInferenceInfeasible,
                        match=r"reads Probability.beta\(2, 8\) at step 1 of 'compared' "
                              r"through a comparison"):
         prob(compared, method="exact")
-    with pytest.raises(ExactInferenceInfeasible, match="method='batched' or 'auto' samples"):
-        prob(compared, method="smc")
+    p = prob(compared, method="smc", rel_err=0.02, seed=0)
+    assert p.engine == "smc" and p.low <= stats.beta(2, 8).cdf(0.3) <= p.high
 
 
 def test_a_pp_outside_the_fragment_raises_naming_the_step():

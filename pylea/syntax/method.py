@@ -359,7 +359,9 @@ def table_query(dpp, contract: Contract, compile_kwargs: dict, *,
         lane = _BatchedLane(dpp, contract, what, table=True) if normalised_contract else None
         return _of_a_pp(dpp, contract, what, lambda eliminated: table_query(
             eliminated, contract, compile_kwargs, normalised_contract=normalised_contract,
-            what=what, alternative=lane), lambda: _batched_table(dpp, contract, what))
+            what=what, alternative=lane), _BatchedLane(dpp, contract, what, table=True),
+            _ParticlesLane(dpp, contract, what, table=True,
+                           normalised_contract=normalised_contract))
     _refuse_batched(dpp, contract, what)
     if contract.method == "smc":
         from pylea.sample.query import certified_table
@@ -429,11 +431,14 @@ def scalar_query(dpp, contract: Contract, compile_kwargs: dict, *, what: str, va
     if not _is_dpp(dpp):
         lane = _BatchedLane(dpp, contract, what, values=values, forbidden=forbidden,
                             affine=affine)
-        return _of_a_pp(dpp, contract, what, lambda eliminated: scalar_query(
+        result = _of_a_pp(dpp, contract, what, lambda eliminated: scalar_query(
             eliminated, contract, compile_kwargs, what=what, values=values,
             exact_value=exact_value, exact_from_matrix=exact_from_matrix,
-            forbidden=forbidden, affine=affine, alternative=lane), lambda: _batched_scalar(
-            dpp, values, contract, what, forbidden, affine))
+            forbidden=forbidden, affine=affine, alternative=lane), lane,
+            _ParticlesLane(dpp, contract, what, values=values, forbidden=forbidden,
+                           affine=affine))
+        assert isinstance(result, Estimate)
+        return result
     _refuse_batched(dpp, contract, what)
     if contract.method == "exact":
         started = time.perf_counter()
@@ -481,53 +486,101 @@ def _refuse_batched(dpp, contract: Contract, what: str) -> None:
                          "'smc' or 'auto'")
 
 
-def _of_a_pp(pp, contract: Contract, what: str, of_the_dpp, batched):
-    """The answer to a query of `pp`, a PP without inputs: by the batched evaluation,
-    `batched()`, under ``"batched"``; otherwise from the DPP of the same semantics,
+def _of_a_pp(pp, contract: Contract, what: str, of_the_dpp, batched: _BatchedLane,
+             particles: _ParticlesLane):
+    """The answer to a query of `pp`, a PP without inputs: by the batched evaluation, the
+    lane `batched`, under ``"batched"``; otherwise from the DPP of the same semantics,
     elimination's, by `of_the_dpp`, which answers it as a query of a DPP under the same
-    method, and under ``"auto"`` by the batched evaluation where elimination refuses the
-    PP.
+    method.  Where elimination refuses the PP, by particles, the lane `particles`, under
+    ``"smc"``; and under ``"auto"`` by the batched evaluation where its pilot predicts a
+    time below `pylea.sample.cost_model.T_FAST_S`, as the portfolio algorithm commits a
+    fast lane, and otherwise by the lane whose pilot predicts the shorter time, of those
+    that do not refuse the PP.  The batched evaluation computes the discrete part exactly
+    at each sample, which particles sample.  A scalar answer of a lane has its missed
+    target reported here.
 
-    Raises what elimination raises under ``"exact"`` and ``"smc"``, what the batched
-    evaluation raises under ``"batched"``, and under ``"auto"``
-    `pylea.pp.fragment.BatchedEvaluationInfeasible` naming both reasons where neither
-    applies.
+    Raises what elimination raises under ``"exact"``, what the batched evaluation raises
+    under ``"batched"``, what particles raise under ``"smc"``, and under ``"auto"``
+    `pylea.pp.fragment.BatchedEvaluationInfeasible` naming every reason where both lanes
+    refuse.
     """
     from pylea.compile.lower import ExactInferenceInfeasible
 
     if contract.method == "batched":
-        return batched()
+        return _reported(batched.run(None, _seconds_of(contract)), contract, what)
     try:
         eliminated = pp.eliminated()
     except ExactInferenceInfeasible as refused:
-        if contract.method == "auto":
-            from pylea.pp.fragment import BatchedEvaluationInfeasible
-
-            try:
-                return batched()
-            except BatchedEvaluationInfeasible as outside:
-                reasons = str(refused) if str(outside) == str(refused) else (
-                    f"{refused}; and {outside}")
-                raise BatchedEvaluationInfeasible(
-                    f"{what}: no engine computes {pp.name()!r}: {reasons}") from None
         if contract.method == "smc":
-            raise ExactInferenceInfeasible(
-                f"{what}: method='smc' samples the DPP elimination makes of a PP, and {refused}; "
-                "method='batched' or 'auto' samples its parameters instead") from None
+            return _reported(particles.answer(), contract, what)
+        if contract.method == "auto":
+            return _reported(_without_elimination(pp, what, str(refused), batched,
+                                                  particles, contract), contract, what)
         raise
     return of_the_dpp(eliminated)
 
 
+def _without_elimination(pp, what: str, refused: str, batched: _BatchedLane,
+                         particles: _ParticlesLane, contract: Contract):
+    """The answer of the faster of the two sampling lanes, as `_of_a_pp` says, with the
+    choice in its trace."""
+    from dataclasses import replace
+
+    from pylea.pp.fragment import BatchedEvaluationInfeasible
+
+    from pylea.sample.cost_model import T_FAST_S
+
+    started = time.perf_counter()
+    b_seconds, b_line = batched.seconds()
+    lines = [f"elimination refused: {refused}", b_line]
+    if batched.refused is None and b_seconds <= T_FAST_S:
+        take_particles = False
+        lines.append(f"batched evaluation chosen; its predicted time is below {T_FAST_S} s")
+    else:
+        p_seconds, p_line = particles.seconds()
+        if batched.refused is not None and particles.refused is not None:
+            raise BatchedEvaluationInfeasible(
+                f"{what}: no engine computes {pp.name()!r}: {refused}; and "
+                f"{batched.refused}; and particles: {particles.refused}")
+        take_particles = batched.refused is not None or (
+            particles.refused is None and p_seconds < b_seconds)
+        lines += [p_line, f"{'particles' if take_particles else 'batched evaluation'} "
+                          "chosen"]
+    remaining = _seconds_of(contract) - (time.perf_counter() - started)
+    result = (particles if take_particles else batched).run(None, max(remaining, 0.0))
+    trace = tuple(lines)
+    if isinstance(result, Estimate):
+        return result.replace(trace=trace + result.trace)
+    return replace(result, trace=trace + result.trace)
+
+
+def _seconds_of(contract: Contract) -> float:
+    """The seconds `contract` allows, infinite without `max_time`."""
+    return math.inf if contract.max_time is None else contract.max_time
+
+
+def _reported(result, contract: Contract, what: str):
+    """`result`, its missed target reported where it is a scalar answer; the caller of a
+    table query reports a table's."""
+    if isinstance(result, Estimate):
+        report_missed_target(result, contract, what, result.target_met,
+                             f"{float(result):.4g} in [{result.low:.4g}, {result.high:.4g}]")
+    return result
+
+
 class _BatchedLane:
-    """The batched evaluation of the PP `pp` as the second sampling lane of the portfolio
-    algorithm on its eliminated DPP (`pylea.sample.portfolio.decide_scalar`): `seconds`
-    predicts its time from one part (`pylea.pp.certified.batched_seconds`), infinite where
-    it refuses the PP; `run` answers the query, a scalar or, with `table`, a table."""
+    """The batched evaluation of the PP `pp` as a sampling lane: the second lane of the
+    portfolio algorithm on its eliminated DPP (`pylea.sample.portfolio.decide_scalar`), and
+    one of the two where elimination refuses it (`_of_a_pp`).  `seconds` predicts its time
+    from one part (`pylea.pp.certified.batched_seconds`), infinite where it refuses the PP,
+    which `refused` then says; `run` answers the query, a scalar or, with `table`, a
+    table."""
 
     def __init__(self, pp, contract: Contract, what: str, *, values=None, forbidden=None,
                  affine: tuple[float, float] = (1.0, 0.0), table: bool = False):
         self.pp, self.contract, self.what = pp, contract, what
         self.values, self.forbidden, self.affine, self.table = values, forbidden, affine, table
+        self.refused: str | None = None
 
     def seconds(self) -> tuple[float, str]:
         from pylea.pp.certified import batched_seconds, batched_table_seconds
@@ -544,6 +597,7 @@ class _BatchedLane:
                                    confidence=c.confidence, seed=c.seed, what=self.what,
                                    forbidden=self.forbidden, affine=self.affine)
         except BatchedEvaluationInfeasible as exc:
+            self.refused = str(exc)
             return math.inf, f"batched evaluation refused: {exc}"
 
     def run(self, stop, remaining: float):
@@ -562,26 +616,81 @@ class _BatchedLane:
                               forbidden=self.forbidden, affine=self.affine, stop=stop)
 
 
-def _batched_scalar(pp, values, contract: Contract, what: str, forbidden, affine):
-    """A scalar query of `pp` by the batched evaluation, its missed target reported."""
-    from pylea.pp.certified import batched_scalar
+class _ParticlesLane:
+    """Particles (`pylea.pp.particles`) for the PP `pp`, the sampling engine of a PP that
+    elimination refuses: `answer` runs the query; `seconds` predicts its time from its
+    pilot, infinite where particles refuse the PP, which `refused` then says; `run` answers
+    the query after that pilot.  A scalar, or with `table` a table, normalised where
+    `normalised_contract`."""
 
-    result = batched_scalar(pp, values, rel_err=contract.rel_err,
-                            confidence=contract.confidence, floor=contract.floor,
-                            max_time=contract.max_time, seed=contract.seed, what=what,
-                            forbidden=forbidden, affine=affine)
-    report_missed_target(result, contract, what, result.target_met,
-                         f"{float(result):.4g} in [{result.low:.4g}, {result.high:.4g}]")
-    return result
+    def __init__(self, pp, contract: Contract, what: str, *, values=None, forbidden=None,
+                 affine: tuple[float, float] = (1.0, 0.0), table: bool = False,
+                 normalised_contract: bool = True):
+        self.pp, self.contract, self.what = pp, contract, what
+        self.values, self.forbidden, self.affine, self.table = values, forbidden, affine, table
+        self.normalised_contract = normalised_contract
+        self.refused: str | None = None
+        self._piloted = None
+        self._floor = 0.0
 
+    def answer(self):
+        from pylea.pp.particles import certified_scalar, certified_table
 
-def _batched_table(pp, contract: Contract, what: str):
-    """A table query of `pp` by the batched evaluation."""
-    from pylea.pp.certified import batched_table
+        c = self.contract
+        if self.table:
+            return certified_table(self.pp, rel_err=c.rel_err, confidence=c.confidence,
+                                   floor=c.floor, max_time=c.max_time, seed=c.seed,
+                                   normalised_contract=self.normalised_contract,
+                                   what=self.what)
+        assert self.values is not None
+        return certified_scalar(self.pp, self.values, rel_err=c.rel_err,
+                                confidence=c.confidence, floor=c.floor, max_time=c.max_time,
+                                seed=c.seed, what=self.what, forbidden=self.forbidden,
+                                affine=self.affine)
 
-    return batched_table(pp, rel_err=contract.rel_err, confidence=contract.confidence,
-                         floor=contract.floor, max_time=contract.max_time,
-                         seed=contract.seed, what=what)
+    def seconds(self) -> tuple[float, str]:
+        from pylea.pp.particles import piloted, table_floor
+        from pylea.sample.query import origin_of
+        from pylea.sample.run import Deadline
+
+        c = self.contract
+        try:
+            if self.table:
+                self._floor = table_floor(self.pp, c.rel_err, c.floor)
+                values = np.ones(1 << sum(t.nbits() for t in self.pp.output_types()))
+            else:
+                assert self.values is not None
+                values = self.values
+            self._piloted = piloted(self.pp, values, rel_err=c.rel_err,
+                                    confidence=c.confidence, deadline=Deadline.after(
+                                        c.max_time), seed=c.seed,
+                                    origin=0.0 if self.table else origin_of(self.affine))
+        except ValueError as exc:
+            self.refused = str(exc)
+            return math.inf, f"particles refused: {exc}"
+        _, report, _ = self._piloted
+        seconds = (report.table_seconds(self._floor, c.rel_err, c.confidence,
+                                        self.normalised_contract)
+                   if self.table else report.predicted_seconds)
+        return seconds, f"particles: predicted {seconds:.3g} s"
+
+    def run(self, stop, remaining: float):
+        from pylea.pp.particles import scalar_run, table_run
+        from pylea.sample.run import Deadline
+
+        assert self._piloted is not None
+        program, report, run_sequence = self._piloted
+        c = self.contract
+        deadline = Deadline.after(None if math.isinf(remaining) else remaining)
+        if self.table:
+            return table_run(program, report, run_sequence, rel_err=c.rel_err,
+                             confidence=c.confidence, floor=self._floor,
+                             normalised_contract=self.normalised_contract,
+                             deadline=deadline, stop=stop)
+        assert self.values is not None
+        return scalar_run(program, report, run_sequence, self.values, rel_err=c.rel_err,
+                          confidence=c.confidence, floor=c.floor, deadline=deadline,
+                          forbidden=self.forbidden, affine=self.affine, stop=stop)
 
 
 def report_missed_target(result, contract: Contract, what: str, target_met: bool,
