@@ -359,11 +359,13 @@ def table_query(dpp, contract: Contract, compile_kwargs: dict, *,
     """
     if not _is_dpp(dpp):
         lane = _BatchedLane(dpp, contract, what, table=True) if normalised_contract else None
-        return _of_a_pp(dpp, contract, what, lambda eliminated: table_query(
+        result = _of_a_pp(dpp, contract, what, lambda eliminated: table_query(
             eliminated, contract, compile_kwargs, normalised_contract=normalised_contract,
             what=what, alternative=lane), _BatchedLane(dpp, contract, what, table=True),
             _ParticlesLane(dpp, contract, what, table=True,
                            normalised_contract=normalised_contract))
+        assert not isinstance(result, Estimate)
+        return result
     _refuse_batched(dpp, contract, what)
     if contract.method == "smc":
         from pylea.sample.query import certified_table
