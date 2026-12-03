@@ -495,3 +495,16 @@ def test_particles_refuse_a_map_of_a_term_estimated_by_sampling_naming_the_step(
 
     with pytest.raises(ValueError, match="nothing bounds a map of such a value"):
         prob(mapped, method="smc", seed=0)
+
+
+@pytest.mark.slow
+def test_intervals_of_particles_hold_at_the_stated_rate_over_seeds():
+    exact = float(prob(incomplete_records, method="exact"))
+    for pp, value in ((incomplete_records, exact), (wide, 0.25)):
+        held = 0
+        for seed in range(20):
+            estimate = certified_scalar(pp, np.array([0.0, 1.0]), rel_err=0.05,
+                                        confidence=0.95, floor=None, max_time=None,
+                                        seed=seed, what="coverage")
+            held += estimate.low <= value <= estimate.high
+        assert held >= 19, (pp.name(), held)
