@@ -1365,6 +1365,71 @@ def _below(rng: np.random.Generator, q: np.ndarray) -> np.ndarray:
 
 # -- queries --------------------------------------------------------------------------
 
+class ParticleParts:
+    """Particles in parts of ``2**index_bits`` independent samples, in the format of the
+    batched evaluation's parts (`pylea.pp.batched.Part`), so that its certificates
+    (`pylea.pp.certified`) and `pylea.syntax.distribution.distribution` serve the outputs
+    particles compute: a part's table holds at each particle its weight at the pattern of
+    its discrete outputs, and its outputs the continuous outputs' values at each particle.
+    The weights lie in ``[0, 1]`` on the scale of `ParticleProgram.log_scale`, which every
+    normalised answer cancels, so `log_mass_bound` is 0.  Particles compute every term
+    exactly, so `eta` is 0."""
+
+    engine = "smc"
+    label = "particles"
+    eta = 0.0
+    zero_total = False
+    inner_samples = 0
+    log_mass_bound = 0.0
+
+    def __init__(self, program: ParticleProgram, outputs: tuple[Kind, ...]) -> None:
+        from pylea.sample.cost_model import batch_size
+
+        self.program = program
+        self.index_bits = batch_size(program.unfolded_ops).bit_length() - 1
+        self._kinds = outputs
+
+    @property
+    def equal_weights(self) -> bool:
+        """Whether every particle's weight is 1: the program weighs none."""
+        return not self.program.conditions
+
+    def part(self, rng: np.random.Generator):
+        """One part of particles drawn from `rng`, as a `pylea.pp.batched.Part`."""
+        from pylea.pp.batched import Part
+
+        program = self.program
+        n = 1 << self.index_bits
+        keep = tuple(program.continuous_outputs) + tuple(
+            ~w for w in program.continuous_outputs)
+        *_, kept = program._execute(1, n, rng, resample=False, squares=False,
+                                    record_stages=False, keep=keep)
+        assert kept is not None
+        weights, pattern, planes = kept
+        table = np.zeros((1 << program.out_bits, n))
+        table[pattern, np.arange(n)] = weights
+        continuous = iter(program.continuous_outputs)
+        outputs: list = []
+        for kind in self._kinds:
+            if isinstance(kind, int):
+                outputs.append(None)
+                continue
+            w = next(continuous)
+            value, complement = np.asarray(planes[w]), planes.get(~w)
+            outputs.append(Real(value, None if complement is None else np.asarray(complement))
+                           if isinstance(kind, Scalar) else value)
+        return Part(table, 0.0, outputs, [], None)
+
+
+def parts(pp) -> ParticleParts:
+    """`pp`, a PP without inputs, prepared for particles in parts (`ParticleParts`)."""
+    program = prepared(pp)
+    main = pp.program().main
+    kinds = kinds_of(main)
+    outputs = tuple(kinds[w] for w in main.outputs)
+    return ParticleParts(program, outputs)
+
+
 _PREPARED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 

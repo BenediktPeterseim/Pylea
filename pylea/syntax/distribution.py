@@ -191,8 +191,9 @@ class Distribution:
 
     def __init__(self, band: _Band | None, *, bounds: tuple[float, float], confidence: float,
                  n_samples: int, elapsed: float, target_met: bool, trace: tuple[str, ...],
-                 mean, components: dict | None = None):
+                 mean, components: dict | None = None, engine: str = "batched"):
         self._band = band
+        self.engine = engine
         self._bounds = bounds
         self.confidence = confidence
         self.n_samples = n_samples
@@ -220,7 +221,7 @@ class Distribution:
 
     def _estimate(self, value: float, low: float, high: float) -> Estimate:
         return Estimate(value, low=low, high=high, confidence=self.confidence,
-                        engine="batched", n_samples=self.n_samples, elapsed=self.elapsed,
+                        engine=self.engine, n_samples=self.n_samples, elapsed=self.elapsed,
                         target_met=self.target_met, trace=self.trace)
 
     def cdf(self, t: float) -> Estimate:
@@ -269,18 +270,19 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
 
     Samples are drawn until the band's half width is at most `abs_err`, in ``(0, 0.5)``,
     or `max_time` seconds have passed, which leaves `target_met` False and warns, or
-    raises under `strict`, as for `pylea.syntax.prob.prob`.  `method` is ``"auto"`` or
-    ``"batched"``, the batched evaluation; ``"exact"`` and ``"smc"`` raise `ValueError`.
+    raises under `strict`, as for `pylea.syntax.prob.prob`.  `method` ``"batched"`` is the
+    batched evaluation, ``"smc"`` particles (`pylea.pp.particles`), and ``"auto"`` the
+    batched evaluation where it computes the PP and particles otherwise; ``"exact"``
+    raises `ValueError`.
     `seed` makes the answer reproducible where no deadline stops it; keyword arguments go
     to the compilation, as for a query.
 
     Raises `ValueError` for a program whose output is not one continuous variable, naming
     `pylea.syntax.pmf.probability_mass_function` for a discrete one, and
     `pylea.pp.fragment.BatchedEvaluationInfeasible` for a PP the batched evaluation does
-    not compute.
+    not compute under ``"batched"``.
     """
     from pylea.pp.batched import Real as PerSample
-    from pylea.pp.certified import prepared
     from pylea.syntax.continuous import _elements_of
     from pylea.syntax.method import at_values, query_target, report_missed_target, resolve
     from pylea.syntax.variable import Continuous
@@ -302,13 +304,13 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
         raise ValueError(f"abs_err must lie strictly between 0 and 0.5; got {abs_err!r}")
     contract = resolve(method, None, kwargs, confidence=confidence, max_time=max_time,
                        seed=seed, strict=strict, what="distribution")
-    if contract.method in ("exact", "smc"):
-        raise ValueError(f"distribution of a continuous output is computed by the batched "
-                         f"evaluation, method='batched' or 'auto'; got {contract.method!r}")
+    if contract.method == "exact":
+        raise ValueError("distribution of a continuous output is computed by sampling, "
+                         "method='batched', 'smc' or 'auto'; got 'exact'")
     fixed = at_values(f, values, "distribution")
     output = outputs[0]
     started = time.perf_counter()
-    batched = prepared(fixed)
+    batched = _source(fixed, contract.method)
     if batched.zero_total:
         raise ZeroDivisionError(f"distribution: {f.name()!r} has total probability 0, so the "
                                 "distribution of its output is undefined")
@@ -345,7 +347,7 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
             break
     elapsed = time.perf_counter() - started
     n = sum(v.size for v in bands[0].values)
-    trace = (f"batched evaluation: parts of {1 << batched.index_bits} samples, {n} "
+    trace = (f"{batched.label}: parts of {1 << batched.index_bits} samples, {n} "
              "samples",)
     if nested and stalled:
         trace += ("stopped: the intervals of the terms estimated by sampling limit the "
@@ -354,7 +356,7 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
     def made(band: _Band, bounds: tuple[float, float], mean) -> Distribution:
         return Distribution(band, bounds=bounds, confidence=contract.confidence,
                             n_samples=n, elapsed=elapsed, target_met=met, trace=trace,
-                            mean=mean)
+                            mean=mean, engine=batched.engine)
 
     def mean_of(pp):
         return lambda: _mean(pp, contract, kwargs)
@@ -375,10 +377,30 @@ def distribution(f, *values, abs_err: float = 0.01, confidence: float | None = N
                                    mean_of(component)))
         result = Distribution(None, bounds=(0.0, 1.0), confidence=contract.confidence,
                               n_samples=n, elapsed=elapsed, target_met=met, trace=trace,
-                              mean=None, components=dict(zip(elements, components)))
+                              mean=None, components=dict(zip(elements, components)),
+                              engine=batched.engine)
     report_missed_target(result, contract, "distribution", met,
                          f"a band of half width {max(b.half_width for b in bands):.3g}")
     return result
+
+
+def _source(pp, method: str):
+    """The parts a sampled answer about `pp`, a PP without inputs, reads: those of the
+    batched evaluation (`pylea.pp.certified.prepared`) under ``"batched"``, of particles
+    (`pylea.pp.particles.parts`) under ``"smc"``, and under ``"auto"`` the batched
+    evaluation's where it computes the PP and particles' otherwise."""
+    from pylea.pp.certified import prepared
+    from pylea.pp.fragment import BatchedEvaluationInfeasible
+    from pylea.pp.particles import parts
+
+    if method == "smc":
+        return parts(pp)
+    if method == "batched":
+        return prepared(pp)
+    try:
+        return prepared(pp)
+    except BatchedEvaluationInfeasible:
+        return parts(pp)
 
 
 def _nested_columns(bands: list, y, part, weights: np.ndarray, batched, elements) -> None:
@@ -412,17 +434,14 @@ def _nested_columns(bands: list, y, part, weights: np.ndarray, batched, elements
 def _mean(pp, contract, kwargs) -> Estimate:
     """The mean of the real output of `pp`, a PP without inputs, under `contract`: exact
     where `pylea.pp.mean` computes it, which ``"exact"`` requires, otherwise by
-    `pylea.pp.certified.batched_mean`."""
+    `pylea.pp.certified.batched_mean`, from the parts `_source` gives."""
     from pylea.compile.lower import ExactInferenceInfeasible
     from pylea.pp.certified import batched_mean
     from pylea.pp.mean import exact_mean
     from pylea.syntax.method import report_missed_target
 
     started = time.perf_counter()
-    if contract.method == "smc":
-        raise ValueError("expectation: method='smc' does not compute the mean of a "
-                         "continuous output; use method='batched' or 'auto'")
-    if contract.method != "batched":
+    if contract.method not in ("batched", "smc"):
         try:
             value = exact_mean(pp.program(), pp._describe,
                                lambda program, bits: _exact_distribution(
@@ -443,7 +462,7 @@ def _mean(pp, contract, kwargs) -> Estimate:
         0.0, contract.max_time - (time.perf_counter() - started))
     result = batched_mean(pp, rel_err=contract.rel_err, confidence=contract.confidence,
                           floor=contract.floor, max_time=remaining, seed=contract.seed,
-                          what="expectation")
+                          what="expectation", source=_source(pp, contract.method))
     report_missed_target(result, contract, "expectation", result.target_met,
                          f"{float(result):.4g} in [{result.low:.4g}, {result.high:.4g}]")
     return result

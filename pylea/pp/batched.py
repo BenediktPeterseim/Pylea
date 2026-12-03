@@ -144,8 +144,11 @@ class Batched:
     sampled too.
 
     Raises `pylea.pp.fragment.BatchedEvaluationInfeasible` for a PP outside the parameter
-    fragment.
+    fragment.  `engine` and `label` name the engine in answers and their traces.
     """
+
+    engine = "batched"
+    label = "batched evaluation"
 
     def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
                  index_bits: int, sampled: Sequence[int] = (), kappa: int | None = None):

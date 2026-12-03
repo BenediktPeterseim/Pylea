@@ -190,15 +190,18 @@ class _Bracket:
 
 def _certified_mean(pp: PP, numerator, *, rel_err: float, confidence: float,
                     floor: float | None, max_time: float | None, seed: int | None, what: str,
-                    affine: tuple[float, float], forbidden, stop=None) -> Estimate:
+                    affine: tuple[float, float], forbidden, stop=None,
+                    source=None) -> Estimate:
     """The certified quotient of the means of ``numerator(part, masses, end)`` and of the
     total mass over the samples, mapped by `affine` as ``a x + b``: parts are drawn until
     the interval meets `rel_err` on the returned scale or lies below `floor` on the sampled
     one, or `max_time` seconds have passed, or `stop()` is true, as when the exact engine
     answered first.  `end` is ``"point"``, or where a term is nested ``"low"`` or
-    ``"high"`` for the masses at the ends (`_bracketed_mean`)."""
+    ``"high"`` for the masses at the ends (`_bracketed_mean`).  The parts come from
+    `source`, by default the batched evaluation of `pp` (`prepared`), or particles in parts
+    (`pylea.pp.particles.ParticleParts`)."""
     started = time.perf_counter()
-    batched = prepared(pp)
+    batched = prepared(pp) if source is None else source
     _refuse_zero_total(batched, pp, what)
     if batched.eta > 0:
         return _bracketed_mean(batched, numerator, rel_err=rel_err, confidence=confidence,
@@ -228,9 +231,9 @@ def _certified_mean(pp: PP, numerator, *, rel_err: float, confidence: float,
         stream.mean / total.mean if total.mean > 0 else (low + high) / 2)
     point = min(max(point, low), high)
     return Estimate(a * point + b, low=a * low + b, high=a * high + b,
-                    confidence=confidence, engine="batched", n_samples=stream.n,
+                    confidence=confidence, engine=batched.engine, n_samples=stream.n,
                     elapsed=time.perf_counter() - started, target_met=met,
-                    trace=(f"batched evaluation: parts of {1 << batched.index_bits} "
+                    trace=(f"{batched.label}: parts of {1 << batched.index_bits} "
                            f"samples, {stream.n} samples",))
 
 
@@ -375,12 +378,13 @@ def batched_scalar(pp: PP, values: np.ndarray, *, rel_err: float, confidence: fl
 
 
 def batched_mean(pp: PP, *, rel_err: float, confidence: float, floor: float | None,
-                 max_time: float | None, seed: int | None, what: str) -> Estimate:
+                 max_time: float | None, seed: int | None, what: str,
+                 source=None) -> Estimate:
     """The certified mean of the real output of `pp`, a PP without inputs, whose range
     ``[low, high]`` is bounded: the mean of the output rescaled to ``[0, 1]``, certified
     as `batched_scalar` certifies a mean, and mapped back; `floor` is read on the output's
-    scale.  Raises `ValueError` for an unbounded range, whose mean no number of samples
-    bounds."""
+    scale; the parts come from `source`, as `_certified_mean` takes it.  Raises
+    `ValueError` for an unbounded range, whose mean no number of samples bounds."""
     from pylea.syntax.continuous import Real
 
     (output,) = pp.output_variables()
@@ -408,7 +412,7 @@ def batched_mean(pp: PP, *, rel_err: float, confidence: float, floor: float | No
     return _certified_mean(pp, numerator, rel_err=rel_err, confidence=confidence,
                            floor=None if floor is None else (floor - low) / span,
                            max_time=max_time, seed=seed, what=what, affine=(span, low),
-                           forbidden=None)
+                           forbidden=None, source=source)
 
 
 def batched_table(pp: PP, *, rel_err: float, confidence: float, floor: float | None,

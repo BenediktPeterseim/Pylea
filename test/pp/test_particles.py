@@ -7,8 +7,9 @@ import numpy as np
 import pytest
 from scipy.stats import beta, norm
 
-from pylea import (DPP, PP, Bool, Enum, Phi, Probabilities, Probability, Rate, Real, exp,
-                   flip, log, maximum, minimum, observe, prob, probability_mass_function)
+from pylea import (DPP, PP, Bool, Enum, Phi, Probabilities, Probability, Rate, Real,
+                   distribution, exp, expectation, flip, log, maximum, minimum, observe,
+                   prob, probability_mass_function)
 from pylea.pp.particles import (Observed, ParticleProgram, _below, _bernoulli,
                                 certified_scalar, unfolded)
 from pylea.sample.run import Deadline, run_iid, run_sweeps
@@ -435,3 +436,34 @@ def term_observing() -> Bool:
 def test_a_term_is_computed_exactly_at_each_particle(pp, exact, rule_two):
     assert "TermAt" in unfolded(pp.program(), pp._describe, rule_two).named()
     _holds(pp, [0, 1], exact, rule_two=rule_two)
+
+
+@PP
+def wide_value() -> Probability:
+    n = Twelve.uniform_bits()
+    u = Probability.beta(1, 1)
+    return u.map(lambda x, k: x * k / 4095, n, data_type=Probability)
+
+
+def test_the_distribution_and_mean_of_an_output_only_particles_compute():
+    # P(U K / 4095 <= t) is the mean over K of min(1, 4095 t / K), 1 at K = 0.
+    k = np.arange(1, 4096)
+    exact = (1 + np.minimum(1.0, 4095 * 0.25 / k).sum()) / 4096
+    d = distribution(wide_value, abs_err=0.01, seed=0)
+    estimate = d.cdf(0.25)
+    assert d.engine == "smc" and estimate.low <= exact <= estimate.high
+    mean = expectation(wide_value, rel_err=0.02, seed=0)
+    assert mean.engine == "smc" and mean.low <= 0.25 <= mean.high
+
+
+@PP
+def posterior_theta() -> Probability:
+    theta = Probability.beta(2, 8)
+    observe(flip(theta))
+    return theta
+
+
+def test_smc_gives_the_distribution_of_a_pp_the_batched_evaluation_computes_too():
+    d = distribution(posterior_theta, abs_err=0.01, seed=0, method="smc")
+    estimate = d.cdf(0.3)
+    assert d.engine == "smc" and estimate.low <= float(beta.cdf(0.3, 3, 8)) <= estimate.high
