@@ -11,7 +11,7 @@ from pylea import (DPP, PP, Bool, Enum, Phi, Probabilities, Probability, Rate, R
                    flip, log, maximum, minimum, observe, prob, probability_mass_function)
 from pylea.pp.particles import (Observed, ParticleProgram, _below, _bernoulli,
                                 certified_scalar, unfolded)
-from pylea.sample.run import run_sweeps
+from pylea.sample.run import Deadline, run_iid, run_sweeps
 from pylea.syntax.integer import UInt
 
 
@@ -33,10 +33,18 @@ def _particles(pp, values, rel_err: float = 0.02, seed: int = 0):
                             what="test")
 
 
-def _holds(pp, values, exact: float, rel_err: float = 0.02) -> None:
-    estimate = _particles(pp, values, rel_err)
-    assert estimate.target_met
-    assert estimate.low <= exact <= estimate.high, (estimate.low, exact, estimate.high)
+def _holds(pp, values, exact: float, rel_err: float = 0.02, rule_two: bool = True) -> None:
+    if rule_two:
+        estimate = _particles(pp, values, rel_err)
+        low, high, met = estimate.low, estimate.high, estimate.target_met
+    else:
+        outcome = run_iid(ParticleProgram(pp.program(), pp._describe, rule_two=False),
+                          np.asarray(values, dtype=float), rel_err=rel_err,
+                          confidence=0.999, batch=1 << 16,
+                          seed_sequence=np.random.SeedSequence(0), deadline=Deadline.after(60))
+        low, high, met = outcome.low, outcome.high, outcome.target_met
+    assert met
+    assert low <= exact <= high, (low, exact, high)
 
 
 @PP
@@ -116,17 +124,18 @@ def after_records() -> Party:
     return answer("a", t)[1]
 
 
+@pytest.mark.parametrize("rule_two", [True, False])
 @pytest.mark.parametrize("pp, values, element, rel_err", [
     (shared, [0, 1], None, 0.02), (survives, [0, 1], None, 0.02),
     (from_table, [0, 1], None, 0.02), (calls_dpps, [0, 1], None, 0.02),
     (voted, [0, 1, 0, 0], "lab", 0.02), (after_records, [0, 1, 0, 0], "lab", 0.05)])
 def test_particles_hold_the_exact_value_of_a_pp_elimination_computes(pp, values, element,
-                                                                    rel_err):
+                                                                    rel_err, rule_two):
     if element is None:
         exact = float(prob(pp, method="exact"))
     else:
         exact = probability_mass_function(pp, method="exact")[element]
-    _holds(pp, values, exact, rel_err)
+    _holds(pp, values, exact, rel_err, rule_two)
 
 
 @PP
@@ -210,7 +219,8 @@ def test_particles_with_resampling_hold_the_exact_value():
 
 
 def test_an_observed_coin_flip_weighs_the_particles_and_draws_nothing():
-    flat = unfolded(posterior_below_half.program(), posterior_below_half._describe)
+    flat = unfolded(posterior_below_half.program(), posterior_below_half._describe,
+                    rule_two=False)
     assert flat.named() == ["Draw", "Observed", "Constant", "Compare"]
     (observed,) = [o.callee for o in flat.operations if isinstance(o.callee, Observed)]
     assert observed.pattern == 1
@@ -224,7 +234,8 @@ def two_calls() -> Bool:
 
 
 def test_each_call_of_a_pp_draws_its_own_parameter():
-    assert unfolded(two_calls.program(), two_calls._describe).named().count("Draw") == 2
+    named = unfolded(two_calls.program(), two_calls._describe).named()
+    assert named.count("Updated") == 2
     _holds(two_calls, [0, 1], 0.04)
 
 
@@ -286,3 +297,70 @@ def test_smc_and_auto_answer_a_pp_only_particles_compute_through_prob():
 def test_auto_takes_the_batched_evaluation_where_it_is_predicted_fast():
     p = prob(posterior_below_half, rel_err=0.02, seed=0)
     assert p.engine == "batched" and p.low <= float(beta.cdf(0.5, 3, 8)) <= p.high
+
+
+def test_rule_two_absorbs_the_titanic_records_under_a_choice_between_structures():
+    from test.pp.test_choices import RECORDS, Parents, _closed_form, _tables, survival
+
+    @PP
+    def predictive() -> Bool:
+        s = Parents.uniform()
+        t = _tables()
+        RECORDS(s, t)
+        return survival("3rd", "Female", "Adult", s, t)
+
+    flat = unfolded(predictive.program(), predictive._describe)
+    assert flat.rule_two and flat.named()[0] == "JointChoices" and "OBSERVE" not in flat.named()
+    posterior, under = _closed_form()
+    _holds(predictive, [0, 1], float(np.dot(posterior, under)))
+
+
+@PP
+def chosen_coin(chooser: Bool, first: Probability, second: Probability) -> Bool:
+    heads = chooser.match({True: flip(first), False: flip(second)})
+    return heads
+
+
+def test_rule_two_holds_updates_that_depend_on_a_choosing_variable():
+    @PP
+    def twice() -> Bool:
+        chooser = flip(0.3)
+        first, second = Probability.beta(2, 3), Probability.beta(1, 1)
+        chosen_coin.given({"heads": [True, True, False, True, True]})(chooser, first, second)
+        return flip(first) & flip(first)
+
+    _holds(twice, [0, 1], float(prob(twice, method="exact")))
+
+
+@PP
+def coin_of(theta: Probability) -> Bool:
+    heads = flip(theta)
+    return heads
+
+
+def test_rule_two_holds_observations_a_caller_makes_of_its_calls():
+    @PP
+    def observed_calls() -> Bool:
+        theta = Probability.beta(2, 3)
+        observe(coin_of(theta))
+        observe(~coin_of(theta))
+        return coin_of(theta) & (theta > 0.5)
+
+    flat = unfolded(observed_calls.program(), observed_calls._describe)
+    assert flat.rule_two and "OBSERVE" not in flat.named()
+    # theta ~ Beta(3, 4): P(heads and theta > 0.5) = E[theta 1{theta > 0.5}].
+    exact = 3 / 7 * float(beta.sf(0.5, 4, 4))
+    for rule_two in (True, False):
+        _holds(observed_calls, [0, 1], exact, rule_two=rule_two)
+
+
+def test_a_pp_the_analysis_refuses_runs_as_written():
+    @PP
+    def many() -> Bool:
+        a, b = Probability.beta(1, 1), Probability.beta(1, 1)
+        for _ in range(21):
+            c = flip(0.5)
+            observe(c.match({True: flip(a), False: flip(b)}))
+        return flip(a)
+
+    assert not unfolded(many.program(), many._describe).rule_two

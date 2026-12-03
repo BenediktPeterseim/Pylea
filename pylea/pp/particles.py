@@ -51,15 +51,20 @@ relative precision in its rare outcome.
     ...     theta = Probability.beta(2, 8)
     ...     observe(flip(theta))
     ...     return theta <= 0.5
-    >>> program = ParticleProgram(checked.program(), checked._describe)
-    >>> program.binary_weights, program.conditions
+    >>> as_written = ParticleProgram(checked.program(), checked._describe, rule_two=False)
+    >>> as_written.binary_weights, as_written.conditions
     (False, True)
-    >>> batch = program.run(1 << 14, np.random.default_rng(0))
+    >>> batch = as_written.run(1 << 14, np.random.default_rng(0))
     >>> bool(abs(batch.counts[1] / batch.total - 0.9453) < 0.01)
     True
 
-The observation weighs each particle by its draw of `theta`; the share of the weight on
-``theta <= 0.5`` estimates ``P(theta <= 0.5)`` under ``Beta(3, 8)``, 0.9453.
+As written, the observation weighs each particle by its draw of `theta`; the share of the
+weight on ``theta <= 0.5`` estimates ``P(theta <= 0.5)`` under ``Beta(3, 8)``, 0.9453.
+With rule 2 the observation is gone, `theta` drawn from ``Beta(3, 8)`` itself:
+
+    >>> program = ParticleProgram(checked.program(), checked._describe)
+    >>> program.binary_weights, program.conditions
+    (True, False)
 """
 from __future__ import annotations
 
@@ -70,6 +75,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -85,10 +91,14 @@ from pylea.sample.cost_model import UNFOLDED_OPS_CAP
 from pylea.sample.sweep import (_AND, _COLUMN, _CONST, _FLIP, _FREE, _NOT, _OR, _UNIFORM,
                                 SweepProgram, _bit_planes, _pack)
 
+if TYPE_CHECKING:
+    from pylea.pp.batched import _Choices
+    from pylea.pp.eliminate import _Eliminator, _Instance
+
 # The step kinds of continuous operations, beside those of `pylea.sample.sweep` and
 # `pylea.sample.packed`.
 (_DRAW, _NUMBER, _APPLY, _COMPONENT, _ROW, _COMPARE, _MAP, _SELECT, _FLIP_OF,
- _CATEGORICAL_OF, _WEIGH_FLIP, _WEIGH_CATEGORICAL) = range(16, 28)
+ _CATEGORICAL_OF, _WEIGH_FLIP, _WEIGH_CATEGORICAL, _UPDATED, _JOINT) = range(16, 30)
 
 # The integers a coin flip of a probability per particle draws: ``2**53`` values, the
 # precision of a float.
@@ -110,19 +120,43 @@ class Operation:
     """The continuous operation a `DATA` primitive of an unfolded PP stands for: `callee`,
     the kind of each wire it reads and writes, in order, and what a message calls it."""
 
-    callee: Continuous | Observed
+    callee: Continuous | Observed | Updated | JointChoices
     takes: tuple[Kind, ...]
     gives: tuple[Kind, ...]
     where: str
 
 
+@dataclass(frozen=True, slots=True)
+class Updated:
+    """A draw from `prior` whose parameters `params` rule 2 has updated
+    (`pylea.pp.eliminate.Param`), reading the bits of the choosing variables `choices`
+    where its updates depend on them."""
+
+    prior: object
+    params: tuple
+    choices: tuple
+
+
+@dataclass(frozen=True, slots=True)
+class JointChoices:
+    """The choosing variables whose values rule 2 updated parameters for, drawn together
+    from their exact posterior, ``probabilities`` over the patterns of their `bits` bits,
+    as the batched evaluation draws them (`pylea.pp.batched._Choices`)."""
+
+    probabilities: tuple[float, ...]
+    bits: int
+
+
 @dataclass(frozen=True)
 class Unfolded:
     """A PP without inputs with every call spliced in, as a DPP body whose `DATA` primitive
-    of slot `s` stands for ``operations[s]``; its outputs are those of the main body."""
+    of slot `s` stands for ``operations[s]``; its outputs are those of the main body.
+    `rule_two` says whether the calls are those of elimination's analysis, rule 2 applied.
+    """
 
     body: Body
     operations: tuple[Operation, ...]
+    rule_two: bool = False
 
     def named(self) -> list[str]:
         """The name of each step: its operation's, or its primitive's tag."""
@@ -142,10 +176,18 @@ class Unfolded:
         return kinds
 
 
-def unfolded(program: PPProgram, describe: Callable[[int, int], str]) -> Unfolded:
+def unfolded(program: PPProgram, describe: Callable[[int, int], str],
+             rule_two: bool = True) -> Unfolded:
     """`program`, a PP without inputs, with every call spliced in, scheduled, and its
     observed steps made weights, as the module docstring says; `describe` says what a
-    message calls the step at a body and an op position.
+    message calls the step at a body and an op position.  With `rule_two`, where
+    elimination's analysis accepts the PP (`pylea.pp.eliminate`, every parameter sampled
+    and every selection a value its rules do not see through), the calls are those it
+    analysed: the steps rule 2 absorbed left out, each other reader of an observed value
+    reading the value, each parameter drawn from its prior as rule 2 updated it, and the
+    choosing variables whose values the updates depend on drawn together from their exact
+    posterior, as in the batched evaluation; the constants of the updates cancel in every
+    answer, which is normalised.  Otherwise the calls are those of the PP as written.
 
         >>> from pylea import PP, Bool, Probability, flip, observe
         >>> @PP
@@ -156,50 +198,106 @@ def unfolded(program: PPProgram, describe: Callable[[int, int], str]) -> Unfolde
         ...     first = coin()
         ...     observe(coin())
         ...     return first
-        >>> unfolded(both.program(), both._describe).named()
+        >>> unfolded(both.program(), both._describe, rule_two=False).named()
         ['Draw', 'Observed', 'Draw', 'Flip']
+        >>> unfolded(both.program(), both._describe).named()
+        ['Updated', 'Flip']
 
-    Each call draws its own parameter, and the observed coin flip of the second call is a
-    weight.  Raises `ValueError` for a main body with inputs, which a query fixes first,
-    and for a program of more than `pylea.sample.cost_model.UNFOLDED_OPS_CAP` steps.
+    Each call draws its own parameter.  As written, the observed coin flip of the second
+    call is a weight; with rule 2 its parameter, which nothing else reads, is gone with it.
+    Raises `ValueError` for a main body with inputs, which a query fixes first, and for a
+    program of more than `pylea.sample.cost_model.UNFOLDED_OPS_CAP` steps.
     """
-    from pylea.sample.schedule import schedule
+    from pylea.pp.fragment import BatchedEvaluationInfeasible
+    from pylea.pp.selections import with_calls
 
     if program.main.inputs:
         raise ValueError("particles run a PP without inputs; a query fixes them first")
+    program, describe = with_calls(program, describe)
+    if rule_two:
+        analysis = _analysed(program, describe)
+        if analysis is not None:
+            try:
+                return _spliced(program, describe, analysis)
+            except (ValueError, BatchedEvaluationInfeasible):
+                pass
+    return _spliced(program, describe, None)
+
+
+def _spliced(program: PPProgram, describe: Callable[[int, int], str],
+             analysis: _Analysis | None) -> Unfolded:
+    """`unfolded` of `program`, as written or from `analysis`."""
+    from pylea.sample.schedule import schedule
+
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(limit, 20 * len(program.bodies) + 1000))
     try:
-        unfolder = _Unfolder(program, describe)
+        unfolder = _Unfolder(program, describe, analysis)
         size = unfolder.size(program.root)
         if size > UNFOLDED_OPS_CAP:
             raise ValueError(
                 f"particles would run {size} steps per sample of this PP, more than the "
                 f"sampling engine accepts ({UNFOLDED_OPS_CAP})")
-        outputs = unfolder.body(program.root, [], "the main function")
+        outputs = unfolder.main()
     finally:
         sys.setrecursionlimit(limit)
     body = schedule(unfolder.b.finish((), outputs), propagate=True)
-    return _with_observed_steps(body, unfolder.operations)
+    flat = _with_observed_steps(body, unfolder.operations)
+    return Unfolded(flat.body, flat.operations, analysis is not None)
+
+
+@dataclass(frozen=True)
+class _Analysis:
+    """Elimination's analysis of a PP for particles: the eliminator, the analysis of the
+    main body, and the choosing variables drawn from their posterior."""
+
+    eliminator: _Eliminator
+    top: _Instance
+    choices: _Choices
+
+
+def _analysed(program: PPProgram, describe: Callable[[int, int], str]) -> _Analysis | None:
+    """Elimination's analysis of `program` with every parameter sampled and every
+    selection a value its rules do not see through, rule 2 decided; `None` where it refuses
+    the PP."""
+    from pylea.pp.batched import _Choices
+    from pylea.pp.eliminate import _Eliminator
+    from pylea.pp.fragment import BatchedEvaluationInfeasible
+
+    try:
+        eliminator = _Eliminator(program, describe, sampling=True, selections=True)
+        top, outputs = eliminator.analyse(program.root, [])
+        eliminator.decide(top)
+        eliminator._sample(eliminator.params)
+        eliminator.classify(top, outputs)
+        choices = _Choices(eliminator, top)
+    except (ValueError, BatchedEvaluationInfeasible):
+        return None
+    return _Analysis(eliminator, top, choices)
 
 
 class _Unfolder:
     """The splicing of one program into one DPP body: the body and the operations written
     so far, the constant each wire holds where it holds one, and the exact table of each
-    DPP body that has one."""
+    DPP body that has one; with `analysis`, the calls are its instances."""
 
-    def __init__(self, program: PPProgram, describe: Callable[[int, int], str]) -> None:
+    def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
+                 analysis: _Analysis | None = None) -> None:
         self.program = program
         self.describe = describe
+        self.analysis = analysis
         self.b = BodyBuilder(())
         self.operations: list[Operation] = []
         self.known: dict[int, object] = {}
         self.tables = _dpp_tables(program)
+        self.choice_wire: dict = {}
         self._sizes: dict[int, int] = {}
 
-    def emit(self, callee: Prim | Continuous, args, where: str) -> list[int]:
+    def emit(self, callee, args, where: str, takes: tuple[Kind, ...] | None = None,
+             gives: tuple[Kind, ...] | None = None) -> list[int]:
         """The result wires of ``callee(args)``, now written: a primitive as itself, a
-        continuous operation as the `DATA` primitive of a slot of its own."""
+        continuous operation as the `DATA` primitive of a slot of its own, reading and
+        writing wires of the kinds `takes` and `gives` where its signature does not say."""
         if isinstance(callee, Prim):
             outs = list(self.b.emit(callee, tuple(args)))
             if callee.tag is Tag.CONST:
@@ -207,7 +305,8 @@ class _Unfolder:
                 self.known.update((w, (value >> (n - 1 - i)) & 1)
                                   for i, w in enumerate(outs))
             return outs
-        takes, gives = signature(callee, self.program.bodies)
+        if takes is None or gives is None:
+            takes, gives = signature(callee, self.program.bodies)
         slot = len(self.operations)
         self.operations.append(Operation(callee, takes, gives, where))
         outs = list(self.b.emit(Prim.data_table(slot, len(takes), len(gives), True),
@@ -226,7 +325,7 @@ class _Unfolder:
             total = 1 if index in self.tables else sum(
                 1 if isinstance(op.callee, Prim) else self.size(op.callee) for op in body.ops)
         else:
-            total = 0
+            total = 2 * len(body.outputs) + 2
             for op in body.ops:
                 callee = op.callee
                 if isinstance(callee, int):
@@ -242,36 +341,112 @@ class _Unfolder:
         self._sizes[index] = total
         return total
 
-    def body(self, index: int, inputs: list[int], where: str) -> list[int]:
+    def main(self) -> list[int]:
+        """The output wires of the main body, its steps now written, after the choosing
+        variables drawn from their posterior."""
+        analysis = self.analysis
+        if analysis is None:
+            return self.body(self.program.root, [], "the main function")
+        choices = analysis.choices
+        if choices.bits:
+            n = len(choices.bits)
+            outs = self.emit(JointChoices(tuple(float(x) for x in choices._probabilities), n),
+                             (), "the choosing variables", (), (1,) * n)
+            self.choice_wire = dict(zip(choices.bits, outs))
+        return self.body(self.program.root, [], "the main function", analysis.top)
+
+    def body(self, index: int, inputs: list[int], where: str, instance=None) -> list[int]:
         """The output wires of a call of body `index` with the input wires `inputs`, its
-        steps now written; `where` is what a message calls the call."""
+        steps now written; `where` is what a message calls the call.  With `instance`, the
+        call's analysis, as `pylea.pp.eliminate._Lowering.lower` lowers it: only the outputs
+        the caller reads are returned, the others observed here or not read."""
+        from pylea.pp.eliminate import _observed_here
+        from pylea.pp.partial import READ
+
         body = self.program.bodies[index]
         if isinstance(body, Body):
             return self.dpp(index, inputs, where)
+        kinds = kinds_of(body)
         wire: dict[int, int] = dict(zip(body.inputs, inputs))
-        calls, unread = _calls_of_terms(self.program, body)
+        read = self._reader(kinds, wire, instance)
         for j, op in enumerate(body.ops):
+            if instance is not None and j in instance.removed:
+                continue
             here = self.describe(index, j)
             callee = op.callee
-            if isinstance(callee, Flip) and op.args[0] in calls:
-                term, term_args = calls[op.args[0]]
-                outs = self.body(term.body, [wire[w] for w in term_args], here)
-                wire.update(zip(op.outs, outs))
-                continue
-            args = [wire[w] for w in op.args]
-            if isinstance(callee, int):
-                outs = self.body(callee, args, here)
-            elif isinstance(callee, Given):
-                self.given(callee, args, here)
-                outs = []
-            elif isinstance(callee, Term):
-                if op.outs[0] in unread:
+            args = [read(j, w) for w in op.args]
+            if instance is not None and j in instance.sampled_choices:
+                outs = [self.choice_wire[instance.choice_of[w]] for w in op.outs]
+            elif isinstance(callee, int):
+                inner = instance.calls.get(j) if instance is not None else None
+                returned = iter(self.body(callee, args, here, inner))
+                if inner is None:
+                    outs = list(returned)
+                else:
+                    for w, context in zip(op.outs, inner.contexts):
+                        if not isinstance(kinds[w], int) or context is READ:
+                            wire[w] = next(returned)
                     continue
-                outs = self.term(callee, args, here)
+            elif isinstance(callee, Given):
+                self.given(callee, args, here,
+                           instance.given.get(j) if instance is not None else None)
+                continue
+            elif instance is not None and j in instance.constants:
+                pattern, n = instance.constants[j]
+                outs = self.emit(Prim.const(pattern, n), (), here)
+            elif instance is not None and isinstance(callee, Draw):
+                params = instance.draws[j]
+                choices = tuple(dict.fromkeys(c for p in params for c in p.choices))
+                outs = self.emit(Updated(callee.prior, params, choices),
+                                 [self.choice_wire[c] for c in choices], here,
+                                 (1,) * len(choices), signature(callee, ())[1])
+            elif isinstance(callee, Term):
+                outs = self.term(callee, args, here, instance, op.outs[0])
             else:
                 outs = self.emit(callee, args, here)
             wire.update(zip(op.outs, outs))
-        return [wire[w] for w in body.outputs]
+        if instance is None:
+            return [wire[w] for w in body.outputs]
+        if instance.zero:
+            (one,) = self.emit(Prim.const(1, 1), (), where)
+            self.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,), where)
+        for w, context in zip(body.outputs, instance.contexts):
+            if isinstance(kinds[w], int) and _observed_here(instance, body, w):
+                row = np.zeros((1, 2))
+                row[0, context] = 1.0
+                self.emit(Prim.from_matrix(row), (wire[w] if w in wire else read(None, w),),
+                          where)
+        return [read(None, w) for w, context in zip(body.outputs, instance.contexts)
+                if not isinstance(kinds[w], int) or context is READ]
+
+    def _reader(self, kinds, wire: dict[int, int], instance):
+        """The wire a step reads for each of its arguments: as written, the wire itself;
+        with `instance`, as `pylea.pp.eliminate._Lowering.lower` reads a discrete one: the
+        value a cone pins it to, outside that cone or where rule 2 removed the step
+        computing it; the wire itself; or a constant, for a wire no live step computes,
+        which the step does not depend on."""
+        if instance is None:
+            return lambda j, w: wire[w]
+        found = instance.facts
+        constants: dict[int, int] = {}
+
+        def constant(bit: int) -> int:
+            if bit not in constants:
+                (constants[bit],) = self.emit(Prim.const(bit, 1), (), "a constant")
+            return constants[bit]
+
+        def read(j: int | None, w: int) -> int:
+            if not isinstance(kinds[w], int):
+                return wire[w]
+            pin = found.pins.get(w)
+            if pin is not None and (w not in wire or j is None
+                                    or j not in found.cones[pin[1]].ops):
+                return constant(pin[0])
+            if w in wire:
+                return wire[w]
+            bit = found.seen(j, w) if j is not None else found.bits.get(w)
+            return constant(bit if bit is not None else 0)
+        return read
 
     def dpp(self, index: int, inputs: list[int], where: str) -> list[int]:
         """The output wires of a call of the DPP body `index`: its exact table, or its
@@ -289,12 +464,21 @@ class _Unfolder:
             wire.update(zip(op.outs, outs))
         return [wire[w] for w in body.outputs]
 
-    def given(self, given: Given, args: list[int], where: str) -> None:
+    def given(self, given: Given, args: list[int], where: str, records=None) -> None:
         """Nothing, having written each record of `given` as a call per occurrence, with
-        constants for the inputs the record gives and the observations of its outputs."""
+        constants for the inputs the record gives and the observations of its outputs;
+        with `records`, the analysis of each distinct record's call and its count, as
+        `pylea.pp.eliminate._Lowering._lower_given` lowers them: a record whose call keeps
+        no step is left out, rule 2 having absorbed it."""
         target = self.program.bodies[given.body]
         kinds = kinds_of(target)
-        for (inputs, observed), count in zip(given.records, given.counts):
+        for k, ((inputs, observed), count) in enumerate(zip(given.records, given.counts)):
+            inner = records[k][0] if records is not None else None
+            if inner is not None and len(inner.removed) == len(target.ops):
+                if inner.zero:
+                    (one,) = self.emit(Prim.const(1, 1), (), where)
+                    self.emit(Prim.from_matrix(np.array([[0.0, 0.0]])), (one,), where)
+                continue
             for _ in range(count):
                 free = iter(args)
                 values: list[int] = []
@@ -305,6 +489,9 @@ class _Unfolder:
                         values.extend(self.emit(Prim.const(int(v), 1), (), where))
                     else:
                         values.extend(self.emit(Constant(float(v)), (), where))
+                if inner is not None:
+                    self.body(given.body, values, where, inner)
+                    continue
                 outs = self.body(given.body, values, where)
                 for out, bit in zip(outs, observed):
                     if bit is not None:
@@ -312,11 +499,22 @@ class _Unfolder:
                         row[0, bit] = 1.0
                         self.emit(Prim.from_matrix(row), (out,), where)
 
-    def term(self, term: Term, args: list[int], where: str) -> list[int]:
-        """The wire of the value of `term` at the constants `args`, computed exactly; where
-        its program has total probability 0 there, a step of weight 0 too."""
+    def term(self, term: Term, args: list[int], where: str, instance=None,
+             out: int | None = None) -> list[int]:
+        """The wire of the value of `term` at the constants `args`, computed exactly, or
+        with `instance` its value as the analysis computed it; where its program has total
+        probability 0 there, a step of weight 0 too, which with `instance` the instance's
+        `zero` makes."""
+        from pylea.pp.eliminate import _raw
         from pylea.pp.terms import exact_value
 
+        if instance is not None:
+            value = instance.values.get(out)
+            raw = _raw(value) if value is not None else None
+            if raw is None:
+                raise ValueError(f"{where}: particles compute a term only at constant "
+                                 "arguments")
+            return self.emit(Constant(raw), (), where)
         if any(a not in self.known for a in args):
             raise ValueError(f"{where}: particles compute a term only at constant arguments")
         raws = [_raw_constant(self.known[a]) for a in args]
@@ -335,28 +533,6 @@ def _raw_constant(value):
     if isinstance(value, tuple):
         return value
     return int(value) if isinstance(value, int) else float(value)  # type: ignore[arg-type]
-
-
-def _calls_of_terms(program: PPProgram, body: PPBody
-                    ) -> tuple[dict[int, tuple[Term, tuple[int, ...]]], set[int]]:
-    """For each result of a `prob` term of `body` whose program observes nothing and that
-    a coin flip reads, the term and its arguments: each such coin flip is a call of the
-    program.  And the results of those terms that nothing else reads."""
-    from pylea.pp.selections import _a_call
-
-    readers: dict[int, list] = {}
-    for op in body.ops:
-        for w in op.args:
-            readers.setdefault(w, []).append(op.callee)
-    calls: dict[int, tuple[Term, tuple[int, ...]]] = {}
-    for op in body.ops:
-        callee = op.callee
-        if isinstance(callee, Term) and _a_call(program, callee) and any(
-                isinstance(r, Flip) for r in readers.get(op.outs[0], [])):
-            calls[op.outs[0]] = (callee, op.args)
-    unread = {w for w in calls if w not in body.outputs
-              and all(isinstance(r, Flip) for r in readers[w])}
-    return calls, unread
 
 
 def _dpp_tables(program: PPProgram) -> dict[int, Prim]:
@@ -474,13 +650,16 @@ class ParticleProgram(SweepProgram):
     operations they stand for.  `describe` says what a message calls the step at a body
     and an op position of `program`.  `out_bits` counts the discrete outputs, which `run`
     and `run_blocks` count; `continuous_outputs` are the wires of the others;
-    `peak_planes` bounds the bytes a particle holds at once.
+    `peak_planes` bounds the bytes a particle holds at once; `rule_two` is that of
+    `unfolded`, and `rule_two_applied` whether it applied.
 
     Raises what `unfolded` raises.
     """
 
-    def __init__(self, program: PPProgram, describe: Callable[[int, int], str]):
-        flat = unfolded(program, describe)
+    def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
+                 rule_two: bool = True):
+        flat = unfolded(program, describe, rule_two)
+        self.rule_two_applied = flat.rule_two
         body = flat.body
         self._operations = flat.operations
         kinds = self._kinds = flat.kinds()
@@ -531,6 +710,10 @@ class ParticleProgram(SweepProgram):
             return (_FLIP_OF, a[0], o[0]), False
         if isinstance(callee, Categorical):
             return (_CATEGORICAL_OF, callee, a, o), False
+        if isinstance(callee, Updated):
+            return (_UPDATED, callee, a, o[0], where), False
+        if isinstance(callee, JointChoices):
+            return (_JOINT, np.asarray(callee.probabilities), o), False
         assert isinstance(callee, Observed), callee
         self._binary = False
         if isinstance(callee.callee, Flip):
@@ -544,6 +727,18 @@ class ParticleProgram(SweepProgram):
         if kind is _DRAW:
             _, prior, out, where = step
             _store(vals, out, _drawn(prior, rng, n, where))
+        elif kind is _UPDATED:
+            from pylea.pp.batched import sampled
+
+            _, callee, args, out, where = step
+            bits_of = {c: np.broadcast_to(vals[w], (n,)) for c, w in zip(callee.choices, args)}
+            drawn = sampled(callee.prior, callee.params, rng, n, bits_of)
+            _store(vals, out, _checked(drawn, callee.prior, where))
+        elif kind is _JOINT:
+            _, probabilities, outs = step
+            joint = rng.choice(probabilities.size, n, p=probabilities)
+            for w, plane in _bit_planes(joint, outs):
+                vals[w] = plane
         elif kind is _NUMBER:
             _store(vals, step[2], _number(step[1], n))
         elif kind is _APPLY:
@@ -646,8 +841,10 @@ def _produced(step: tuple) -> tuple[int, ...]:
         return tuple(step[4])
     if kind in (_DRAW, _NUMBER, _FLIP_OF):
         return (step[2],)
-    if kind in (_APPLY, _COMPONENT, _ROW, _SELECT):
+    if kind in (_APPLY, _COMPONENT, _ROW, _SELECT, _UPDATED):
         return (step[3],)
+    if kind is _JOINT:
+        return tuple(step[2])
     if kind is _COMPARE:
         return (step[4],)
     if kind is _MAP:
@@ -683,44 +880,49 @@ def _number(value, n: int) -> Real | np.ndarray:
 
 def _drawn(prior, rng: np.random.Generator, n: int, where: str) -> Real | np.ndarray:
     """`n` draws from `prior`, with complements as the batched evaluation draws them.
-    Raises `ValueError` for a draw outside the range of float64."""
-    checked: list[np.ndarray]
+    Raises `ValueError` for a draw outside the range of float64 (`_checked`)."""
+    drawn: Real | np.ndarray
     if isinstance(prior, (Beta, Uniform)):
         a, b = (prior.a, prior.b) if isinstance(prior, Beta) else (1.0, 1.0)
         v, c = beta_draws(a, b, rng, n)
         if isinstance(prior, Beta):
-            drawn: Real | np.ndarray = Real(v, c)
+            drawn = Real(v, c)
         else:
             span = prior.high - prior.low
             inside = 0.0 <= prior.low and prior.high <= 1.0
             drawn = Real(prior.low + span * v,
                          (1.0 - prior.high) + span * c if inside else None)
-        checked = [v, c]
     elif isinstance(prior, Gamma):
         drawn = Real(rng.standard_gamma(prior.shape, n) / prior.rate)
-        checked = [drawn.value]
     elif isinstance(prior, Normal):
         drawn = Real(prior.mean + prior.sd * rng.standard_normal(n))
-        checked = []
     elif isinstance(prior, LogNormal):
         drawn = Real(np.exp(prior.mu + prior.sigma * rng.standard_normal(n)))
-        checked = [drawn.value]
     elif isinstance(prior, Dirichlet):
         drawn = _points(prior.concentrations, rng, n)
-        checked = [drawn[:, list(prior.positive)]]
     else:
         assert isinstance(prior, DirichletRows)
         drawn = np.stack([_points(row, rng, n) for row in prior.rows], axis=1)
-        allowed = np.array([[c > 0 for c in row] for row in prior.rows])
-        checked = [drawn[:, allowed]]
-    for v in checked:
-        if not np.isfinite(v).all() or (v == 0).any():
+    return _checked(drawn, prior, where)
+
+
+def _checked(drawn: Real | np.ndarray, prior, where: str) -> Real | np.ndarray:
+    """`drawn`, draws from `prior`, unless one lies outside the range of float64, in which
+    particles hold their values: `ValueError` naming the draw, for a value that is not
+    finite, or 0 where the prior has none, as the batched evaluation checks its draws."""
+    values = ([drawn.value] + ([] if drawn.complement is None else [drawn.complement])
+              if isinstance(drawn, Real) else [drawn])
+    positive = not isinstance(prior, (Normal, Uniform))
+    if isinstance(prior, (Dirichlet, DirichletRows)):
+        rows = prior.rows if isinstance(prior, DirichletRows) else (prior.concentrations,)
+        allowed = np.array([[c > 0 for c in row] for row in rows])
+        values = [np.asarray(drawn).reshape(-1, *allowed.shape)[:, allowed]]
+    for v in values:
+        if not np.isfinite(v).all() or (positive and (v == 0).any()):
             raise ValueError(
                 f"{where}: a draw lies outside the range of float64, in which particles "
                 "hold their values; the prior puts probability on values below 1e-308 or "
                 "above 1e308")
-    if isinstance(drawn, Real) and not np.isfinite(drawn.value).all():
-        raise ValueError(f"{where}: a draw is not a finite number")
     return drawn
 
 
@@ -828,6 +1030,13 @@ def prepared(pp) -> ParticleProgram:
     return found
 
 
+def _trace_line(program: ParticleProgram) -> str:
+    """The first line of the trace of a run of `program`."""
+    how = ("elimination's analysis, rule 2 applied" if program.rule_two_applied
+           else "the PP as written")
+    return f"particles: {program.unfolded_ops} steps per sample, from {how}"
+
+
 def piloted(pp, values: np.ndarray, *, rel_err: float, confidence: float, deadline,
             seed: int | None, origin: float = 0.0):
     """The `ParticleProgram` of `pp`, its pilot report for `values`
@@ -854,7 +1063,7 @@ def scalar_run(program: ParticleProgram, report, run_sequence, values: np.ndarra
     outcome = run_lane(program, values, report, rel_err=rel_err, confidence=confidence,
                        floor=floor, deadline=deadline, seed_sequence=run_sequence,
                        forbidden=forbidden, stop=stop, origin=origin_of(affine))
-    trace = (f"particles: {program.unfolded_ops} steps per sample",) + report.trace
+    trace = (_trace_line(program),) + report.trace
     return smc_estimate(outcome, affine=affine, confidence=confidence, trace=trace)
 
 
@@ -868,7 +1077,7 @@ def table_run(program: ParticleProgram, report, run_sequence, *, rel_err: float,
     return table_lane(program, report, rel_err=rel_err, confidence=confidence, floor=floor,
                       normalised_contract=normalised_contract, deadline=deadline,
                       seed_sequence=run_sequence, stop=stop,
-                      prefix=(f"particles: {program.unfolded_ops} steps per sample",)
+                      prefix=(_trace_line(program),)
                       + report.trace)
 
 

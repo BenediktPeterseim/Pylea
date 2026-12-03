@@ -314,11 +314,9 @@ class _Choices:
             for wires, logs in instance.choice_factors:
                 factors.append(([instance.choice_of[w] for w in wires],
                                 instance.count * np.asarray(logs, dtype=float)))
-        for p in eliminator.params:
-            if p.conditional:
-                # The same updates for each of its copies, one per call its call stands for.
-                factors.append((list(p.choices), p.count * _choice_logs(p)))
-        used = {c for choices, _ in factors for c in choices}
+        conditional = [p for p in eliminator.params if p.conditional]
+        used = {c for choices, _ in factors for c in choices} | {
+            c for p in conditional for c in p.choices}
         # The variables: each draw of choosing variables, its bits in order.
         variables: dict[tuple[int, int], tuple[_Instance, int, list[Choice]]] = {}
         for choice in used:
@@ -334,6 +332,9 @@ class _Choices:
             raise BatchedEvaluationInfeasible(
                 f"the variables choosing between structures span {len(self.bits)} bits, "
                 "more than the 20 whose patterns the batched evaluation draws from")
+        for p in conditional:
+            # The same updates for each of its copies, one per call its call stands for.
+            factors.append((list(p.choices), p.count * _choice_logs(p)))
         n = len(self.bits)
         joint = np.arange(1 << n)
         position = {c: n - 1 - i for i, c in enumerate(self.bits)}
@@ -371,18 +372,25 @@ class _Choices:
 
 
 def _choice_logs(p: Param) -> np.ndarray:
-    """The logarithm of the factor of the updates of `p` at each pattern of its choices."""
+    """The logarithm of the factor of the updates of `p` at each pattern of its choices:
+    the counts of each pattern summed at once, the factor computed once for each distinct
+    pair of them."""
     a, b = p.prior
     n = len(p.choices)
-    logs = np.zeros(1 << n)
-    for pattern in range(1 << n):
-        bits = {c: (pattern >> (n - 1 - i)) & 1 for i, c in enumerate(p.choices)}
-        true, false = p.observed_true, p.observed_false
-        for assignment, t, f in p.conditional:
-            if all(bits[c] == v for c, v in assignment.items()):
-                true, false = true + t, false + f
-        logs[pattern] = _beta_log_moment(a, b, true, false) if true or false else 0.0
-    return logs
+    patterns = np.arange(1 << n)
+    position = {c: n - 1 - i for i, c in enumerate(p.choices)}
+    true = np.full(1 << n, p.observed_true, dtype=np.int64)
+    false = np.full(1 << n, p.observed_false, dtype=np.int64)
+    for assignment, t, f in p.conditional:
+        match = np.ones(1 << n, dtype=bool)
+        for c, v in assignment.items():
+            match &= ((patterns >> position[c]) & 1) == v
+        true += t * match
+        false += f * match
+    pairs, inverse = np.unique(np.stack([true, false]), axis=1, return_inverse=True)
+    logs = np.array([_beta_log_moment(a, b, int(k), int(m)) if k or m else 0.0
+                     for k, m in pairs.T])
+    return logs[np.asarray(inverse).ravel()]
 
 
 def _log_mass_bound(program: Program) -> float:
@@ -816,49 +824,7 @@ class _Lowered:
     def _sampled(self, prior, params: tuple[Param, ...], rng: np.random.Generator
                  ) -> Numeric:
         """The values per sample of a draw from `prior`, as rule 2 updated it."""
-        if isinstance(prior, (Beta, Uniform)):
-            (p,) = params
-            v, c = _beta(p, rng, self.N, self._choice_bits)
-            if isinstance(prior, Beta):
-                return Real(v, c)
-            span = prior.high - prior.low
-            inside = 0.0 <= prior.low and prior.high <= 1.0
-            return Real(prior.low + span * v,
-                        (1.0 - prior.high) + span * c if inside else None)
-        if isinstance(prior, Gamma):
-            (p,) = params
-            shape, rate = p.prior
-            return Real(rng.standard_gamma(shape, self.N) / (rate + float(p.survived)))
-        if isinstance(prior, Dirichlet):
-            return self._point(params, prior.positive, prior.size, rng)
-        if isinstance(prior, DirichletRows):
-            rows = []
-            at = 0
-            for row in prior.rows:
-                support = tuple(i for i, c in enumerate(row) if c > 0)
-                n = len(support) - 1
-                rows.append(self._point(params[at:at + n], support, len(row), rng))
-                at += n
-            return np.stack(rows, axis=1)
-        if isinstance(prior, Normal):
-            return Real(prior.mean + prior.sd * rng.standard_normal(self.N))
-        assert isinstance(prior, LogNormal)
-        return Real(np.exp(prior.mu + prior.sigma * rng.standard_normal(self.N)))
-
-    def _point(self, sticks: tuple[Param, ...], support: tuple[int, ...], size: int,
-               rng: np.random.Generator) -> np.ndarray:
-        """Points of the simplex over `size` elements, one per sample, from the sticks of
-        a Dirichlet draw over the elements `support`, each component outside it 0."""
-        out = np.zeros((self.N, size))
-        rest = np.ones(self.N)
-        for k, element in enumerate(support):
-            if k < len(sticks):
-                v, c = _beta(sticks[k], rng, self.N, self._choice_bits)
-                out[:, element] = rest * v
-                rest = rest * c
-            else:
-                out[:, element] = rest
-        return out
+        return sampled(prior, params, rng, self.N, self._choice_bits)
 
     def _nested_term(self, instance: _Instance, site: _Site, j: int, args: list,
                      rng: np.random.Generator
@@ -990,6 +956,61 @@ class _Lowered:
             total = table.sum(axis=0)
             return Real(values, table[0] / np.where(total > 0, total, 1.0)), weight
         return Real(values), weight
+
+
+def sampled(prior, params: tuple[Param, ...], rng: np.random.Generator, n: int,
+            choice_bits: dict[Choice, np.ndarray]) -> Real | np.ndarray:
+    """`n` draws from `prior`, whose parameters `params` rule 2 may have updated, each with
+    its complement where it has one without cancellation: a Beta or uniform draw from its
+    updated Beta parameter, a Gamma draw with its rate increased by the times survived, a
+    Dirichlet draw from its sticks, a table row by row, a normal and a lognormal draw from
+    the prior.  `choice_bits` holds, for a parameter whose updates depend on choosing
+    variables, their bit at each draw."""
+    if isinstance(prior, (Beta, Uniform)):
+        (p,) = params
+        v, c = _beta(p, rng, n, choice_bits)
+        if isinstance(prior, Beta):
+            return Real(v, c)
+        span = prior.high - prior.low
+        inside = 0.0 <= prior.low and prior.high <= 1.0
+        return Real(prior.low + span * v,
+                    (1.0 - prior.high) + span * c if inside else None)
+    if isinstance(prior, Gamma):
+        (p,) = params
+        shape, rate = p.prior
+        return Real(rng.standard_gamma(shape, n) / (rate + float(p.survived)))
+    if isinstance(prior, Dirichlet):
+        return _point(params, prior.positive, prior.size, rng, n, choice_bits)
+    if isinstance(prior, DirichletRows):
+        rows = []
+        at = 0
+        for row in prior.rows:
+            support = tuple(i for i, c in enumerate(row) if c > 0)
+            k = len(support) - 1
+            rows.append(_point(params[at:at + k], support, len(row), rng, n, choice_bits))
+            at += k
+        return np.stack(rows, axis=1)
+    if isinstance(prior, Normal):
+        return Real(prior.mean + prior.sd * rng.standard_normal(n))
+    assert isinstance(prior, LogNormal)
+    return Real(np.exp(prior.mu + prior.sigma * rng.standard_normal(n)))
+
+
+def _point(sticks: tuple[Param, ...], support: tuple[int, ...], size: int,
+           rng: np.random.Generator, n: int, choice_bits: dict[Choice, np.ndarray]
+           ) -> np.ndarray:
+    """`n` points of the simplex over `size` elements from the sticks of a Dirichlet draw
+    over the elements `support`, each component outside it 0."""
+    out = np.zeros((n, size))
+    rest = np.ones(n)
+    for k, element in enumerate(support):
+        if k < len(sticks):
+            v, c = _beta(sticks[k], rng, n, choice_bits)
+            out[:, element] = rest * v
+            rest = rest * c
+        else:
+            out[:, element] = rest
+    return out
 
 
 def _component(point: np.ndarray, index: int) -> Real:

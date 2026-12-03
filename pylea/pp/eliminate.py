@@ -605,12 +605,17 @@ class _Eliminator:
     a message calls the draw there."""
 
     def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
-                 sampling: bool = False):
+                 sampling: bool = False, selections: bool = False):
         self.program = program
         self.describe = describe
         # Whether the analysis is that of the batched evaluation, in which what the rules
         # do not cover is sampled rather than refused.
         self.sampling = sampling
+        # Whether a continuous value computed from a discrete variable, a selection, is a
+        # value the rules do not see through, as for particles (`pylea.pp.particles`),
+        # which compute it per particle; otherwise it is refused, the rewrite of
+        # selections (`pylea.pp.selections`) having removed every one it spells out.
+        self.selections = selections
         # The groups of steps read through selections, by body (`pylea.pp.selections`).
         self.groups: dict = {}
         self._changed = False
@@ -739,11 +744,14 @@ class _Eliminator:
                 else:
                     instance.constants[j] = (int(callee.evaluate(float(a), float(b))), 1)
                     bits[op.outs[0]] = instance.constants[j][0]
-            elif isinstance(callee, Select) or isinstance(callee, Map) and any(
-                    isinstance(k, int) for k in callee.takes):
+            elif (isinstance(callee, Select) or isinstance(callee, Map) and any(
+                    isinstance(k, int) for k in callee.takes)) and not self.selections:
                 self._discrete_dependence(index, j)
+            elif isinstance(callee, Select):
+                values[op.outs[0]] = Opaque("a selection", [
+                    v for v in (values.get(w) for w in op.args) if v is not None])
             elif isinstance(callee, Map):
-                args = [values[w] for w in op.args]
+                args = [values.get(w) for w in op.args]
                 raws = [_raw(v) for v in args if v is not None]
                 if len(raws) < len(args) or any(r is None for r in raws):
                     opaque = Opaque(f"map({callee.label})", args)
@@ -877,11 +885,12 @@ class _Eliminator:
             return opaque
         program = self.program.bodies[term.body]
         kinds = kinds_of(self.program.bodies[body])
-        assert all(w in bits for w in args if isinstance(kinds[w], int))
+        assert self.selections or all(w in bits for w in args if isinstance(kinds[w], int))
         self._sample(opaque.params)
         # A DPP has discrete inputs only, which are constants here, so its term is a number.
         assert isinstance(program, PPBody)
-        sub = _Eliminator(self.program, self.describe, sampling=True)
+        sub = _Eliminator(self.program, self.describe, sampling=True,
+                          selections=self.selections)
         sub.groups = self.groups
         inputs: list[Value | None] = []
         for w in program.inputs:

@@ -54,8 +54,8 @@ from typing import NamedTuple
 
 from pylea.ir.body import Body
 from pylea.ir.prim import Prim, Tag
-from pylea.pp.ir import (Flip, Given, Map, PPBody, PPBodyBuilder, PPProgram, Select,
-                         Term, kinds_of)
+from pylea.pp.ir import (Flip, Given, Map, PPBody, PPBodyBuilder, PPOp, PPProgram,
+                         Select, Term, kinds_of)
 
 # The most selector bits a selection may have: the steps reading it are repeated once per
 # bit pattern.  Chosen from measurements: with 10 bits, one coin flip reading a map of one
@@ -110,6 +110,54 @@ def _a_call(program: PPProgram, term) -> bool:
 
     return (isinstance(term, Term) and term.kind == "prob"
             and observes_nothing(program, term.body))
+
+
+def with_calls(program: PPProgram, describe: Callable[[int, int], str]
+               ) -> tuple[PPProgram, Callable[[int, int], str]]:
+    """`program` with each coin flip of a `prob` term whose program observes nothing made a
+    call of that program at the term's arguments, and each such term no step reads any
+    more removed, as `rewritten` does among the rest; with `describe` for the program
+    returned.  Selections are left as they are.
+
+        >>> from pylea import PP, Bool, Probability, flip, prob
+        >>> @PP
+        ... def coin(p: Probability) -> Bool:
+        ...     return flip(p)
+        >>> @PP
+        ... def flipped() -> Bool:
+        ...     return flip(prob(coin, Probability.beta(2, 8)))
+        >>> new, _ = with_calls(flipped.program(), flipped._describe)
+        >>> [type(op.callee).__name__ for op in new.main.ops]
+        ['Draw', 'int']
+    """
+    bodies = list(program.bodies)
+    origins: dict[int, list[int]] = {}
+    for i, body in enumerate(program.bodies):
+        if not isinstance(body, PPBody):
+            continue
+        calls = {op.outs[0]: op for op in body.ops
+                 if isinstance(op.callee, Term) and _a_call(program, op.callee)}
+        if not any(isinstance(op.callee, Flip) and op.args[0] in calls for op in body.ops):
+            continue
+        ops: list[PPOp] = []
+        for op in body.ops:
+            if isinstance(op.callee, Flip) and op.args[0] in calls:
+                term = calls[op.args[0]]
+                assert isinstance(term.callee, Term)
+                op = PPOp(term.callee.body, term.args, op.outs)
+            ops.append(op)
+        read = {w for op in ops for w in op.args} | set(body.outputs)
+        kept = [j for j, op in enumerate(ops)
+                if not (op.outs and op.outs[0] in calls and op.outs[0] not in read)]
+        bodies[i] = PPBody(body.kinds, body.inputs, body.outputs, tuple(ops[j] for j in kept))
+        origins[i] = kept
+    if not origins:
+        return program, describe
+
+    def described(body: int, j: int) -> str:
+        found = origins.get(body)
+        return describe(body, found[j] if found is not None and 0 <= j < len(found) else j)
+    return PPProgram(tuple(bodies), program.root), described
 
 
 class Group(NamedTuple):
