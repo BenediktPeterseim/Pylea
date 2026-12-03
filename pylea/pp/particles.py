@@ -81,7 +81,8 @@ import numpy as np
 
 from pylea.ir.body import Body, BodyBuilder, Op, prune_wires
 from pylea.ir.prim import Prim, Tag
-from pylea.pp.batched import Real, _applied, _component, beta_draws
+from pylea.pp.batched import (NESTED_ETA, Bounded, Real, _applied, _bounded_applied,
+                              _component, beta_draws)
 from pylea.pp.eliminate import Opaque
 from pylea.pp.ir import (Categorical, Compare, Component, Constant, Continuous, Draw, Flip,
                          Given, Kind, Map, PPBody, PPProgram, Row, Scalar, Select, Simplex,
@@ -100,7 +101,7 @@ if TYPE_CHECKING:
 # `pylea.sample.packed`.
 (_DRAW, _NUMBER, _APPLY, _COMPONENT, _ROW, _COMPARE, _MAP, _SELECT, _FLIP_OF,
  _CATEGORICAL_OF, _WEIGH_FLIP, _WEIGH_CATEGORICAL, _UPDATED, _JOINT, _TERM,
- _CALL) = range(16, 32)
+ _CALL, _NESTED) = range(16, 33)
 
 # The integers a coin flip of a probability per particle draws: ``2**53`` values, the
 # precision of a float.
@@ -256,11 +257,66 @@ class CallAt:
         return weight, rows, continuous
 
 
+class TermNested:
+    """A term whose program draws parameters that are sampled, estimated at each particle
+    by sampling them, as the batched evaluation estimates such a term at each sample
+    (`pylea.pp.batched.nested_estimate`): ``2**INNER_BITS`` inner samples of each particle
+    give an interval holding the term's value with probability at least ``1 - eta`` there.
+    Its value is a `pylea.pp.batched.Bounded`, and the weight its run has is given at the
+    point and at the lower and upper ends.  `where` says what a message calls it."""
+
+    def __init__(self, program: PPProgram, term: Term, analysis: _Eliminator,
+                 top: _Instance, observes: bool, where: str) -> None:
+        from pylea.pp.batched import _ruled
+
+        self.program, self.term, self.analysis, self.top = program, term, analysis, top
+        self.observes, self.where = observes, where
+        self._lowered: dict = {}
+        _ruled(analysis, top)
+
+    def at(self, planes: list, takes: tuple[Kind, ...], n: int, rng: np.random.Generator,
+           eta: float):
+        """The bounds of the value at each of `n` particles, whose arguments `planes`
+        hold, and the weight at the point and at the two ends."""
+        from pylea.pp.batched import INNER_BITS, _Lowered, nested_estimate
+
+        bits = max(1, (n - 1).bit_length())
+        size = 1 << bits
+        found = self._lowered.get((bits, INNER_BITS))
+        if found is None:
+            found = self._lowered[(bits, INNER_BITS)] = (
+                _Lowered(self.analysis, self.top, bits + INNER_BITS, self.top.known,
+                         varying=True),
+                _Lowered(self.analysis, self.top, bits, self.top.known, varying=True))
+        inner, bound = found
+        body = self.program.bodies[self.term.body]
+        args: list = []
+        varying: dict[int, np.ndarray] = {}
+        for w, plane, kind in zip(body.inputs, planes, takes):
+            if isinstance(kind, int):
+                args.append(None)
+                if w in bound.input_slots:
+                    varying[w] = _padded(np.broadcast_to(plane, (n,)), size)
+            else:
+                args.append(Real(_padded(plane[0], size), None if plane[1] is None
+                                 else _padded(plane[1], size))
+                            if isinstance(kind, Scalar) else _padded(plane, size))
+        value, weight = nested_estimate(self.term, self.observes, self.top, body.inputs,
+                                        inner, bound, args, size, eta, rng,
+                                        lambda: self.where, varying or None)
+        point = value.point
+        point = (Real(point.value[:n], None if point.complement is None
+                      else point.complement[:n]) if isinstance(point, Real)
+                 else np.asarray(point)[:n])
+        return (Bounded(point, value.low[:n], value.high[:n]),
+                tuple(w[:n] for w in weight))
+
+
 def _weighs(callee) -> bool:
     """Whether the operation `callee` multiplies the weight of particles: an observed step,
     a call computed exactly at each particle, a term whose program observes something."""
     return (isinstance(callee, (Observed, CallAt))
-            or isinstance(callee, TermAt) and callee.observes)
+            or isinstance(callee, (TermAt, TermNested)) and callee.observes)
 
 
 def _padded(x: np.ndarray, size: int) -> np.ndarray:
@@ -275,7 +331,7 @@ class Operation:
     """The continuous operation a `DATA` primitive of an unfolded PP stands for: `callee`,
     the kind of each wire it reads and writes, in order, and what a message calls it."""
 
-    callee: Continuous | Observed | Updated | JointChoices | TermAt | CallAt
+    callee: Continuous | Observed | Updated | JointChoices | TermAt | CallAt | TermNested
     takes: tuple[Kind, ...]
     gives: tuple[Kind, ...]
     where: str
@@ -742,12 +798,11 @@ class _Unfolder:
         observes = not observes_nothing(self.program, term.body)
         if instance is not None:
             if j in instance.terms:
-                if j in instance.nested:
-                    raise ValueError(f"{where}: particles do not yet estimate a term whose "
-                                     "program draws parameters that are sampled")
                 _term, sub, top = instance.terms[j]
-                return self.emit(TermAt(self.program, term, sub, top, observes), args, where,
-                                 takes, gives)
+                callee = (TermNested(self.program, term, sub, top, observes, where)
+                          if j in instance.nested
+                          else TermAt(self.program, term, sub, top, observes))
+                return self.emit(callee, args, where, takes, gives)
             value = instance.values.get(out)
             raw = _raw(value) if value is not None else None
             assert raw is not None, where
@@ -758,11 +813,13 @@ class _Unfolder:
                 else None for a, k in zip(args, takes)]
             sub, top, nested = term_analysis(self.program, self.describe, term, bits, where,
                                              selections=True)
-            if nested:
-                raise ValueError(f"{where}: particles do not yet estimate a term whose "
-                                 "program draws parameters that are sampled")
-            return self.emit(TermAt(self.program, term, sub, top, observes), args, where,
-                             takes, gives)
+            if nested and any(inner.nested for inner in sub._instances(top)):
+                raise ValueError(f"{where} is a term whose program has a term estimated by "
+                                 "sampling and draws parameters that are sampled itself; "
+                                 "particles estimate terms by sampling at one depth only")
+            callee = (TermNested(self.program, term, sub, top, observes, where) if nested
+                      else TermAt(self.program, term, sub, top, observes))
+            return self.emit(callee, args, where, takes, gives)
         raws = [_raw_constant(self.known[a]) for a in args]
         value = exact_value(self.program, term, raws, self.describe)
         if value is None:
@@ -950,7 +1007,22 @@ class ParticleProgram(SweepProgram):
     `peak_planes` bounds the bytes a particle holds at once; `rule_two` and `exact_calls`
     are those of `unfolded`, and `rule_two_applied` says whether rule 2 applied.
 
-    Raises what `unfolded` raises.
+    **Terms estimated by sampling** (`TermNested`).  A value computed from such a term is
+    known at each particle within ends (`pylea.pp.batched.Bounded`), by interval
+    arithmetic, and the program runs in one of three modes, `mode`: ``"point"`` reads the
+    estimates; ``"low"`` draws each step reading such a value from its column at the lower
+    ends of its entries, a coin flip of ``p`` in ``[l, h]`` from ``(1 - h, l)`` and a
+    comparison its ends do not decide from ``(0, 0)``, weighing the particle by the
+    column's mass; ``"high"`` from its column at the upper ends, ``(1 - l, h)`` and
+    ``(1, 1)``, divided by a bound of the column's mass, 2 or the number of elements of a
+    categorical draw, whose logarithms add up to `upper_log`.  A run in each mode is
+    unbiased for the batched evaluation's table at those ends, which brackets the exact one
+    wherever the terms' intervals hold, which fails at a particle with probability at most
+    `eta`.  `nested` says whether the program has such a term.
+
+    Raises what `unfolded` raises, and `ValueError` for a `map`, a term or a call computed
+    exactly reading a value computed from a term estimated by sampling, which nothing
+    bounds.
     """
 
     def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
@@ -969,10 +1041,46 @@ class ParticleProgram(SweepProgram):
         self._binary = True
         self._inputs = {}
         self.unfolded_ops = len(body.ops)
+        self.mode = "point"
+        self.upper_log, nested = self._bounded_steps(body)
+        self.nested = nested > 0
+        self.eta = NESTED_ETA / nested if nested else 0.0
+        self.output_kinds = tuple(kinds[w] for w in body.outputs)
         steps, self.n_stages = self._preprocess(body.ops, body.outputs, ())
         self._steps = tuple(_with_complements(steps, kinds))
-        self.binary_weights = self._binary
+        self.binary_weights = self._binary and not self.nested
         self.peak_planes = self._peak_bytes()
+
+    def _bounded_steps(self, body: Body) -> tuple[float, int]:
+        """The logarithm of the product of the bounds of the columns read at the upper ends
+        in mode ``"high"``, and the number of terms estimated by sampling; `ValueError` for
+        a step nothing bounds reading a value computed from one."""
+        bounded: set[int] = set()
+        upper_log = 0.0
+        nested = 0
+        for op in body.ops:
+            prim = op.callee
+            if not isinstance(prim, Prim) or prim.tag is not Tag.DATA:
+                continue
+            operation = self._operations[prim.params[0]]
+            callee = operation.callee
+            reads = any(w in bounded for w in op.args)
+            if reads and isinstance(callee, (Map, TermAt, TermNested, CallAt)):
+                kind = ("a map" if isinstance(callee, Map) else "a term"
+                        if isinstance(callee, (TermAt, TermNested)) else "a call")
+                raise ValueError(f"{operation.where} reads a value computed from a term "
+                                 "estimated by sampling, which bounds it only within an "
+                                 f"interval; nothing bounds {kind} of such a value")
+            if isinstance(callee, TermNested):
+                bounded.update(op.outs)
+                nested += 1
+            elif reads and isinstance(callee, (Apply, Component, Select)):
+                bounded.update(op.outs)
+            elif reads and isinstance(callee, (Flip, Compare)):
+                upper_log += math.log(2.0)
+            elif reads and isinstance(callee, Categorical):
+                upper_log += math.log(len(callee.patterns))
+        return upper_log, nested
 
     @cached_property
     def packed(self):
@@ -1025,6 +1133,10 @@ class ParticleProgram(SweepProgram):
             if callee.observes:
                 self._binary = False
             return (_TERM, callee, a, operation.takes, o[0], where), callee.observes
+        if isinstance(callee, TermNested):
+            if callee.observes:
+                self._binary = False
+            return (_NESTED, callee, a, operation.takes, o[0], where), callee.observes
         assert isinstance(callee, Observed), callee
         self._binary = False
         if isinstance(callee.callee, Flip):
@@ -1035,6 +1147,8 @@ class ParticleProgram(SweepProgram):
                   rng: np.random.Generator, n: int) -> bool:
         kind = step[0]
         bits = self.body.bits
+        if self.nested and any(("lo", w) in vals for w in _read(step)):
+            return self._bounded(step, vals, weights, rng, n)
         if kind is _DRAW:
             _, prior, out, where = step
             _store(vals, out, _drawn(prior, rng, n, where))
@@ -1076,6 +1190,18 @@ class ParticleProgram(SweepProgram):
             for w, value in zip(outs[discrete:], continuous):
                 _store(vals, w, value)
             return True
+        elif kind is _NESTED:
+            _, callee, args, takes, out, where = step
+            planes = [(vals[w], vals.get(~w)) if isinstance(k, Scalar) else vals[w]
+                      for w, k in zip(args, takes)]
+            try:
+                value, weight = callee.at(planes, takes, n, rng, self.eta)
+            except ValueError as exc:
+                raise ValueError(f"{where}: {exc}") from None
+            _store_bounded(vals, out, value)
+            if callee.observes:
+                np.multiply(weights, weight[_MODES.index(self.mode)], out=weights)
+                return True
         elif kind is _JOINT:
             _, probabilities, outs = step
             joint = rng.choice(probabilities.size, n, p=probabilities)
@@ -1140,6 +1266,122 @@ class ParticleProgram(SweepProgram):
             raise AssertionError(f"unknown step kind {kind}")
         return False
 
+    def _bounded(self, step: tuple, vals: dict, weights: np.ndarray,
+                 rng: np.random.Generator, n: int) -> bool:
+        """A step reading a value known within ends, in the program's `mode`, as the class
+        docstring says; whether it changed the weights."""
+        kind = step[0]
+        mode = self.mode
+        if kind is _APPLY:
+            _, operation, args, out, where = step
+            _store_bounded(vals, out, _bounded_applied(
+                operation, [_value(vals, w) for w in args], lambda: where))
+            return False
+        if kind is _COMPONENT:
+            _, index, arg, out = step
+            b = _value(vals, arg)
+            assert isinstance(b, Bounded)
+            part = _component(np.asarray(b.point), index)
+            _store_bounded(vals, out, Bounded(part, b.low[:, index], b.high[:, index]))
+            return False
+        if kind is _SELECT:
+            _, selector, values, out = step
+            pattern = _pack(vals, selector, self.body.bits, n)
+            columns = np.arange(n)
+            items = [_value(vals, w) for w in values]
+            points = [x.point if isinstance(x, Bounded) else x for x in items]
+            ends = [_ends(x) for x in items]
+
+            def pick(arrays) -> np.ndarray:
+                return np.stack(arrays)[pattern, columns]
+            if all(isinstance(x, Real) for x in points):
+                complements = [x.complement for x in points]  # type: ignore[union-attr]
+                point: Real | np.ndarray = Real(
+                    pick([x.value for x in points]),  # type: ignore[union-attr]
+                    pick(complements) if all(c is not None for c in complements) else None)
+            else:
+                point = pick([np.asarray(x) for x in points])
+            _store_bounded(vals, out, Bounded(point, pick([e[0] for e in ends]),
+                                              pick([e[1] for e in ends])))
+            return False
+        if kind is _COMPARE:
+            _, callee, x, y, out = step
+            vx, vy = _value(vals, x), _value(vals, y)
+            (lx, hx), (ly, hy) = _ends(vx), _ends(vy)
+            if callee.relation in ("<", "<="):
+                certain = np.asarray(callee.evaluate(hx, ly), dtype=bool)
+                impossible = ~np.asarray(callee.evaluate(lx, hy), dtype=bool)
+            else:
+                certain = np.asarray(callee.evaluate(lx, hy), dtype=bool)
+                impossible = ~np.asarray(callee.evaluate(hx, ly), dtype=bool)
+            undecided = ~certain & ~impossible
+            if mode == "point":
+                holds = np.asarray(callee.evaluate(_point_value(vx), _point_value(vy)),
+                                   dtype=bool)
+            elif mode == "low":
+                holds = certain
+                np.multiply(weights, ~undecided, out=weights)
+            else:
+                holds = np.where(undecided, rng.integers(0, 2, n).astype(bool), certain)
+                np.multiply(weights, np.where(undecided, 1.0, 0.5), out=weights)
+            vals[out] = holds.view(np.uint8)
+            return mode != "point"
+        if kind is _FLIP_OF:
+            _, p, out = step
+            b = _value(vals, p)
+            low, high = (np.clip(e, 0.0, 1.0) for e in _ends(b))
+            if mode == "point":
+                point = b.point if isinstance(b, Bounded) else b
+                assert isinstance(point, Real)
+                vals[out] = _bernoulli(rng, point.value, point.complement)
+                return False
+            true, mass = ((low, (1.0 - high) + low) if mode == "low"
+                          else (high, (1.0 - low) + high))
+            q = np.where(mass > 0, true / np.where(mass > 0, mass, 1.0), 0.0)
+            vals[out] = _bernoulli(rng, q, None)
+            np.multiply(weights, mass if mode == "low" else mass / 2.0, out=weights)
+            return True
+        if kind is _CATEGORICAL_OF:
+            _, callee, args, outs = step
+            b = _value(vals, args[0])
+            assert isinstance(b, Bounded) and not callee.row_of
+            column = np.clip({"point": np.asarray(b.point), "low": b.low,
+                              "high": b.high}[mode], 0.0, 1.0)
+            chosen = np.asarray(callee.patterns, dtype=np.int64)[_element(column, rng)]
+            for w, plane in _bit_planes(chosen, outs):
+                vals[w] = plane
+            if mode == "point":
+                return False
+            mass = column.sum(axis=1)
+            np.multiply(weights, mass if mode == "low" else mass / len(callee.patterns),
+                        out=weights)
+            return True
+        if kind is _WEIGH_FLIP:
+            _, p, bit = step
+            b = _value(vals, p)
+            if mode == "point":
+                point = b.point if isinstance(b, Bounded) else b
+                assert isinstance(point, Real)
+                value = point.value if bit else (point.complement if point.complement
+                                                 is not None else 1.0 - point.value)
+            else:
+                low, high = _ends(b)
+                value = ((low if bit else 1.0 - high) if mode == "low"
+                         else (high if bit else 1.0 - low))
+            np.multiply(weights, np.clip(value, 0.0, 1.0), out=weights)
+            return True
+        assert kind is _WEIGH_CATEGORICAL, kind
+        _, callee, args, pattern = step
+        b = _value(vals, args[0])
+        assert isinstance(b, Bounded)
+        if pattern in callee.patterns:
+            column = {"point": np.asarray(b.point), "low": b.low, "high": b.high}[mode]
+            value = np.clip(column[:, callee.patterns.index(pattern)], 0.0, 1.0)
+            np.multiply(weights, value, out=weights)
+        else:
+            weights[:] = 0.0
+        return True
+
     def _peak_bytes(self) -> int:
         """The most bytes per particle the planes live at once take: a byte per bit, 16 per
         real with its complement, 8 per component of a point of a simplex or a table."""
@@ -1160,14 +1402,72 @@ class ParticleProgram(SweepProgram):
 
 
 def _with_complements(steps: list, kinds: list[Kind]) -> list:
-    """`steps` with the complement of each real wire freed with it."""
+    """`steps` with the complement of each real wire, and the ends of each continuous wire
+    known within ends, freed with it."""
     out = []
     for step in steps:
         if step[0] is _FREE:
             step = (_FREE, step[1] + tuple(~w for w in step[1]
-                                           if isinstance(kinds[w], Scalar)))
+                                           if isinstance(kinds[w], Scalar))
+                    + tuple(key for w in step[1] if not isinstance(kinds[w], int)
+                            for key in (("lo", w), ("hi", w))))
         out.append(step)
     return out
+
+
+# The modes of a run of a program with terms estimated by sampling, in the order of the
+# weights `TermNested.at` gives.
+_MODES = ("point", "low", "high")
+
+
+def _read(step: tuple) -> tuple[int, ...]:
+    """The wires a step that may read a value known within ends reads; none for another."""
+    kind = step[0]
+    if kind in (_APPLY, _COMPONENT, _SELECT, _CATEGORICAL_OF, _WEIGH_CATEGORICAL):
+        return tuple(step[2]) if kind is not _COMPONENT else (step[2],)
+    if kind is _COMPARE:
+        return (step[2], step[3])
+    if kind in (_FLIP_OF, _WEIGH_FLIP):
+        return (step[1],)
+    return ()
+
+
+def _value(vals: dict, w: int) -> Real | np.ndarray | Bounded:
+    """The value of the continuous wire `w`: within its ends where it has them, else a real
+    with its complement or a point of a simplex."""
+    plane = vals[w]
+    point: Real | np.ndarray = Real(plane, vals.get(~w)) if np.ndim(plane) == 1 else plane
+    if ("lo", w) in vals:
+        return Bounded(point, vals[("lo", w)], vals[("hi", w)])
+    return point
+
+
+def _point_value(x) -> np.ndarray:
+    """The point of `x`, a value or a `Bounded`, as an array."""
+    point = x.point if isinstance(x, Bounded) else x
+    return point.value if isinstance(point, Real) else np.asarray(point)
+
+
+def _ends(x) -> tuple[np.ndarray, np.ndarray]:
+    """The ends of `x`: its bounds, or its value twice."""
+    if isinstance(x, Bounded):
+        return np.asarray(x.low), np.asarray(x.high)
+    value = _point_value(x)
+    return value, value
+
+
+def _store_bounded(vals: dict, w: int, b: Bounded) -> None:
+    """Nothing, having written `b` to wire `w`: its point, with its complement, and its
+    ends, each a plane of its own."""
+    point = b.point
+    if isinstance(point, Real):
+        point = Real(np.array(point.value), None if point.complement is None
+                     else np.array(point.complement))
+    else:
+        point = np.array(point)
+    _store(vals, w, point)
+    vals[("lo", w)] = np.array(b.low)
+    vals[("hi", w)] = np.array(b.high)
 
 
 def _produced(step: tuple) -> tuple[int, ...]:
@@ -1189,7 +1489,7 @@ def _produced(step: tuple) -> tuple[int, ...]:
         return tuple(step[2])
     if kind is _COMPARE:
         return (step[4],)
-    if kind is _TERM:
+    if kind in (_TERM, _NESTED):
         return (step[4],)
     if kind is _CALL:
         return tuple(step[4])
@@ -1372,27 +1672,34 @@ class ParticleParts:
     particles compute: a part's table holds at each particle its weight at the pattern of
     its discrete outputs, and its outputs the continuous outputs' values at each particle.
     The weights lie in ``[0, 1]`` on the scale of `ParticleProgram.log_scale`, which every
-    normalised answer cancels, so `log_mass_bound` is 0.  Particles compute every term
-    exactly, so `eta` is 0."""
+    normalised answer cancels, so `log_mass_bound` is 0.  Where a term is estimated by
+    sampling, a part also runs the program in modes ``"low"`` and ``"high"``
+    (`ParticleProgram`), on particles of their own, for the tables at the lower and upper
+    ends; the upper ones are given divided by `upper_scale`, and `eta` is the probability,
+    per particle, that a term's interval misses its value."""
 
     engine = "smc"
     label = "particles"
-    eta = 0.0
     zero_total = False
-    inner_samples = 0
     log_mass_bound = 0.0
 
-    def __init__(self, program: ParticleProgram, outputs: tuple[Kind, ...]) -> None:
+    def __init__(self, program: ParticleProgram) -> None:
+        from pylea.pp.batched import INNER_BITS
         from pylea.sample.cost_model import batch_size
 
         self.program = program
         self.index_bits = batch_size(program.unfolded_ops).bit_length() - 1
-        self._kinds = outputs
+        if program.nested:
+            # A part's inner samples, ``2**(index_bits + INNER_BITS)``, at most 2**20.
+            self.index_bits = max(6, min(self.index_bits, 20 - INNER_BITS))
+        self.eta = NESTED_ETA if program.nested else 0.0
+        self.upper_scale = math.exp(program.upper_log)
+        self.inner_samples = 1 << INNER_BITS if program.nested else 0
 
     @property
     def equal_weights(self) -> bool:
         """Whether every particle's weight is 1: the program weighs none."""
-        return not self.program.conditions
+        return not self.program.conditions and not self.program.nested
 
     def part(self, rng: np.random.Generator):
         """One part of particles drawn from `rng`, as a `pylea.pp.batched.Part`."""
@@ -1401,33 +1708,49 @@ class ParticleParts:
         program = self.program
         n = 1 << self.index_bits
         keep = tuple(program.continuous_outputs) + tuple(
-            ~w for w in program.continuous_outputs)
-        *_, kept = program._execute(1, n, rng, resample=False, squares=False,
-                                    record_stages=False, keep=keep)
-        assert kept is not None
-        weights, pattern, planes = kept
-        table = np.zeros((1 << program.out_bits, n))
-        table[pattern, np.arange(n)] = weights
-        continuous = iter(program.continuous_outputs)
+            key for w in program.continuous_outputs for key in (~w, ("lo", w), ("hi", w)))
+        tables, outputs = [], None
+        for mode in (_MODES if program.nested else _MODES[:1]):
+            program.mode = mode
+            try:
+                *_, kept = program._execute(1, n, rng, resample=False, squares=False,
+                                            record_stages=False, keep=keep)
+            finally:
+                program.mode = "point"
+            assert kept is not None
+            weights, pattern, planes = kept
+            table = np.zeros((1 << program.out_bits, n))
+            table[pattern, np.arange(n)] = weights
+            tables.append(table)
+            if outputs is None:
+                outputs = self._outputs(planes)
+        assert outputs is not None
+        bounds = ((tables[1], 0.0), (tables[2], 0.0)) if program.nested else None
+        return Part(tables[0], 0.0, outputs, [], bounds)
+
+    def _outputs(self, planes: dict) -> list:
+        """The values of the main body's outputs at each particle: `None` for a discrete
+        one."""
+        continuous = iter(self.program.continuous_outputs)
         outputs: list = []
-        for kind in self._kinds:
+        for kind in self.program.output_kinds:
             if isinstance(kind, int):
                 outputs.append(None)
                 continue
             w = next(continuous)
-            value, complement = np.asarray(planes[w]), planes.get(~w)
-            outputs.append(Real(value, None if complement is None else np.asarray(complement))
-                           if isinstance(kind, Scalar) else value)
-        return Part(table, 0.0, outputs, [], None)
+            value = np.asarray(planes[w])
+            complement = planes.get(~w)
+            point: Real | np.ndarray = (Real(value, None if complement is None
+                                             else np.asarray(complement))
+                                        if isinstance(kind, Scalar) else value)
+            outputs.append(Bounded(point, planes[("lo", w)], planes[("hi", w)])
+                           if ("lo", w) in planes else point)
+        return outputs
 
 
 def parts(pp) -> ParticleParts:
     """`pp`, a PP without inputs, prepared for particles in parts (`ParticleParts`)."""
-    program = prepared(pp)
-    main = pp.program().main
-    kinds = kinds_of(main)
-    outputs = tuple(kinds[w] for w in main.outputs)
-    return ParticleParts(program, outputs)
+    return ParticleParts(prepared(pp))
 
 
 _PREPARED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -1466,10 +1789,25 @@ def piloted(pp, values: np.ndarray, *, rel_err: float, confidence: float, deadli
 def scalar_run(program: ParticleProgram, report, run_sequence, values: np.ndarray, *,
                rel_err: float, confidence: float, floor: float | None, deadline,
                forbidden: np.ndarray | None = None,
-               affine: tuple[float, float] = (1.0, 0.0), stop=None):
+               affine: tuple[float, float] = (1.0, 0.0), stop=None, pp=None,
+               seed: int | None = None):
     """The certified run of a scalar query after its pilot (`piloted`), as an
-    `pylea.syntax.estimate.Estimate` of the engine ``"smc"``."""
+    `pylea.syntax.estimate.Estimate` of the engine ``"smc"``.  Where a term is estimated by
+    sampling, the parts of `ParticleParts` and the certificates of the batched evaluation
+    with terms estimated by sampling (`pylea.pp.certified.batched_scalar`), seeded by
+    `seed`; `pp` is the PP."""
     from pylea.sample.query import origin_of, run_lane, smc_estimate
+
+    if program.nested:
+        from pylea.pp.certified import batched_scalar
+
+        assert pp is not None
+        remaining = deadline.remaining()
+        return batched_scalar(pp, values, rel_err=rel_err, confidence=confidence,
+                              floor=floor, max_time=None if math.isinf(remaining)
+                              else remaining, seed=seed, what="particles",
+                              forbidden=forbidden, affine=affine, stop=stop,
+                              source=ParticleParts(program))
 
     outcome = run_lane(program, values, report, rel_err=rel_err, confidence=confidence,
                        floor=floor, deadline=deadline, seed_sequence=run_sequence,
@@ -1480,10 +1818,21 @@ def scalar_run(program: ParticleProgram, report, run_sequence, values: np.ndarra
 
 def table_run(program: ParticleProgram, report, run_sequence, *, rel_err: float,
               confidence: float, floor: float, normalised_contract: bool, deadline,
-              stop=None):
+              stop=None, pp=None, seed: int | None = None):
     """The certified run of a table query after its pilot (`piloted`), as a
-    `pylea.sample.run.TableOutcome`."""
+    `pylea.sample.run.TableOutcome`; where a term is estimated by sampling, by the
+    certificates of `pylea.pp.certified.batched_table`, as `scalar_run` says."""
     from pylea.sample.query import table_lane
+
+    if program.nested:
+        from pylea.pp.certified import batched_table
+
+        assert pp is not None
+        remaining = deadline.remaining()
+        return batched_table(pp, rel_err=rel_err, confidence=confidence, floor=floor,
+                             max_time=None if math.isinf(remaining) else remaining,
+                             seed=seed, what="particles", stop=stop,
+                             source=ParticleParts(program))
 
     return table_lane(program, report, rel_err=rel_err, confidence=confidence, floor=floor,
                       normalised_contract=normalised_contract, deadline=deadline,
@@ -1512,7 +1861,7 @@ def certified_scalar(pp, values: np.ndarray, *, rel_err: float, confidence: floa
             seed=seed, origin=origin_of(affine))
         return scalar_run(program, report, run_sequence, values, rel_err=rel_err,
                           confidence=confidence, floor=floor, deadline=deadline,
-                          forbidden=forbidden, affine=affine)
+                          forbidden=forbidden, affine=affine, pp=pp, seed=seed)
 
     key = result_cache_key(what, "smc", seed, max_time, rel_err, floor, confidence)
     return certified(pp, key, compute)
@@ -1553,7 +1902,8 @@ def certified_table(pp, *, rel_err: float, confidence: float, floor: float | Non
             deadline=deadline, seed=seed)
         return table_run(program, report, run_sequence, rel_err=rel_err,
                          confidence=confidence, floor=floor,
-                         normalised_contract=normalised_contract, deadline=deadline)
+                         normalised_contract=normalised_contract, deadline=deadline,
+                         pp=pp, seed=seed)
 
     key = result_cache_key(what, "smc", seed, max_time, rel_err, floor, confidence)
     return certified(pp, key, compute)

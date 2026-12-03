@@ -157,12 +157,16 @@ def _masses(batched: Batched, rng: np.random.Generator, forbidden, what: str):
 class _Bracket:
     """The certified mean of a value per sample known within ends, as the module docstring
     says: a lower bound of the mean of the lower ends and an upper bound of that of the
-    upper ends, each with half of the share, widened by `eta`; and the mean of the points."""
+    upper ends, each with half of the share, widened by `eta`; and the mean of the points.
+    The upper ends are given divided by `upper_scale`, as particles give them
+    (`pylea.pp.particles.ParticleParts`), and their bound is multiplied back."""
 
-    def __init__(self, ledger: Certificate, label: str, share: float, eta: float):
+    def __init__(self, ledger: Certificate, label: str, share: float, eta: float,
+                 upper_scale: float = 1.0):
         self.low = WeightedParticleStream(ledger.share(f"{label}, lower ends", share / 2))
         self.high = WeightedParticleStream(ledger.share(f"{label}, upper ends", share / 2))
         self.eta = eta
+        self.upper_scale = upper_scale
         self._sum = 0.0
 
     def add(self, point: np.ndarray, low: np.ndarray, high: np.ndarray) -> None:
@@ -173,7 +177,7 @@ class _Bracket:
 
     def interval(self) -> tuple[float, float]:
         return (max(0.0, self.low.interval()[0] - self.eta),
-                min(1.0, self.high.interval()[1] + self.eta))
+                min(1.0, self.high.interval()[1] * self.upper_scale + self.eta))
 
     @property
     def mean(self) -> float:
@@ -183,7 +187,7 @@ class _Bracket:
     def stalled(self) -> bool:
         """Whether the rest of the width is within a quarter of the gap between the means
         of the two ends, which more samples do not narrow."""
-        gap = self.high.mean - self.low.mean
+        gap = self.high.mean * self.upper_scale - self.low.mean
         low, high = self.interval()
         return gap > 0 and (high - low) - gap <= gap / 4
 
@@ -245,8 +249,8 @@ def _bracketed_mean(batched: Batched, numerator, *, rel_err: float, confidence: 
     `_Bracket`, half the budget each."""
     rng = np.random.default_rng(seed)
     ledger = Certificate(confidence)
-    top = _Bracket(ledger, "the numerator", 0.5, batched.eta)
-    total = _Bracket(ledger, "the total mass", 0.5, batched.eta)
+    top = _Bracket(ledger, "the numerator", 0.5, batched.eta, batched.upper_scale)
+    total = _Bracket(ledger, "the total mass", 0.5, batched.eta, batched.upper_scale)
     a, b = affine
     low, high = 0.0, 1.0
     met = stalled = False
@@ -266,14 +270,14 @@ def _bracketed_mean(batched: Batched, numerator, *, rel_err: float, confidence: 
             break
     point = top.mean / total.mean if total.mean > 0 else (low + high) / 2
     point = min(max(point, low), high)
-    trace = (f"batched evaluation: parts of {1 << batched.index_bits} samples, "
+    trace = (f"{batched.label}: parts of {1 << batched.index_bits} samples, "
              f"{top.low.n} samples, terms estimated with {batched.inner_samples} inner samples "
              "each",)
     if stalled and not met:
         trace += ("stopped: the intervals of the terms estimated by sampling limit the "
                   "width",)
     return Estimate(a * point + b, low=a * low + b, high=a * high + b,
-                    confidence=confidence, engine="batched", n_samples=top.low.n,
+                    confidence=confidence, engine=batched.engine, n_samples=top.low.n,
                     elapsed=time.perf_counter() - started, target_met=met, trace=trace)
 
 
@@ -364,17 +368,19 @@ def batched_table_seconds(pp: PP, *, rel_err: float, confidence: float,
 def batched_scalar(pp: PP, values: np.ndarray, *, rel_err: float, confidence: float,
                    floor: float | None, max_time: float | None, seed: int | None, what: str,
                    forbidden: np.ndarray | None = None,
-                   affine: tuple[float, float] = (1.0, 0.0), stop=None) -> Estimate:
+                   affine: tuple[float, float] = (1.0, 0.0), stop=None,
+                   source=None) -> Estimate:
     """The certified answer of the batched evaluation to a scalar query of `pp`, a PP
     without inputs: ``sum_o values[o] P(o)`` over the output patterns, mapped by `affine`
     as ``a x + b``, as `pylea.sample.query.certified_scalar` takes these.  Parts of samples
     are drawn until the interval meets `rel_err` on the returned scale or lies below
     `floor`, or `max_time` seconds have passed; `seed` makes the answer reproducible where
-    no deadline stops it; `stop()`, where given, stops it after a part."""
+    no deadline stops it; `stop()`, where given, stops it after a part; the parts come from
+    `source`, as `_certified_mean` takes it."""
     return _certified_mean(pp, lambda part, masses, end: values @ masses, rel_err=rel_err,
                            confidence=confidence, floor=floor, max_time=max_time,
                            seed=seed, what=what, affine=affine, forbidden=forbidden,
-                           stop=stop)
+                           stop=stop, source=source)
 
 
 def batched_mean(pp: PP, *, rel_err: float, confidence: float, floor: float | None,
@@ -416,19 +422,20 @@ def batched_mean(pp: PP, *, rel_err: float, confidence: float, floor: float | No
 
 
 def batched_table(pp: PP, *, rel_err: float, confidence: float, floor: float | None,
-                  max_time: float | None, seed: int | None, what: str, stop=None):
+                  max_time: float | None, seed: int | None, what: str, stop=None,
+                  source=None):
     """The certified answer of the batched evaluation to a table query of `pp`, a PP
     without inputs, as a `pylea.sample.run.TableOutcome` of the normalised contract: the
     mass of every output pattern and the total mass, each a mean of values in ``[0, 1]``
     with its interval, the failure budget split over them, drawn until every pattern's
     share of the total meets `rel_err` or lies below `floor`, which defaults as for a DPP
     (`pylea.sample.query.resolved_floor`), or `max_time` seconds have passed, or `stop()`
-    is true."""
+    is true; the parts come from `source`, as `_certified_mean` takes it."""
     from pylea.sample.query import resolved_floor
     from pylea.sample.run import TableOutcome
 
     started = time.perf_counter()
-    batched = prepared(pp)
+    batched = prepared(pp) if source is None else source
     _refuse_zero_total(batched, pp, what)
     rng = np.random.default_rng(seed)
     floor = resolved_floor(rel_err, floor, pp.output_types())
@@ -461,8 +468,8 @@ def batched_table(pp: PP, *, rel_err: float, confidence: float, floor: float | N
     total_point = 1.0 if total is None else min(max(total.mean, total_low), total_high)
     return TableOutcome(point, lower, upper, total_point, total_low, total_high, floor,
                         numerators[0].n, time.perf_counter() - started, met,
-                        (f"batched evaluation: parts of {1 << batched.index_bits} samples, "
-                         f"{numerators[0].n} samples",), engine="batched")
+                        (f"{batched.label}: parts of {1 << batched.index_bits} samples, "
+                         f"{numerators[0].n} samples",), engine=batched.engine)
 
 
 def _bracketed_table(batched: Batched, entries: int, rng: np.random.Generator, *,
@@ -474,8 +481,9 @@ def _bracketed_table(batched: Batched, entries: int, rng: np.random.Generator, *
 
     ledger = Certificate(confidence)
     share = 1.0 / (entries + 1)
-    masses_of = [_Bracket(ledger, f"entry {k}", share, batched.eta) for k in range(entries)]
-    total = _Bracket(ledger, "the total mass", share, batched.eta)
+    masses_of = [_Bracket(ledger, f"entry {k}", share, batched.eta, batched.upper_scale)
+                 for k in range(entries)]
+    total = _Bracket(ledger, "the total mass", share, batched.eta, batched.upper_scale)
     met = stalled = False
     while True:
         _, masses, ends = _masses(batched, rng, None, what)
@@ -497,7 +505,7 @@ def _bracketed_table(batched: Batched, entries: int, rng: np.random.Generator, *
     point = np.clip(np.array([b.mean for b in masses_of]), lower_ends, upper_ends)
     total_low, total_high = total.interval()
     total_point = min(max(total.mean, total_low), total_high)
-    trace = (f"batched evaluation: parts of {1 << batched.index_bits} samples, "
+    trace = (f"{batched.label}: parts of {1 << batched.index_bits} samples, "
              f"{total.low.n} samples, terms estimated with {batched.inner_samples} inner "
              "samples each",)
     if stalled and not met:
@@ -505,4 +513,4 @@ def _bracketed_table(batched: Batched, entries: int, rng: np.random.Generator, *
                   "width",)
     return TableOutcome(point, lower_ends, upper_ends, total_point, total_low, total_high,
                         floor, total.low.n, time.perf_counter() - started, met, trace,
-                        engine="batched")
+                        engine=batched.engine)

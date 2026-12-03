@@ -149,6 +149,7 @@ class Batched:
 
     engine = "batched"
     label = "batched evaluation"
+    upper_scale = 1.0
 
     def __init__(self, program: PPProgram, describe: Callable[[int, int], str],
                  index_bits: int, sampled: Sequence[int] = (), kappa: int | None = None):
@@ -858,106 +859,16 @@ class _Lowered:
                      rng: np.random.Generator
                      ) -> tuple[Bounded, tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """The bounds per sample of the nested term at op `j`, and the weight its run has,
-        at the point and at the lower and upper ends.  ``2**INNER_BITS`` inner samples per
-        sample of its program, at the sample's arguments, give each sample an empirical
-        Bernstein interval (`pylea.sample.certify.eb_bounds`) holding the term's value with
-        probability at least ``1 - eta``, `eta` its share of `NESTED_ETA`.  Where its
-        program observes something, the interval is the quotient of those of its numerator
-        and of its total, each with half the share, and the weight's lower end is 0 where
-        the total's interval reaches 0.
-
-        Each inner value, a mass of the program at one inner sample, is at most the
-        program's mass at the sample's arguments with every data table that depends on its
-        draws held at 1, a contraction growing with its entries; the interval is that of
-        the inner values divided by this bound, times the bound, so that the bound's range
-        and not 1 sets the interval's width where the values are small."""
+        at the point and at the lower and upper ends (`nested_estimate`), its share of
+        `NESTED_ETA` split over the nested terms a sample computes."""
         from pylea.pp.mean import observes_nothing
 
         term, _, sub_top = instance.terms[j]
-        lowered = self._term_program(site, j)
         program = self.e.program.bodies[term.body]
-        m = 1 << INNER_BITS
-        arguments: dict = {}
-        for w, a in zip(program.inputs, args):
-            v = sub_top.values.get(w)
-            if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
-                assert a is not None and not isinstance(a, Bounded)
-                arguments[v.params[0]] = _repeated(a, m)
-        matrices, _ = lowered.data(rng, arguments)
-        plans, root = lowered._plans(matrices)
-        result = evaluate_certified(plans, root)
-        masses = np.minimum(result.array * math.exp(result.log_scale
-                                                    - lowered.log_mass_bound), 1.0)
-        if not lowered.reads:
-            masses = np.repeat(masses, lowered.N, axis=1)
-        masses = masses.reshape(masses.shape[0], self.N, m)
-        outside = np.ones(masses.shape[0], dtype=bool)
-        outside[list(term.patterns)] = False
-        if (masses[outside] > 0).any():
-            raise ValueError(f"{self.e.describe(instance.body, j)}: its program puts "
-                             "probability on bit patterns that encode no value of its "
-                             "output")
-        observes = not observes_nothing(self.e.program, term.body)
-        ceiling = self._ceiling(site, j, args, sub_top, program)
-        least, span = 0.0, 1.0                  # the range of an expectation's values
-        if term.kind == "prob":
-            numerators = [(masses[1], ceiling[1])]
-        elif term.kind == "probability_mass_function":
-            numerators = [(masses[q], ceiling[q]) for q in term.patterns]
-        else:
-            v = np.asarray(term.values, dtype=float)
-            least, span = float(v.min()), float(v.max() - v.min())
-            scale = (v - least) / span if span > 0 else np.zeros_like(v)
-            numerators = [(np.tensordot(scale, masses[list(term.patterns)], axes=1),
-                           np.tensordot(scale, ceiling[list(term.patterns)], axes=1))]
-        share = NESTED_ETA / self.nested_count / (len(numerators) + int(observes))
-        if observes:
-            total, total_low, total_high = _inner_interval(masses.sum(axis=0), share,
-                                                           ceiling.sum(axis=0))
-        else:
-            total = total_low = total_high = np.ones(self.N)
-        known = total_low > 0
-        points, lows, highs = [], [], []
-        for x, bound in numerators:
-            mean, low, high = _inner_interval(x, share, bound)
-            low = np.where(known, low / np.where(known, total_high, 1.0), 0.0)
-            high = np.where(known, np.minimum(1.0, high / np.where(known, total_low, 1.0)),
-                            1.0)
-            point = np.where(total > 0, mean / np.where(total > 0, total, 1.0), 0.5)
-            points.append(np.clip(point, low, high))
-            lows.append(low)
-            highs.append(high)
-        weight = ((total > 0).astype(float), known.astype(float), np.ones(self.N))
-        if term.kind == "prob":
-            (p,), (low,), (high,) = points, lows, highs
-            return Bounded(Real(p, 1.0 - p), low, high), weight
-        if term.kind == "probability_mass_function":
-            return Bounded(np.stack(points, axis=1), np.stack(lows, axis=1),
-                           np.stack(highs, axis=1)), weight
-        (p,), (low,), (high,) = points, lows, highs
-        return Bounded(Real(least + span * p), least + span * low, least + span * high), weight
-
-    def _ceiling(self, site: _Site, j: int, args: list, sub_top: _Instance,
-                 program: PPBody | Body) -> np.ndarray:
-        """Per output pattern and sample, a bound of the masses the program of the nested
-        term at op `j` gives at any inner sample: its masses at the sample's arguments with
-        every data table depending on its draws held at 1, divided by its mass bound and
-        capped at 1.  Its draws are made with a generator of its own, since only the tables
-        that do not depend on them are read."""
-        bound = self._bound_program(site, j)
-        arguments: dict = {}
-        for w, a in zip(program.inputs, args):
-            v = sub_top.values.get(w)
-            if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
-                arguments[v.params[0]] = a
-        matrices, _ = bound.data(np.random.default_rng(0), arguments)
-        drawn = bound.drawn_slots()
-        matrices = {s: np.ones_like(m) if s in drawn else m for s, m in matrices.items()}
-        plans, root = bound._plans(matrices)
-        result = evaluate_certified(plans, root)
-        ceiling = np.minimum(result.array * math.exp(result.log_scale
-                                                     - bound.log_mass_bound), 1.0)
-        return np.repeat(ceiling, self.N, axis=1) if not bound.reads else ceiling
+        return nested_estimate(
+            term, not observes_nothing(self.e.program, term.body), sub_top, program.inputs,
+            self._term_program(site, j), self._bound_program(site, j), args, self.N,
+            NESTED_ETA / self.nested_count, rng, lambda: self.e.describe(instance.body, j))
 
     def _term(self, instance: _Instance, site: _Site, j: int, args: list,
               rng: np.random.Generator) -> tuple[Numeric, np.ndarray]:
@@ -1039,6 +950,110 @@ def _point(sticks: tuple[Param, ...], support: tuple[int, ...], size: int,
         else:
             out[:, element] = rest
     return out
+
+
+def nested_estimate(term: Term, observes: bool, sub_top: _Instance, inputs: tuple[int, ...],
+                    inner: _Lowered, bound: _Lowered, args: list, n: int, eta: float,
+                    rng: np.random.Generator, where: Callable[[], str],
+                    bits: dict[int, np.ndarray] | None = None
+                    ) -> tuple[Bounded, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """The bounds at each of `n` samples of `term`, a term whose program draws parameters
+    that are sampled, and the weight its run has, at the point and at the lower and upper
+    ends.  `observes` says whether its program observes something; `sub_top` is the
+    analysis of its program's main body, whose input wires are `inputs`; `args` holds the
+    value of each input at each sample, and `bits` the bit of each discrete input varying
+    per sample; `inner` is the program lowered over the samples and ``2**INNER_BITS``
+    inner samples of each, `bound` over the samples alone.  The inner samples give each
+    sample an empirical Bernstein interval (`pylea.sample.certify.eb_bounds`) holding the
+    term's value with probability at least ``1 - eta``.  Where its program observes
+    something, the interval is the quotient of those of its numerator and of its total,
+    each with half the share, and the weight's lower end is 0 where the total's interval
+    reaches 0.  `where` says what a message calls the term.
+
+    Each inner value, a mass of the program at one inner sample, is at most the program's
+    mass at the sample's arguments with every data table that depends on its draws held at
+    1, a contraction growing with its entries; the interval is that of the inner values
+    divided by this bound, times the bound, so that the bound's range and not 1 sets the
+    interval's width where the values are small."""
+    m = 1 << INNER_BITS
+    arguments: dict = {}
+    for w, a in zip(inputs, args):
+        v = sub_top.values.get(w)
+        if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
+            assert a is not None and not isinstance(a, Bounded)
+            arguments[v.params[0]] = _repeated(a, m)
+    inner_bits = None if bits is None else {w: np.repeat(b, m) for w, b in bits.items()}
+    matrices, _ = inner.data(rng, arguments, bits=inner_bits)
+    plans, root = inner._plans(matrices)
+    result = evaluate_certified(plans, root)
+    masses = np.minimum(result.array * math.exp(result.log_scale - inner.log_mass_bound), 1.0)
+    if not inner.reads:
+        masses = np.repeat(masses, inner.N, axis=1)
+    masses = masses.reshape(masses.shape[0], n, m)
+    outside = np.ones(masses.shape[0], dtype=bool)
+    outside[list(term.patterns)] = False
+    if (masses[outside] > 0).any():
+        raise ValueError(f"{where()}: its program puts probability on bit patterns that "
+                         "encode no value of its output")
+    ceiling = _ceiling(bound, sub_top, inputs, args, n, bits)
+    least, span = 0.0, 1.0                  # the range of an expectation's values
+    if term.kind == "prob":
+        numerators = [(masses[1], ceiling[1])]
+    elif term.kind == "probability_mass_function":
+        numerators = [(masses[q], ceiling[q]) for q in term.patterns]
+    else:
+        v = np.asarray(term.values, dtype=float)
+        least, span = float(v.min()), float(v.max() - v.min())
+        scale = (v - least) / span if span > 0 else np.zeros_like(v)
+        numerators = [(np.tensordot(scale, masses[list(term.patterns)], axes=1),
+                       np.tensordot(scale, ceiling[list(term.patterns)], axes=1))]
+    share = eta / (len(numerators) + int(observes))
+    if observes:
+        total, total_low, total_high = _inner_interval(masses.sum(axis=0), share,
+                                                       ceiling.sum(axis=0))
+    else:
+        total = total_low = total_high = np.ones(n)
+    known = total_low > 0
+    points, lows, highs = [], [], []
+    for x, ceiling_x in numerators:
+        mean, low, high = _inner_interval(x, share, ceiling_x)
+        low = np.where(known, low / np.where(known, total_high, 1.0), 0.0)
+        high = np.where(known, np.minimum(1.0, high / np.where(known, total_low, 1.0)), 1.0)
+        point = np.where(total > 0, mean / np.where(total > 0, total, 1.0), 0.5)
+        points.append(np.clip(point, low, high))
+        lows.append(low)
+        highs.append(high)
+    weight = ((total > 0).astype(float), known.astype(float), np.ones(n))
+    if term.kind == "prob":
+        (p,), (low,), (high,) = points, lows, highs
+        return Bounded(Real(p, 1.0 - p), low, high), weight
+    if term.kind == "probability_mass_function":
+        return Bounded(np.stack(points, axis=1), np.stack(lows, axis=1),
+                       np.stack(highs, axis=1)), weight
+    (p,), (low,), (high,) = points, lows, highs
+    return Bounded(Real(least + span * p), least + span * low, least + span * high), weight
+
+
+def _ceiling(bound: _Lowered, sub_top: _Instance, inputs: tuple[int, ...], args: list,
+             n: int, bits: dict[int, np.ndarray] | None) -> np.ndarray:
+    """Per output pattern and each of `n` samples, a bound of the masses the program of a
+    nested term gives at any inner sample: its masses at the sample's arguments with every
+    data table depending on its draws held at 1, divided by its mass bound and capped at
+    1.  Its draws are made with a generator of its own, since only the tables that do not
+    depend on them are read."""
+    arguments: dict = {}
+    for w, a in zip(inputs, args):
+        v = sub_top.values.get(w)
+        if isinstance(v, Opaque) and v.params and v.params[0].kind == "argument":
+            arguments[v.params[0]] = a
+    matrices, _ = bound.data(np.random.default_rng(0), arguments, bits=bits)
+    drawn = bound.drawn_slots()
+    matrices = {s: np.ones_like(m) if s in drawn else m for s, m in matrices.items()}
+    plans, root = bound._plans(matrices)
+    result = evaluate_certified(plans, root)
+    ceiling = np.minimum(result.array * math.exp(result.log_scale - bound.log_mass_bound),
+                         1.0)
+    return np.repeat(ceiling, n, axis=1) if not bound.reads else ceiling
 
 
 def _component(point: np.ndarray, index: int) -> Real:

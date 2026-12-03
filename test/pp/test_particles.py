@@ -467,3 +467,31 @@ def test_smc_gives_the_distribution_of_a_pp_the_batched_evaluation_computes_too(
     d = distribution(posterior_theta, abs_err=0.01, seed=0, method="smc")
     estimate = d.cdf(0.3)
     assert d.engine == "smc" and estimate.low <= float(beta.cdf(0.3, 3, 8)) <= estimate.high
+
+
+def test_a_term_estimated_by_sampling_is_bracketed_by_particles(monkeypatch):
+    import pylea.pp.batched as batched
+    from test.pp.test_nested import spread, threshold
+
+    monkeypatch.setattr(batched, "INNER_BITS", 9)
+    assert "TermNested" in unfolded(threshold.program(), threshold._describe).named()
+    # 1/2 + x/2 <= 0.6 for x <= 0.2, and 1/2 + x/2 is uniform on [1/2, 1].
+    with pytest.warns(UserWarning):
+        estimate = prob(threshold, method="smc", rel_err=0.1, seed=0, max_time=30)
+    assert estimate.engine == "smc" and estimate.low <= 0.2 <= estimate.high < 1.0
+    with pytest.warns(UserWarning):
+        d = distribution(spread, method="smc", abs_err=0.05, seed=0, max_time=30)
+    for t in (0.6, 0.75, 0.9):
+        assert d.cdf(t).low <= 2 * t - 1 <= d.cdf(t).high
+
+
+def test_particles_refuse_a_map_of_a_term_estimated_by_sampling_naming_the_step():
+    from test.pp.test_nested import probit
+
+    @PP
+    def mapped() -> Bool:
+        t = prob(probit, Probability.beta(1, 1))
+        return flip(t.map(np.sqrt, data_type=Probability))
+
+    with pytest.raises(ValueError, match="nothing bounds a map of such a value"):
+        prob(mapped, method="smc", seed=0)

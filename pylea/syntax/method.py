@@ -686,11 +686,12 @@ class _ParticlesLane:
             return table_run(program, report, run_sequence, rel_err=c.rel_err,
                              confidence=c.confidence, floor=self._floor,
                              normalised_contract=self.normalised_contract,
-                             deadline=deadline, stop=stop)
+                             deadline=deadline, stop=stop, pp=self.pp, seed=c.seed)
         assert self.values is not None
         return scalar_run(program, report, run_sequence, self.values, rel_err=c.rel_err,
                           confidence=c.confidence, floor=c.floor, deadline=deadline,
-                          forbidden=self.forbidden, affine=self.affine, stop=stop)
+                          forbidden=self.forbidden, affine=self.affine, stop=stop,
+                          pp=self.pp, seed=c.seed)
 
 
 def report_missed_target(result, contract: Contract, what: str, target_met: bool,

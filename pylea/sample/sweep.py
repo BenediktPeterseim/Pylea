@@ -465,11 +465,11 @@ class SweepProgram:
 
     def _execute(self, blocks: int, n: int, rng: np.random.Generator, *,
                  resample: bool, squares: bool, record_stages: bool,
-                 keep: tuple[int, ...] | None = None):
+                 keep: tuple | None = None):
         """The op loop over ``blocks * n`` particles; see `run` and `run_blocks`.  With
         `keep`, of one block without resampling, also each particle's weight, its output
-        pattern and the planes of the wires in `keep`, which a subclass reads for outputs
-        that are not bits."""
+        pattern and the planes held under the keys in `keep`, which a subclass reads for
+        outputs that are not bits."""
         if record_stages and blocks != 1:
             raise ValueError("stage recording is defined for a single sweep")
         total_n = blocks * n
