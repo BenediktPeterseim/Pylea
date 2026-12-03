@@ -228,11 +228,11 @@ def test_expectation_and_probability_mass_function_of_a_pp_by_engine_two():
 
     cdf = stats.beta(2, 8).cdf
     exact = [cdf(0.1), cdf(0.3) - cdf(0.1), 1 - cdf(0.3)]
-    pmf = probability_mass_function(banded, rel_err=0.1, seed=2)
+    pmf = probability_mass_function(banded, method="batched", rel_err=0.1, seed=2)
     for k, e in enumerate((0, 1, 2)):
         assert pmf[e].engine == "batched" and pmf[e].low <= exact[k] <= pmf[e].high
-    mean = expectation(banded, rel_err=0.05, seed=3)
-    assert mean.low <= exact[1] + 2 * exact[2] <= mean.high
+    mean = expectation(banded, method="batched", rel_err=0.05, seed=3)
+    assert mean.engine == "batched" and mean.low <= exact[1] + 2 * exact[2] <= mean.high
 
 
 def test_exact_on_a_pp_elimination_refuses_raises_naming_the_parameter_and_smc_samples_it():
