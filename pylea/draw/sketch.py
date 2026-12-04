@@ -12,6 +12,14 @@ argument list, op result list and interface list that touches any of them.  A gr
 wires are read or produced separately anywhere is drawn as separate dots instead, which is
 what an op over single bits requires.
 
+`record_groups` names records, each by a label and the wires of each of its fields.  A
+record is drawn as one dot for its fields that no op reads or produces on its own, which
+stands wherever the whole record appears, as one contiguous run in its own order: in an
+interface list, or among the arguments or results of an op, as of a call passing the
+record on.  A field read or produced on its own anywhere is drawn as its own dot, and
+wherever the whole record appears it is drawn there beside the record's dot.  A record of
+many fields, each read by a few ops, so shows those fields and one dot for the rest.
+
 `op_groups` names tuples of ops that one call of the source recorded.  Where they all read
 nothing and are all constants or all uniform choices, they are drawn as one box, as a
 single op producing all of their results is: such a value is recorded one bit at a time
@@ -208,6 +216,79 @@ def _per_bit_glyph(b, ops: tuple[int, ...], label: str) -> tuple[GlyphKind, str]
     return GlyphKind.BOX, label or str(value)
 
 
+@dataclass(frozen=True, slots=True)
+class _Record:
+    """A record drawn with one dot: its label, its wires in order, its fields drawn apart,
+    and the wires of its other fields, which its dot stands for."""
+
+    label: str
+    wires: tuple[int, ...]
+    apart: tuple[tuple[int, ...], ...]
+    rest: tuple[int, ...]
+
+
+def _lists(b, joined: Iterable[tuple[int, ...]]) -> list[tuple[int, ...]]:
+    """The interface lists of `b` and the argument and result lists of its ops, the
+    results of the ops of each tuple of `joined` counting as one list, since those ops are
+    drawn as one box."""
+    joined = list(joined)
+    apart = set(j for ops in joined for j in ops)
+    return ([b.inputs, b.outputs]
+            + [ws for j, op in enumerate(b.ops) if j not in apart
+               for ws in (op.args, op.outs)]
+            + [tuple(w for j in ops for w in b.ops[j].outs) for ops in joined])
+
+
+def _records(b, candidates, lists) -> list[_Record]:
+    """The records of `candidates`, each a label and the wires of each of its fields, that
+    are drawn with a dot: those sharing no wire with an earlier one, of two fields or more,
+    of which some field is never read or produced on its own in `lists`.  Here the record
+    is the input, and an op reads two of its fields:
+
+        >>> from pylea.ir.body import BodyBuilder
+        >>> builder = BodyBuilder()
+        >>> x, y, z = builder.fresh(), builder.fresh(), builder.fresh()
+        >>> (both,) = builder.emit(Prim.and_(), (x, y))
+        >>> b = builder.finish((x, y, z), (both,))
+        >>> _records(b, [("e", ((x,), (y,), (z,)))], _lists(b, ()))
+        [_Record(label='e', wires=(0, 1, 2), apart=((0,), (1,)), rest=(2,))]
+    """
+    found: list[tuple[str, tuple[tuple[int, ...], ...]]] = []
+    taken: set[int] = set()
+    n = len(_kinds(b))
+    for label, fields in candidates:
+        fields = tuple(tuple(f) for f in fields)
+        wires = tuple(w for f in fields for w in f)
+        if (len(fields) < 2 or len(set(wires)) != len(wires)
+                or not all(0 <= w < n for w in wires) or taken.intersection(wires)):
+            continue
+        found.append((label, fields))
+        taken.update(wires)
+    field_of = {w: (k, f) for k, (_, fields) in enumerate(found) for f in fields for w in f}
+    whole = [tuple(w for f in fields for w in f) for _, fields in found]
+    apart: list[set[tuple[int, ...]]] = [set() for _ in found]
+    for ws in lists:
+        i = 0
+        while i < len(ws):
+            hit = field_of.get(ws[i])
+            if hit is None:
+                i += 1
+                continue
+            k, f = hit
+            if tuple(ws[i:i + len(whole[k])]) == whole[k]:
+                i += len(whole[k])
+                continue
+            apart[k].add(f)
+            i += 1
+    records = []
+    for k, (label, fields) in enumerate(found):
+        rest = tuple(w for f in fields if f not in apart[k] for w in f)
+        if rest:
+            records.append(_Record(label, whole[k],
+                                   tuple(f for f in fields if f in apart[k]), rest))
+    return records
+
+
 def _accepted_groups(b, candidates: Iterable[tuple[int, ...]],
                      in_segments, out_segments,
                      joined: Iterable[tuple[int, ...]] = ()) -> list[tuple[int, ...]]:
@@ -233,12 +314,7 @@ def _accepted_groups(b, candidates: Iterable[tuple[int, ...]],
         groups.append(g)
         taken.update(g)
 
-    joined = list(joined)
-    apart = set(j for ops in joined for j in ops)
-    lists = ([b.inputs, b.outputs]
-             + [ws for j, op in enumerate(b.ops) if j not in apart
-                for ws in (op.args, op.outs)]
-             + [tuple(w for j in ops for w in b.ops[j].outs) for ops in joined])
+    lists = _lists(b, joined)
 
     # One pass over each list checks every group at once: the groups share no wire, so a
     # run matching one group holds no wire of another, and stepping past it skips nothing
@@ -269,10 +345,19 @@ def _accepted_groups(b, candidates: Iterable[tuple[int, ...]],
     return [g for g in groups if g in accepted]
 
 
-def _runs(ws, group_of) -> list[int]:
-    """The first wire of each run of `ws`, an accepted group passing as a single run."""
+def _runs(ws, group_of, record_of=None) -> list[int]:
+    """The first wire of each run of `ws`, an accepted group passing as a single run, and
+    a whole record of `record_of` as the run of its dot followed by those of its fields
+    drawn apart."""
     runs, i = [], 0
     while i < len(ws):
+        r = record_of.get(ws[i]) if record_of else None
+        if r is not None and tuple(ws[i:i + len(r.wires)]) == r.wires:
+            runs.append(r.rest[0])
+            for f in r.apart:
+                runs += _runs(f, group_of)
+            i += len(r.wires)
+            continue
         g = group_of.get(ws[i])
         runs.append(ws[i])
         i += len(g) if g is not None else 1
@@ -290,7 +375,8 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
               input_names=None, output_names=None, title: str = "",
               wire_groups: Iterable[tuple[int, ...]] = (),
               input_widths=None, output_widths=None,
-              op_groups: Iterable[tuple[int, ...]] = (), wire_names=None) -> Sketch:
+              op_groups: Iterable[tuple[int, ...]] = (), wire_names=None,
+              record_groups=()) -> Sketch:
     """The dot diagram of one body of `prog`, the root where `body` is left out.
 
     `body_names` names a called body and `op_names` an op of this body, both by index.  A
@@ -305,7 +391,8 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
     variable drawn as separate dots labels each of them by position, as ``name[0]``.
     `wire_names` maps the wires of a variable, as a tuple, to the label of its dot, which
     stands beside it; a variable at the interface is labelled at the edge instead, where its
-    interface position has a label.
+    interface position has a label.  `record_groups` names records, each a label and the
+    wires of each of its fields; see the module docstring for how one is drawn.
 
         >>> from pylea import DPP, Bool, flip
         >>> @DPP
@@ -325,7 +412,11 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
     in_segments = segments(b.inputs, input_widths, "input")
     out_segments = segments(b.outputs, output_widths, "output")
     per_bit = _per_bit_values(b, op_groups)
-    accepted = _accepted_groups(b, wire_groups, in_segments, out_segments, per_bit)
+    records = _records(b, record_groups, _lists(b, per_bit))
+    record_of = {w: r for r in records for w in r.wires}
+    rest_of = {w: r for r in records for w in r.rest}
+    accepted = _accepted_groups(b, [g for g in wire_groups if not rest_of.keys() & set(g)],
+                                in_segments, out_segments, per_bit)
     group_of = {w: g for g in accepted for w in g}
 
     nodes: list[Node] = []
@@ -335,11 +426,14 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
     for w in range(len(kinds)):
         if w in node_of:
             continue
-        run = group_of.get(w, (w,))
+        r = rest_of.get(w)
+        run = r.rest if r is not None else group_of.get(w, (w,))
         for u in run:
             node_of[u] = len(nodes)
-        dot = GlyphKind.DOT if isinstance(kinds[w], int) else GlyphKind.CONTINUOUS
-        nodes.append(Node(dot, dot_label.get(run, ""), wire=run[0]))
+        discrete = all(isinstance(kinds[u], int) for u in run)
+        dot = GlyphKind.DOT if discrete else GlyphKind.CONTINUOUS
+        nodes.append(Node(dot, r.label if r is not None else dot_label.get(run, ""),
+                          wire=run[0]))
 
     later = {j for ops in per_bit for j in ops[1:]}
     joined = {ops[0]: ops for ops in per_bit}
@@ -363,7 +457,8 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
             kind = GlyphKind.CALL
             label = display_name(op_names.get(j)
                                  or body_names.get(op.callee, f"body#{op.callee}"))
-        arg_runs, out_runs = _runs(args, group_of), _runs(outs, group_of)
+        arg_runs = _runs(args, group_of, record_of)
+        out_runs = _runs(outs, group_of, record_of)
         box = len(nodes)
         nodes.append(Node(kind, label, len(arg_runs), len(out_runs), op=j))
         edges += [Edge(node_of[a], 0, box, p) for p, a in enumerate(arg_runs)]
@@ -382,7 +477,17 @@ def sketch_of(prog: Program, body: int | None = None, body_names=None, op_names=
 
     for interface, names, entering in ((in_segments, input_names, True),
                                        (out_segments, output_names, False)):
+        marked: set[_Record] = set()
         for position, segment in enumerate(interface):
+            r = rest_of.get(segment[0]) if segment else None
+            if r is not None:
+                # A field of a record's dot: one marker for the record, labelled at the
+                # edge, so not beside its dot as well.
+                if r not in marked:
+                    marked.add(r)
+                    nodes[node_of[r.rest[0]]] = replace(nodes[node_of[r.rest[0]]], label="")
+                    marker(r.label, entering, node_of[r.rest[0]])
+                continue
             name = names.get(position, "")
             if name:
                 # Labelled at the edge, so not beside its dot as well.

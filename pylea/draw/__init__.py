@@ -129,7 +129,7 @@ def diagram_of(prog: Program, body: int | None = None, body_names=None, op_names
                style: Style | None = None,
                sweeps: int | None = None,
                wire_groups=(), input_widths=None, output_widths=None,
-               op_groups=(), wire_names=None) -> Diagram:
+               op_groups=(), wire_names=None, record_groups=()) -> Diagram:
     """The dot diagram of one definition of `prog`, the main function where `body` is
     left out.
 
@@ -141,7 +141,9 @@ def diagram_of(prog: Program, body: int | None = None, body_names=None, op_names
     constant or of one uniform choice; `input_widths` and `output_widths` give the number
     of wires of each interface variable, one wire each where left out; and `input_names`
     and `output_names` label the variable at each interface position.  `wire_names` maps
-    the wires of a variable, as a tuple, to a label written beside its dot.  `style` sets
+    the wires of a variable, as a tuple, to a label written beside its dot.
+    `record_groups` names records, each a label and the wires of each of its fields, drawn
+    as one dot for the fields no assignment reads or produces on its own.  `style` sets
     the sizes and `sweeps` bounds the ordering step of the layout.
 
         >>> from pylea import DPP, Bool, flip
@@ -154,7 +156,7 @@ def diagram_of(prog: Program, body: int | None = None, body_names=None, op_names
     style = style or Style()
     sketch = sketch_of(prog, body, body_names, op_names, input_names,
                        output_names, title, wire_groups, input_widths, output_widths,
-                       op_groups, wire_names)
+                       op_groups, wire_names, record_groups)
     return Diagram(sketch, place(sketch, style, sweeps), style)
 
 

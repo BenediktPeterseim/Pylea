@@ -238,8 +238,10 @@ class _Recording(NamedTuple):
     definition or a constant; `op_groups` the positions of the steps one call recorded,
     where it recorded several; `wire_groups` the wires of each variable of several bits;
     `program_calls` the positions of the steps calling another definition, as opposed to
-    an operation of the language computed by a circuit of its own; and `made` the wires of
-    each input and of each variable a step returned.
+    an operation of the language computed by a circuit of its own; `made` the wires of
+    each input and of each variable a step returned; and `records` each record that
+    entered or left the body, as an input, an argument or result of a call or a value
+    returned, with its name and the wires of each of its fields.
     """
 
     root: Any
@@ -250,6 +252,7 @@ class _Recording(NamedTuple):
     wire_groups: tuple[tuple[int, ...], ...]
     program_calls: frozenset[int]
     made: frozenset[tuple[int, ...]]
+    records: tuple[tuple[str, tuple[tuple[int, ...], ...]], ...] = ()
 
 
 class _Recorder:
@@ -257,7 +260,7 @@ class _Recorder:
     `_Recording` is made once it has returned."""
 
     __slots__ = ("builder", "slot_bodies", "callee_index", "slot_names", "op_names",
-                 "op_groups", "groups", "program_calls", "made", "input_wires")
+                 "op_groups", "groups", "program_calls", "made", "input_wires", "records")
 
     def __init__(self, builder, slot_bodies: list) -> None:
         self.builder = builder
@@ -275,6 +278,7 @@ class _Recorder:
         self.program_calls: set[int] = set()
         self.made: set[tuple[int, ...]] = set()
         self.input_wires: tuple[int, ...] = ()
+        self.records: list[tuple[str, tuple[tuple[int, ...], ...]]] = []
 
 
 class _Assembly(NamedTuple):
@@ -282,8 +286,9 @@ class _Assembly(NamedTuple):
     index.
 
     `body_names` names a called body, `op_names` the ops of a body by position,
-    `op_groups` the ops one call recorded where it recorded several, and `wire_groups` the
-    wires of each variable of more than one bit.
+    `op_groups` the ops one call recorded where it recorded several, `wire_groups` the
+    wires of each variable of more than one bit, and `record_groups` the records that
+    entered or left a body, as `_Recording.records` holds them.
     """
 
     program: Any
@@ -291,6 +296,7 @@ class _Assembly(NamedTuple):
     op_names: dict[int, dict[int, str]]
     op_groups: dict[int, tuple[tuple[int, ...], ...]]
     wire_groups: dict[int, tuple[tuple[int, ...], ...]]
+    record_groups: dict[int, tuple[tuple[str, tuple[tuple[int, ...], ...]], ...]]
 
 
 def _carried_table(table: dict, remap: dict[int, int]) -> dict:
@@ -407,6 +413,28 @@ def _shaped(values, shape):
     if fields is None:
         return next(values)
     return shape(*(_shaped(values, t) for _, t in fields))
+
+
+def _record_spans(names, shapes) -> list[tuple[str, int, int]]:
+    """Per record of more than one field among `shapes`, parameters or values returned,
+    ``(name, first, n)``: its name in `names` where it has one, its class's otherwise; the
+    position of its first input or output among those `shapes` stand for; and their
+    number."""
+    spans, at = [], 0
+    for i, shape in enumerate(shapes):
+        n = len(_flat_names("", shape))
+        if _is_record_class(shape) and n > 1:
+            spans.append((names[i] if i < len(names) and names[i] else shape.__name__,
+                          at, n))
+        at += n
+    return spans
+
+
+def _record_wires(names, shapes, variables) -> list[tuple[str, tuple[tuple[int, ...], ...]]]:
+    """Each record among `shapes`, as `_record_spans` finds them, with the wires of each of
+    its fields, `variables` holding one variable per input or output."""
+    return [(name, tuple(v._wires() for v in variables[first:first + n]))
+            for name, first, n in _record_spans(names, shapes)]
 
 
 # The definition being traced in the current thread or task.  A `ContextVar` keeps
@@ -562,6 +590,9 @@ class Traced(ABC):
             # Set before the function runs: a call of this definition inside its own body
             # reads its input types before the call is refused.
             inputs = self.__input_variables = self._begin_tracing(input_types)
+            if self._has_record_parameters():
+                self.__recorder.records += _record_wires(self.__parameter_names, shapes,
+                                                         inputs)
             flat = iter(inputs)
             arguments = tuple(_shaped(flat, shape) for shape in shapes)
             result, values = _names.call_reading(function,
@@ -654,12 +685,16 @@ class Traced(ABC):
         recorder = self.__recorder
         for v in self.output_variables():
             self._group(v)
+        if self._has_record_outputs():
+            recorder.records += _record_wires((), self._output_shapes(),
+                                              self.output_variables())
         output_wires = tuple(w for v in self.output_variables() for w in v._wires())
         self.__recording = _Recording(
             recorder.builder.finish(recorder.input_wires, output_wires),
             tuple(recorder.callee_index), recorder.slot_names, recorder.op_names,
             tuple(recorder.op_groups), tuple(dict.fromkeys(recorder.groups)),
-            frozenset(recorder.program_calls), frozenset(recorder.made))
+            frozenset(recorder.program_calls), frozenset(recorder.made),
+            tuple(dict.fromkeys(recorder.records)))
         del self.__recorder
 
     @staticmethod
@@ -744,6 +779,10 @@ class Traced(ABC):
         for x in outputs:
             self._group(x)
             recorder.made.add(x._wires())
+        if calls_a_definition and f._has_record_parameters():
+            recorder.records += _record_wires(f.parameter_names(), f._parameter_shapes(), args)
+        if calls_a_definition and f._has_record_outputs():
+            recorder.records += _record_wires((), f._output_shapes(), outputs)
 
         if len(outputs) > 1:
             return outputs
@@ -893,7 +932,10 @@ class Traced(ABC):
         Every variable is a dot and every assignment is a box, read bottom to top from
         the inputs to the outputs.  A variable of several bits is one dot wherever its
         bits appear only together, and separate dots where an assignment reads or produces
-        one of them alone, as the selections of a `match` do.  A call is one box carrying
+        one of them alone, as the selections of a `match` do.  A record is one dot for its
+        fields that no assignment reads or produces on its own, labelled with the record's
+        name, wherever the whole record is taken in, passed to a call or returned; a field
+        read or produced on its own is a dot of its own.  A call is one box carrying
         the name of the definition it calls; there is no nesting, so a called one is drawn
         by asking it for its own diagram.  In a PP, a continuous variable is an open dot.  Keyword arguments go to `pylea.draw.diagram_of`.
 
@@ -935,10 +977,25 @@ class Traced(ABC):
                         input_widths=tuple(t._n_wires() for t in self.input_types()),
                         output_widths=tuple(t._n_wires() for t in self.output_types()),
                         wire_groups=assembly.wire_groups.get(root, ()),
+                        record_groups=self._record_labels(
+                            assembly.record_groups.get(root, ())),
                         op_groups=assembly.op_groups.get(root, ()),
                         wire_names=self._labels(),
                         title=self.name())
         return diagram_of(assembly.program, **_overridden(supplied, kwargs))
+
+    def _record_labels(self, records) -> tuple[tuple[str, tuple[tuple[int, ...], ...]], ...]:
+        """`records`, as `_Recording.records` holds them, each labelled by the name its
+        fields share in this definition, ``e`` where they are ``e.a``, ``e.b``, ..., and by
+        the name recorded with it otherwise."""
+        labels = self._labels()
+        out = []
+        for name, fields in records:
+            heads = {labels[f].split(".")[0] if "." in labels.get(f, "") else None
+                     for f in fields}
+            shared = next(iter(heads)) if len(heads) == 1 else None
+            out.append((shared or name, fields))
+        return tuple(out)
 
     def _is_traced(self) -> bool:
         """Whether this definition was traced from a function, rather than made from a
@@ -1000,13 +1057,18 @@ class Traced(ABC):
         groups = {program.root: tuple(x._wires()
                                       for x in self.input_variables() + self.output_variables()
                                       if len(x._wires()) > 1)}
+        records = {program.root: tuple(
+            _record_wires(self.parameter_names(), self._parameter_shapes(),
+                          self.input_variables())
+            + _record_wires((), self._output_shapes(), self.output_variables()))}
         if labels_from is None:
-            self.__assembly = _Assembly(program, {}, {}, {}, groups)
+            self.__assembly = _Assembly(program, {}, {}, {}, groups, records)
         else:
             old = labels_from._assembled()
             self.__assembly = _Assembly(
                 program, {old.program.root: labels_from.name(), **old.body_names},
-                dict(old.op_names), dict(old.op_groups), {**old.wire_groups, **groups})
+                dict(old.op_names), dict(old.op_groups), {**old.wire_groups, **groups},
+                {**old.record_groups, **records})
         self.__output_names = output_names
         self.__labels = {}
         self._new_caches()
@@ -1042,6 +1104,7 @@ class Traced(ABC):
         op_names: dict[int, dict[int, str]] = {}
         op_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
         wire_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
+        record_groups: dict[int, tuple] = {}
 
         stack: list[tuple[Traced, Any]] = [(self, iter(enumerate(self._recording().callees)))]
         while stack:
@@ -1056,6 +1119,7 @@ class Traced(ABC):
                 op_names[at] = dict(recording.op_names)
                 op_groups[at] = recording.op_groups
                 wire_groups[at] = recording.wire_groups
+                record_groups[at] = recording.records
                 continue
             slot, g = step
             named.setdefault(g, d._recording().slot_names[slot])
@@ -1073,12 +1137,14 @@ class Traced(ABC):
             op_names.update((offset + i, e) for i, e in given.op_names.items())
             op_groups.update((offset + i, e) for i, e in given.op_groups.items())
             wire_groups.update((offset + i, e) for i, e in given.wire_groups.items())
+            record_groups.update((offset + i, e) for i, e in given.record_groups.items())
 
         body_names.update((index[g], name) for g, name in named.items())
         program, remap = self._interned(bodies, index[self])
         return _Assembly(program, _carried_table(body_names, remap),
                          _carried_table(op_names, remap), _carried_table(op_groups, remap),
-                         _carried_table(wire_groups, remap))
+                         _carried_table(wire_groups, remap),
+                         _carried_table(record_groups, remap))
 
     def __repr__(self) -> str:
         """The name of this definition and its signature, as the definition would be written.
@@ -1236,6 +1302,7 @@ class Traced(ABC):
         op_names: dict[int, dict[int, str]] = {}
         op_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
         wire_groups: dict[int, tuple[tuple[int, ...], ...]] = {}
+        record_groups: dict[int, tuple] = {}
         for new, (original, path) in moved.origins.items():
             shift = moved.positions.get(path) if path is not None else None
 
@@ -1251,10 +1318,15 @@ class Traced(ABC):
                                        for group in old.op_groups[original])
             if original in old.wire_groups:
                 wire_groups[new] = old.wire_groups[original]
+            if original in old.record_groups:
+                record_groups[new] = old.record_groups[original]
         root = made.program.root
         wire_groups[root] = tuple(dict.fromkeys(wire_groups.get(root, ())
                                                 + made.wire_groups.get(root, ())))
-        return _Assembly(made.program, body_names, op_names, op_groups, wire_groups)
+        record_groups[root] = tuple(dict.fromkeys(record_groups.get(root, ())
+                                                  + made.record_groups.get(root, ())))
+        return _Assembly(made.program, body_names, op_names, op_groups, wire_groups,
+                         record_groups)
 
     def _labels(self) -> dict[tuple[int, ...], str]:
         """The label of each variable of the main definition with a name, keyed by its

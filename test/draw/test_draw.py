@@ -12,6 +12,7 @@ import random
 import shutil
 import subprocess
 import xml.etree.ElementTree as ElementTree
+from typing import NamedTuple
 
 import pytest
 
@@ -527,6 +528,53 @@ def test_a_parameter_of_several_bits_is_one_named_position():
 
     assert picked._input_labels() == {0: "door"}
     assert ">door<" in picked.diagram().svg()
+
+
+class Events(NamedTuple):
+    a: Bool
+    b: Bool
+    c: Bool
+    d: Bool
+
+
+@DPP
+def first_two(e: Events) -> Bool:
+    return e.a & e.b
+
+
+def _markers(sketch) -> list[str]:
+    return sorted(n.label for n in sketch.nodes if n.kind is GlyphKind.BOUNDARY and n.label)
+
+
+def _dots(sketch) -> list[str]:
+    return sorted(n.label for n in sketch.nodes if n.kind is GlyphKind.DOT)
+
+
+def test_a_record_is_one_dot_for_the_fields_nothing_reads_on_its_own():
+    sketch = first_two.diagram().sketch
+    # e.a and e.b are read by the conjunction, so drawn on their own; e.c and e.d are one
+    # dot, the record's, labelled at its input marker
+    assert _markers(sketch) == ["e", "e.a", "e.b"]
+    assert len(_dots(sketch)) == 4                  # e.a, e.b, the record's, the result
+
+
+def test_a_record_passed_on_whole_is_one_wire_beside_its_fields_read_on_their_own():
+    @DPP
+    def passed_on(e: Events) -> Bool:
+        return first_two(e) | e.c
+
+    sketch = passed_on.diagram().sketch
+    (call,) = [n for n in sketch.nodes if n.kind is GlyphKind.CALL]
+    assert call.n_in == 2                           # the record's dot, and e.c
+    assert _markers(sketch) == ["e", "e.c"]
+
+
+def test_a_record_every_field_of_which_is_read_on_its_own_has_no_dot_of_its_own():
+    @DPP
+    def any_of(e: Events) -> Bool:
+        return e.a | e.b | e.c | e.d
+
+    assert _markers(any_of.diagram().sketch) == ["e.a", "e.b", "e.c", "e.d"]
 
 
 def test_a_model_declaring_its_types_by_argument_labels_no_input():
