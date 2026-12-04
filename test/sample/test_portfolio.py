@@ -283,7 +283,7 @@ def test_the_subprocess_prediction_is_computed_once_per_model_and_kappa(monkeypa
             self.started = time.monotonic()
 
         def response(self, timeout=None):
-            return {"predicted_ms": 1500.0}
+            return {"predicted_ms": 1500.0, "propagated": False}
 
         def kill(self):
             pass
@@ -733,3 +733,31 @@ def test_dead_steps_do_not_inflate_the_predicted_exact_time():
 
     estimate = prob(answer_beside_a_dead_grid, seed=0)
     assert estimate.engine == "exact" and float(estimate) == pytest.approx(0.3, rel=1e-12)
+
+
+@pytest.mark.parametrize("parts, answer, in_subprocess", [
+    (22, 0.3, False),           # a small DPP: the greedy probe runs first, in this process
+    (64, 1e-3, True),           # a large one: the pilot first, then the probe in a subprocess
+])
+def test_steps_that_constant_coin_flips_decide_do_not_inflate_the_predicted_exact_time(
+        parts, answer, in_subprocess):
+    # Whether at least two parts fail, written as the OR of every pair failing, which a
+    # greedy tree over the program as traced prices at seconds to hours, read only
+    # together with a coin flip of probability 0, as a setting of a model switches a
+    # system off: the exact engine's simplification removes it before contracting, so
+    # the probe, missing the fast path on the live program, prices the program with its
+    # constants propagated, and the query is answered exactly.
+    import itertools
+
+    @DPP
+    def answer_beside_a_switched_off_system() -> Bool:
+        failed = [flip(0.5) for _ in range(parts)]
+        two_failed = Bool.any([a & b for a, b in itertools.combinations(failed, 2)])
+        switched_off = flip(0.0)
+        return flip(answer) | (switched_off & two_failed)
+
+    estimate = prob(answer_beside_a_switched_off_system, seed=0)
+    assert estimate.engine == "exact"
+    assert float(estimate) == pytest.approx(answer, rel=1e-12)
+    lines = [line for line in estimate.trace if "constants propagated" in line]
+    assert lines and all(("in a subprocess" in line) == in_subprocess for line in lines)

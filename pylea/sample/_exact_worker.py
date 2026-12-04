@@ -8,8 +8,10 @@ compile_kwargs, name)`` with `program` a `pylea.ir.program.Program` and `name` t
 name, for messages, and one pickled response on stdout.  Mode ``"evaluate"`` compiles with
 the full ladder and evaluates, responding with `array` and `scale` as
 `pylea.syntax.compiled.Compiled.matrix` returns them, plus `trace`; mode ``"predict"``
-compiles a greedy plan of the program without its dead steps (`live`) and responds with
-`predicted_ms`, so the portfolio
+compiles a greedy plan of the program without its dead steps (`live`), and where its
+prediction misses the portfolio algorithm's fast path also of the program with its
+constants propagated (`propagated`), and responds with `predicted_ms` and `propagated`,
+as `refined_prediction` gives them, so the portfolio
 algorithm can budget the predictor by killing this process; mode ``"importance"`` takes
 for `program` the split program of `pylea.syntax.importance`, the number of variables and
 whether the DPP conditions on nothing, and responds with the `parts` of
@@ -30,6 +32,8 @@ starts.  It starts no process before it has read the request, and once it has re
 end of its standard input stops it, since the parent keeps that open while it waits.
 """
 from __future__ import annotations
+
+import math
 
 
 def evaluate_program(program, compile_kwargs: dict, name: str | None = None):
@@ -76,6 +80,35 @@ def probe_compile_kwargs(compile_kwargs: dict) -> dict:
             "kappa": compile_kwargs.get("kappa", DEFAULT_KAPPA)}
 
 
+def propagated(program):
+    """`live(program)` with its constants propagated: the fixpoint of the rules
+    `pylea.simplify.dce`, `pylea.simplify.inline` (of bodies called once),
+    `pylea.simplify.const_fold` and `pylea.simplify.bool_rules`, which the planner's
+    simplification stage applies before contracting.  A coin flip of probability 0 or 1,
+    as a setting of a model is, decides the gates reading it through the Boolean
+    identities, and with them whole parts of a program, which a greedy tree over the
+    live program still prices.  None of the rules copies a body."""
+    from pylea.simplify import bool_rules, const_fold, dce, fixpoint, inline
+    return fixpoint(live(program), (dce, inline, const_fold, bool_rules))
+
+
+def greedy_ms(program, compile_kwargs: dict, kappa: int | None,
+              name: str | None = None) -> float:
+    """The predicted evaluation cost, in milliseconds, of the greedy plan of `program` as
+    it is, at `kappa`, compiled with `probe_compile_kwargs`.
+
+    Raises `pylea.compile.lower.ExactInferenceTooLarge` where the DPP exceeds the size
+    limit of `kappa`.
+    """
+    from pylea.compile.cost import predicted_ms
+    from pylea.syntax.compiled import planned
+
+    options = probe_compile_kwargs(compile_kwargs)
+    _program, plans, _root, _trace = planned(program, options["order_finder"], kappa,
+                                             options["simplify"], name)
+    return predicted_ms(plans)
+
+
 def predict_program(program, compile_kwargs: dict, name: str | None = None) -> float:
     """The predicted evaluation cost, in milliseconds, of the greedy plan of the live
     program, `live`.
@@ -83,14 +116,38 @@ def predict_program(program, compile_kwargs: dict, name: str | None = None) -> f
     Raises `pylea.compile.lower.ExactInferenceTooLarge` where the DPP exceeds the size
     limit of the query's `kappa`.
     """
-    from pylea.compile.cost import predicted_ms
-    from pylea.syntax.compiled import planned
+    return greedy_ms(live(program), compile_kwargs,
+                     probe_compile_kwargs(compile_kwargs)["kappa"], name)
 
-    options = probe_compile_kwargs(compile_kwargs)
-    _program, plans, _root, _trace = planned(
-        live(program), options["order_finder"], options["kappa"], options["simplify"],
-        name)
-    return predicted_ms(plans)
+
+def refined_prediction(program, compile_kwargs: dict,
+                       name: str | None = None) -> tuple[float, bool]:
+    """The portfolio algorithm's prediction of the exact lane, in milliseconds, and
+    whether it is that of the program with its constants propagated: `predict_program`,
+    and where that is not below `pylea.sample.cost_model.T_FAST_S`, the smaller of it and
+    the greedy plan's prediction for `propagated(program)`, as the planner keeps the
+    cheaper of its stages.
+
+    Raises `pylea.compile.lower.ExactInferenceTooLarge` where both exceed the size limit
+    of the query's `kappa`.
+    """
+    from pylea.compile.lower import ExactInferenceTooLarge
+    from pylea.sample.cost_model import T_FAST_S
+
+    try:
+        first = predict_program(program, compile_kwargs, name)
+    except ExactInferenceTooLarge:
+        first = math.inf
+    if first < T_FAST_S * 1e3:
+        return first, False
+    try:
+        second = greedy_ms(propagated(program), compile_kwargs,
+                           probe_compile_kwargs(compile_kwargs)["kappa"], name)
+    except ExactInferenceTooLarge:
+        if math.isinf(first):
+            raise
+        return first, False
+    return (second, True) if second < first else (first, False)
 
 
 def _handle(request) -> dict:
@@ -100,7 +157,8 @@ def _handle(request) -> dict:
     mode, program, compile_kwargs, name = request
     try:
         if mode == "predict":
-            return {"predicted_ms": predict_program(program, compile_kwargs, name)}
+            ms, refined = refined_prediction(program, compile_kwargs, name)
+            return {"predicted_ms": ms, "propagated": refined}
         if mode == "importance":
             from pylea.syntax.importance import exact_parts
 

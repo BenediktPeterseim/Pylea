@@ -11,7 +11,14 @@ with every stage's own cost bounded:
   2. **Probe order by size.**  The exact predictor prices the DPP without its dead steps,
      those whose results nothing reads (`pylea.sample._exact_worker.live`): the exact engine
      removes them before any contraction that costs more than a compile, and over them a
-     greedy tree can cost decades more than the contraction it would run.  Greedy
+     greedy tree can cost decades more than the contraction it would run.  Where that
+     prediction misses the fast path (stage 3), the predictor also prices the program
+     with its constants propagated (`pylea.sample._exact_worker.propagated`), the
+     smaller prediction counting: a coin flip of probability 0 or 1, as a setting of a
+     model is, decides gates through the Boolean identities and with them whole parts
+     of the program, which the exact engine's simplification removes before contracting
+     and a greedy tree over the live program still prices; the fast path never pays
+     for those passes.  Greedy
      planning cost grows with the size of that program while the pilot's cost is linear in
      the unfolded size, so small DPPs run the greedy
      exact predictor first and large ones the pilot first; either way the first probe's
@@ -83,7 +90,7 @@ import numpy as np
 from pylea.compile._process_tree import DeadlineExceeded
 from pylea.compile.lower import ExactInferenceInfeasible, ExactInferenceTooLarge
 from pylea.ir.program import op_count
-from pylea.sample._exact_worker import live, probe_compile_kwargs
+from pylea.sample._exact_worker import greedy_ms, live, probe_compile_kwargs, propagated
 from pylea.sample.cost_model import (
     DEADLINE_HEADROOM, E_HI, E_LO, EXACT_COMMIT_SHARE, PREDICTOR_BUDGET_FACTOR,
     PREDICTOR_BUDGET_MIN_S, PROBE_ORDER_TRACED_OPS, T_FAST_S, TABLE_OUT_BITS_CAP,
@@ -464,39 +471,64 @@ def _live(dpp):
     return program
 
 
-def _probed(dpp, compile_kwargs: dict, kappa: int | None) -> float:
-    """The predicted seconds of the greedy plan of `dpp`'s live program at `kappa`,
-    cached per DPP and `kappa`; `math.inf` where exact inference would exceed the size
-    limit."""
-    from pylea.compile.cost import predicted_ms
-    from pylea.syntax.compiled import planned
+def _propagated(dpp):
+    """`dpp`'s live program with its constants propagated,
+    `pylea.sample._exact_worker.propagated`, cached per DPP."""
+    entry = cache_entry(dpp)
+    program = entry.get("propagated program")
+    if program is None:
+        program = entry["propagated program"] = propagated(dpp.program())
+    return program
 
+
+def _probed(dpp, compile_kwargs: dict, kappa: int | None) -> tuple[float, bool]:
+    """The predicted seconds of the greedy plan of `dpp`'s live program at `kappa`, and
+    where that is not below `T_FAST_S` the smaller of it and the prediction for the
+    program with its constants propagated, with whether the latter is the one, as
+    `pylea.sample._exact_worker.refined_prediction` gives them; cached per DPP and
+    `kappa`; `math.inf` where exact inference would exceed the size limit."""
     key = ("greedy prediction", kappa)
     entry = cache_entry(dpp)
     if key not in entry:
-        options = probe_compile_kwargs(compile_kwargs)
-        try:
-            _program, plans, _root, _trace = planned(
-                _live(dpp), options["order_finder"], kappa, options["simplify"],
-                dpp.name())
-            entry[key] = predicted_ms(plans) / 1e3
-        except ExactInferenceTooLarge:
-            entry[key] = math.inf
+        seconds = _greedy_seconds(_live(dpp), compile_kwargs, kappa, dpp.name())
+        entry[key] = (seconds, False)
+        if seconds >= T_FAST_S:
+            refined = _greedy_seconds(_propagated(dpp), compile_kwargs, kappa, dpp.name())
+            if refined < seconds:
+                entry[key] = (refined, True)
     return entry[key]
 
 
+def _greedy_seconds(program, compile_kwargs: dict, kappa: int | None,
+                    name: str | None) -> float:
+    """`pylea.sample._exact_worker.greedy_ms` in seconds, `math.inf` where exact
+    inference would exceed the size limit."""
+    try:
+        return greedy_ms(program, compile_kwargs, kappa, name) / 1e3
+    except ExactInferenceTooLarge:
+        return math.inf
+
+
+def _of_program(refined: bool) -> str:
+    """The words a trace line adds where a prediction is that of the program with its
+    constants propagated."""
+    return " of the program with its constants propagated" if refined else ""
+
+
 def _greedy_bound(dpp, compile_kwargs: dict, trace: list[str]) -> float:
-    """A lower bound on `_greedy_prediction`, in seconds: the same greedy tree, unsliced.
+    """A lower bound on `_greedy_prediction`, in seconds: the same greedy trees, unsliced.
 
     Slicing repeats steps and never removes a multiplication, and the prediction grows
-    with both, so the unsliced plan predicts no more than the sliced one.
+    with both, so the unsliced plan of a program predicts no more than its sliced one.
+    Where the bound of the live program misses the fast path, so does its prediction,
+    and both then take the smaller of the two programs' values, so the bound stays below
+    the prediction; where it does not, the prediction is computed in any case.
     """
     started = time.perf_counter()
-    bound = _probed(dpp, compile_kwargs, None)
+    bound, refined = _probed(dpp, compile_kwargs, None)
     trace.append(f"auto: lower bound on the exact engine's predicted time {bound:.3g} s, "
-                 f"from a "
-                 f"greedy contraction tree without slicing (found in "
-                 f"{time.perf_counter() - started:.3g} s)")
+                 f"from a greedy contraction tree without slicing{_of_program(refined)} "
+                 f"(found in {time.perf_counter() - started:.3g} s)")
     return bound
 
 
@@ -504,12 +536,14 @@ def _greedy_prediction(dpp, compile_kwargs: dict, trace: list[str]) -> float:
     """The exact lane's greedy prediction in seconds, computed in this process and
     cached per DPP and `kappa`."""
     started = time.perf_counter()
-    prediction = _probed(dpp, compile_kwargs, probe_compile_kwargs(compile_kwargs)["kappa"])
+    prediction, refined = _probed(dpp, compile_kwargs,
+                                  probe_compile_kwargs(compile_kwargs)["kappa"])
     if math.isinf(prediction):
         trace.append(_TOO_LARGE_LINE)
         return math.inf
     trace.append(f"auto: predicted exact engine time {prediction:.3g} s, from a greedy "
-                 f"contraction tree (found in {time.perf_counter() - started:.3g} s)")
+                 f"contraction tree{_of_program(refined)} (found in "
+                 f"{time.perf_counter() - started:.3g} s)")
     return prediction
 
 
@@ -549,7 +583,8 @@ def _budgeted_prediction(dpp, program, compile_kwargs: dict, budget: float,
     prediction = response["predicted_ms"] / 1e3
     cache_entry(dpp)[key] = prediction
     trace.append(f"auto: predicted exact engine time {prediction:.3g} s, from a greedy "
-                 f"contraction tree (found in {lane.elapsed:.3g} s, in a subprocess)")
+                 f"contraction tree{_of_program(response['propagated'])} (found in "
+                 f"{lane.elapsed:.3g} s, in a subprocess)")
     return prediction
 
 
