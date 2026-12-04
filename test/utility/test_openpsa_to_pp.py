@@ -275,3 +275,142 @@ def test_the_command_line_prints_the_module(tmp_path: Path, capsys):
     path.write_text(_model(_tree(_be("a")), _events(a=0.5)))
     assert _main([str(path)]) == 0
     assert "def top_T_top() -> Bool:" in capsys.readouterr().out
+
+
+# -- drawn deviates -------------------------------------------------------------------------
+
+AND_AB = _tree(f"<and>{_be('a', 'b')}</and>")
+
+
+def _drawn(data: str, **kwargs) -> dict:
+    return _module(_model(AND_AB, f"<model-data>{data}</model-data>"), deviates="drawn",
+                   **kwargs)
+
+
+def _interval_holds(module: dict, exact: float) -> bool:
+    estimate = prob(module["top_T_top"], rel_err=0.02, seed=0, max_time=60)
+    return estimate.low <= exact <= estimate.high
+
+
+def test_a_drawn_rate_read_by_two_basic_events_is_one_parameter():
+    k, theta, t = 2.0, 5e-3, 24.0
+    module = _drawn(f"""
+      <define-parameter name="lambda"><gamma-deviate><float value="{k}"/>
+        <float value="{theta}"/></gamma-deviate></define-parameter>
+      <define-basic-event name="a"><exponential><parameter name="lambda"/>
+        <system-mission-time/></exponential></define-basic-event>
+      <define-basic-event name="b"><exponential><parameter name="lambda"/>
+        <system-mission-time/></exponential></define-basic-event>""", mission_time=t)
+    # E[(1 - exp(-lambda t))**2] for lambda ~ Gamma(k, scale theta)
+    exact = 1 - 2 * (1 + theta * t) ** -k + (1 + 2 * theta * t) ** -k
+    assert float(prob(module["top_T_top"])) == pytest.approx(exact, rel=1e-10)
+
+
+def test_drawn_and_mean_readings_of_a_shared_parameter_differ_as_the_format_says():
+    data = """<define-parameter name="p"><beta-deviate><float value="2"/><float value="8"/>
+      </beta-deviate></define-parameter>
+      <define-basic-event name="a"><parameter name="p"/></define-basic-event>
+      <define-basic-event name="b"><parameter name="p"/></define-basic-event>"""
+    drawn = float(prob(_drawn(data)["top_T_top"]))
+    mean = float(prob(_module(_model(AND_AB, f"<model-data>{data}</model-data>"),
+                              deviates="mean")["top_T_top"]))
+    assert drawn == pytest.approx(2 * 3 / (10 * 11), rel=1e-12)      # E[p**2]
+    assert mean == pytest.approx(0.2 ** 2, rel=1e-12)                # E[p]**2
+
+
+def test_a_parameter_of_one_container_is_passed_to_the_drawing_of_another():
+    text = _model("""
+      <define-fault-tree name="T">
+        <define-gate name="top"><and><basic-event name="a"/><basic-event name="b"/></and>
+        </define-gate>
+        <define-basic-event name="a"><parameter name="p"/></define-basic-event>
+      </define-fault-tree>
+      <model-data>
+        <define-parameter name="p"><beta-deviate><float value="2"/><float value="8"/>
+          </beta-deviate></define-parameter>
+        <define-basic-event name="b"><parameter name="p"/></define-basic-event>
+      </model-data>""")
+    module = _module(text, deviates="drawn")
+    assert float(prob(module["top_T_top"])) == pytest.approx(2 * 3 / (10 * 11), rel=1e-12)
+    assert module["T_events"].input_types() and not module["model_data_events"].input_types()
+
+
+def test_a_drawn_probability_whose_range_leaves_the_unit_interval_is_refused():
+    lognormal = ('<lognormal-deviate><float value="1e-3"/><float value="3"/>'
+                 '<float value="0.95"/></lognormal-deviate>')
+    with pytest.raises(ValueError, match=r"basic event 'a' has the range \[0.0, inf\].*"
+                                         r"min\(\.\.\., 1\)"):
+        _drawn(f'<define-basic-event name="a">{lognormal}</define-basic-event>'
+               '<define-basic-event name="b"><float value="0.5"/></define-basic-event>')
+    module = _drawn(f'<define-basic-event name="a"><min>{lognormal}<float value="1"/></min>'
+                    '</define-basic-event>'
+                    '<define-basic-event name="b"><float value="0.5"/></define-basic-event>')
+    # the mean is 1e-3, and the lognormal's mass above 1 is below 1e-20
+    assert _interval_holds(module, 1e-3 * 0.5)
+
+
+def test_a_drawn_histogram_is_a_choice_among_its_bins():
+    module = _drawn("""<define-basic-event name="a"><histogram><float value="0"/>
+      <bin><float value="1"/><float value="0.1"/></bin>
+      <bin><float value="3"/><float value="0.4"/></bin></histogram></define-basic-event>
+      <define-basic-event name="b"><float value="0.5"/></define-basic-event>""")
+    assert float(prob(module["top_T_top"])) == pytest.approx((0.1 + 2 * 0.4) / 3 * 0.5,
+                                                             rel=1e-12)
+
+
+def test_a_condition_on_a_drawn_value_selects_between_values():
+    from scipy.integrate import quad
+    from scipy.stats import beta
+    module = _drawn("""
+      <define-parameter name="p"><beta-deviate><float value="2"/><float value="2"/>
+        </beta-deviate></define-parameter>
+      <define-basic-event name="a"><if><lt><parameter name="p"/><float value="0.5"/></lt>
+        <parameter name="p"/><float value="0.5"/></if></define-basic-event>
+      <define-basic-event name="b"><float value="1"/></define-basic-event>""")
+    exact = quad(lambda x: min(x, 0.5) * beta.pdf(x, 2, 2), 0, 1)[0]
+    assert _interval_holds(module, exact)
+
+
+def test_deviates_with_drawn_arguments_are_read_by_location_and_scale():
+    module = _drawn("""
+      <define-parameter name="u"><uniform-deviate><float value="0.5"/><float value="1"/>
+        </uniform-deviate></define-parameter>
+      <define-basic-event name="a"><uniform-deviate><float value="0"/><parameter name="u"/>
+        </uniform-deviate></define-basic-event>
+      <define-basic-event name="b"><float value="1"/></define-basic-event>""")
+    assert _interval_holds(module, 0.75 / 2)            # E[U(0, u)] = E[u] / 2
+
+
+def test_a_beta_deviate_with_a_drawn_shape_is_refused():
+    with pytest.raises(ValueError, match="prior with variable arguments"):
+        _drawn("""
+          <define-parameter name="s"><uniform-deviate><float value="1"/><float value="2"/>
+            </uniform-deviate></define-parameter>
+          <define-basic-event name="a"><beta-deviate><parameter name="s"/>
+            <float value="2"/></beta-deviate></define-basic-event>
+          <define-basic-event name="b"><float value="1"/></define-basic-event>""")
+
+
+def test_a_function_of_a_drawn_value_is_read_through_map():
+    from scipy.special import beta as beta_function
+    module = _drawn("""
+      <define-parameter name="p"><beta-deviate><float value="2"/><float value="3"/>
+        </beta-deviate></define-parameter>
+      <define-basic-event name="a"><sqrt><parameter name="p"/></sqrt></define-basic-event>
+      <define-basic-event name="b"><float value="1"/></define-basic-event>""")
+    exact = beta_function(2.5, 3) / beta_function(2, 3)              # E[sqrt(p)]
+    assert _interval_holds(module, exact)
+
+
+def test_a_built_in_of_a_drawn_value_is_computed_by_a_function_of_the_module():
+    from scipy.integrate import quad
+    module = _drawn("""
+      <define-parameter name="scale"><uniform-deviate><float value="40"/><float value="60"/>
+        </uniform-deviate></define-parameter>
+      <define-basic-event name="a"><Weibull><parameter name="scale"/><float value="2"/>
+        <float value="4"/><system-mission-time/></Weibull></define-basic-event>
+      <define-basic-event name="b"><float value="1"/></define-basic-event>""",
+                    mission_time=24.0)
+    assert "weibull" in module
+    exact = quad(lambda s: (1 - math.exp(-((20 / s) ** 2))) / 20, 40, 60)[0]
+    assert _interval_holds(module, exact)

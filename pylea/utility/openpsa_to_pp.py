@@ -26,9 +26,20 @@ command-line tool, described by its `--help`.
   and a draw in a Monte Carlo analysis.  The argument `deviates` chooses: ``"mean"``
   writes each deviate as its mean, ``"drawn"`` as a draw; it is required where the model
   has deviates, since the two give different answers wherever a parameter is read by two
-  basic events.
-* An expression read as a probability must lie within ``[0, 1]``; one that does not is
-  refused, naming the basic event.
+  basic events.  Drawn, `beta-deviate` is `pylea.syntax.continuous.Probability.beta`,
+  ``gamma-deviate(k, theta)`` is ``Rate.gamma(k, 1 / theta)``, `uniform-deviate` and
+  `normal-deviate` are `Real.uniform` and `Real.normal`, `lognormal-deviate` (its mean,
+  error factor and level, or the mean and standard deviation of its logarithm) is
+  `Rate.lognormal`, and a `histogram` is a choice among its bins, weighted by their widths.
+  A deviate whose arguments are drawn values is written by its location and scale where
+  it has them (``a + (b - a) U``, ``m + s N``, the scale of a gamma deviate, the
+  logarithm of a lognormal one); a beta deviate, or a gamma deviate whose shape, is drawn
+  is a prior with variable arguments, which the language does not have, and is refused.
+  An operation on drawn values that the language does not have, such as `sqrt` or
+  `cos`, is a `map` of the Python function, which the batched evaluation samples.
+* An expression read as a probability must lie within ``[0, 1]``, its range computed by
+  interval arithmetic as Pylea computes it; one that does not is refused, naming the basic
+  event and the format's own bound, ``min(..., 1)``.
 
 ## Names
 
@@ -46,7 +57,9 @@ One module:
 * a `typing.NamedTuple` of the model's basic events, `BasicEvents`, and one of its house
   events, `HouseEvents`, where it has any;
 * a **drawing subroutine** per container declaring basic events, returning them, and
-  `basic_events`, which calls each and returns the `BasicEvents`;
+  `basic_events`, which calls each and returns the `BasicEvents`; a drawn parameter is
+  drawn once, by the subroutine of the container declaring it, and passed to those of the
+  containers reading it, which are PPs;
 * a **logic subroutine** per fault tree and component, nested as the file nests them:
   each takes the basic events, the house events and the gates of other containers it
   reads, and returns its gates that are read from outside it;
@@ -129,6 +142,7 @@ import xml.etree.ElementTree as ET
 from xml.parsers import expat
 from collections.abc import Callable
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any
 
 from pylea.utility._codegen import Names, topological_order
@@ -137,7 +151,8 @@ __all__ = ["openpsa_to_python", "openpsa_to_python_text"]
 
 # Identifiers the generated module uses at its top level.
 _RESERVED = ("DPP", "PP", "Bool", "at_least", "flip", "NamedTuple", "BasicEvents",
-             "HouseEvents", "basic_events", "Probability", "Rate", "Real", "exp", "log")
+             "HouseEvents", "basic_events", "Probability", "Rate", "Real", "exp", "log",
+             "minimum", "maximum", "Enum", "math", "glm", "weibull")
 _EVENTS = ("gate", "basic-event", "house-event")
 _CONNECTIVES = ("and", "or", "not", "xor", "iff", "nand", "nor", "imply", "atleast",
                 "cardinality")
@@ -376,40 +391,223 @@ class _Model:
 
 # -- expressions ---------------------------------------------------------------------------
 
+class _Variable:
+    """A value of the generated PP that depends on draws: the source text of a Python
+    expression, whether it needs parentheses as an operand, and an interval holding every
+    value, by interval arithmetic as Pylea computes ranges; `boolean` for a `Bool`."""
+
+    __slots__ = ("text", "compound", "low", "high", "boolean")
+
+    def __init__(self, text: str, low: float = -math.inf, high: float = math.inf,
+                 compound: bool = False, boolean: bool = False) -> None:
+        self.text = text
+        self.compound = compound
+        self.low = low
+        self.high = high
+        self.boolean = boolean
+
+    def operand(self) -> str:
+        return f"({self.text})" if self.compound else self.text
+
+
+def _operand(x: Any) -> str:
+    """The source text of `x`, a number or a `_Variable`, as an operand."""
+    if isinstance(x, _Variable):
+        return x.operand()
+    if isinstance(x, bool):
+        return repr(x)
+    text = repr(x) if isinstance(x, int) else repr(float(x))
+    return f"({text})" if text.startswith("-") else text
+
+
+def _argument(x: Any) -> str:
+    """The source text of `x`, a number or a `_Variable`, as an argument of a call."""
+    if isinstance(x, _Variable):
+        return x.text
+    return repr(x) if isinstance(x, (bool, int)) else repr(float(x))
+
+
+def _bounds(x: Any) -> tuple[float, float]:
+    if isinstance(x, _Variable):
+        return x.low, x.high
+    return float(x), float(x)
+
+
+def _add(a: float, b: float) -> float:
+    """`a + b`, an infinite operand winning over a finite one."""
+    if math.isinf(a) or math.isinf(b):
+        return a if math.isinf(a) else b
+    return a + b
+
+
+def _times(a: float, b: float) -> float:
+    """`a * b`, with 0 times an infinity being 0, as for bounds of products."""
+    return 0.0 if a == 0.0 or b == 0.0 else a * b
+
+
+def _sum_range(xs: list) -> tuple[float, float]:
+    low = high = 0.0
+    for x in xs:
+        lo, hi = _bounds(x)
+        low, high = _add(low, lo), _add(high, hi)
+    return low, high
+
+
+def _product_range(xs: list) -> tuple[float, float]:
+    low = high = 1.0
+    for x in xs:
+        lo, hi = _bounds(x)
+        corners = [_times(a, b) for a in (low, high) for b in (lo, hi)]
+        low, high = min(corners), max(corners)
+    return low, high
+
+
+def _data_type(low: float, high: float) -> str:
+    """The narrowest continuous type holding ``[low, high]``."""
+    if low >= 0.0 and high <= 1.0:
+        return "Probability"
+    return "Rate" if low >= 0.0 else "Real"
+
+
+# The image of each function of the format that a `map` computes on a variable, from the
+# interval of its argument.
+_IMAGES: dict[str, Callable[[float, float], tuple[float, float]]] = {
+    "abs": lambda lo, hi: (0.0 if lo <= 0.0 <= hi else min(abs(lo), abs(hi)),
+                           max(abs(lo), abs(hi))),
+    "acos": lambda lo, hi: (0.0, math.pi), "asin": lambda lo, hi: (-math.pi / 2, math.pi / 2),
+    "atan": lambda lo, hi: (-math.pi / 2, math.pi / 2), "cos": lambda lo, hi: (-1.0, 1.0),
+    "sin": lambda lo, hi: (-1.0, 1.0), "tanh": lambda lo, hi: (-1.0, 1.0),
+    "cosh": lambda lo, hi: (1.0, math.inf), "sinh": lambda lo, hi: (-math.inf, math.inf),
+    "tan": lambda lo, hi: (-math.inf, math.inf),
+    "log10": lambda lo, hi: (-math.inf, math.log10(hi) if 0 < hi < math.inf else math.inf),
+    "sqrt": lambda lo, hi: (0.0, math.sqrt(hi) if hi < math.inf else math.inf),
+    "ceil": lambda lo, hi: (math.ceil(lo) if lo > -math.inf else lo,
+                            math.ceil(hi) if hi < math.inf else hi),
+    "floor": lambda lo, hi: (math.floor(lo) if lo > -math.inf else lo,
+                             math.floor(hi) if hi < math.inf else hi),
+}
+_Z95 = NormalDist().inv_cdf(0.95)
+
+
+class _Scope:
+    """One drawing subroutine being written: its statements, its identifiers, and the
+    value in it of each parameter whose value is a variable."""
+
+    def __init__(self, reserved: tuple[str, ...]) -> None:
+        self.names = Names(reserved=reserved)
+        self.statements: list[str] = []
+        self.parameters: dict[_Element, Any] = {}
+        self.varies = False          # whether it computes a variable
+
+    def bind(self, hint: str, value: _Variable) -> _Variable:
+        """`value` computed once, as a statement binding it to an identifier from
+        `hint`, and that identifier."""
+        self.varies = True
+        ident = self.names.claim(hint, "variable")
+        self.statements.append(f"    {ident} = {value.text}")
+        return _Variable(ident, value.low, value.high, boolean=value.boolean)
+
+
 class _Expressions:
-    """The values of the model's expressions, as numbers, with each deviate read as
-    `deviates` says."""
+    """The values of the model's expressions: numbers, and, where deviates are drawn,
+    variables of the generated PP, written into the `_Scope` of the drawing subroutine
+    being written."""
 
     def __init__(self, model: _Model, deviates: str | None, mission_time: float | None):
         self.model = model
         self.deviates = deviates
         self.mission_time = mission_time
-        self.parameters: dict[_Element, Any] = {}
+        # parameters whose value is a number
+        self.numbers: dict[_Element, Any] = {}
+        self.scope: _Scope | None = None
+        self.uses: set[str] = set()         # what the generated module imports
+        self.classes: list[str] = []        # classes of bins of drawn histograms
+        self.namer: Names | None = None     # the identifiers of the generated module
         self._pending: list[_Element] = []
+        self._varies: dict[_Element, bool] = {}
+
+    # which values are variables ---------------------------------------------------------
+
+    def varies(self, element: _Element) -> bool:
+        """Whether the value of the parameter or basic event `element` depends on a
+        draw."""
+        if element not in self._varies:
+            if element in self._pending:
+                self._cycle(element)
+            self._pending.append(element)
+            try:
+                node = _single_expression(element.node, self.model.source)
+                self._varies[element] = self._depends(node, element.container)
+            finally:
+                self._pending.pop()
+        return self._varies[element]
+
+    def _depends(self, node: ET.Element, inside: _Container) -> bool:
+        if node.tag in _DEVIATES or node.tag == "histogram":
+            return self.deviates == "drawn"
+        if node.tag == "parameter":
+            return self.varies(self.model.resolve(node.get("name", ""), "parameter",
+                                                  inside, node))
+        return any(self._depends(c, inside) for c in node
+                   if c.tag not in ("label", "attributes"))
+
+    def reads(self, element: _Element) -> list[_Element]:
+        """The parameters whose values are variables that the expression of `element`
+        names."""
+        found: list[_Element] = []
+
+        def walk(node: ET.Element) -> None:
+            if node.tag == "parameter":
+                p = self.model.resolve(node.get("name", ""), "parameter", element.container,
+                                       node)
+                if self.varies(p) and p not in found:
+                    found.append(p)
+            for c in node:
+                walk(c)
+        walk(_single_expression(element.node, self.model.source))
+        return found
+
+    def _cycle(self, element: _Element) -> None:
+        cycle = self._pending[self._pending.index(element):] + [element]
+        raise ValueError(f"{self.model.source.at(element.node)}: the parameters "
+                         + " -> ".join(repr(".".join(p.path)) for p in cycle)
+                         + " are defined in terms of each other")
+
+    # values -------------------------------------------------------------------------------
 
     def parameter(self, element: _Element) -> Any:
-        if element in self.parameters:
-            return self.parameters[element]
-        if element in self._pending:
-            cycle = self._pending[self._pending.index(element):] + [element]
-            raise ValueError(f"{self.model.source.at(element.node)}: the parameters "
-                             + " -> ".join(repr(".".join(p.path)) for p in cycle)
-                             + " are defined in terms of each other")
-        self._pending.append(element)
-        try:
+        """The value of the parameter `element`: a number, or the variable holding it in
+        the scope being written."""
+        if not self.varies(element):
+            if element not in self.numbers:
+                if element in self._pending:
+                    self._cycle(element)
+                self._pending.append(element)
+                try:
+                    self.numbers[element] = self.value(
+                        _single_expression(element.node, self.model.source),
+                        element.container, element.name)
+                finally:
+                    self._pending.pop()
+            return self.numbers[element]
+        assert self.scope is not None
+        if element not in self.scope.parameters:
+            # a parameter of this scope's own container, computed here once
             value = self.value(_single_expression(element.node, self.model.source),
-                               element.container)
-        finally:
-            self._pending.pop()
-        self.parameters[element] = value
-        return value
+                               element.container, element.name)
+            if not isinstance(value, _Variable):
+                raise AssertionError(element.shown())
+            # a draw is bound already, to an identifier named after the parameter
+            bound = not value.compound and value.text in self.scope.names.identifiers()
+            self.scope.parameters[element] = (value if bound else
+                                              self.scope.bind(element.name, value))
+        return self.scope.parameters[element]
 
-    def value(self, node: ET.Element, inside: _Container) -> Any:
-        """The value of the expression `node`, read from inside `inside`."""
+    def value(self, node: ET.Element, inside: _Container, hint: str) -> Any:
+        """The value of the expression `node`, read from inside `inside`: a number, or a
+        `_Variable` whose draws are bound to identifiers named after `hint`."""
         tag = node.tag
         at = self.model.source.at(node)
-        args = [self.value(c, inside) for c in node if c.tag not in ("label", "attributes")] \
-            if tag not in ("parameter", "switch", "if", "histogram", "case") else []
         if tag in ("float", "int"):
             text = node.get("value")
             try:
@@ -432,95 +630,374 @@ class _Expressions:
                 raise ValueError(f"{at}: the model reads the mission time; pass "
                                  "mission_time")
             return self.mission_time
-        if tag in _NUMERICAL:
-            arity, function = _NUMERICAL[tag]
-            _arity(tag, args, arity, at)
-            try:
-                return function(*args)
-            except (ValueError, ZeroDivisionError, OverflowError) as exc:
-                raise ValueError(f"{at}: {tag} of {args}: {exc}") from None
-        if tag in _BOOLEAN:
-            arity, function = _BOOLEAN[tag]
-            _arity(tag, args, arity, at)
-            return function(*args)
         if tag == "if":
-            parts = [c for c in node if c.tag not in ("label", "attributes")]
+            parts = _parts(node)
             if len(parts) != 3:
                 raise ValueError(f"{at}: if takes a condition, a value and another value")
-            return self.value(parts[1] if self.value(parts[0], inside) else parts[2], inside)
+            condition = self.value(parts[0], inside, hint)
+            if not isinstance(condition, _Variable):
+                return self.value(parts[1] if condition else parts[2], inside, hint)
+            return self._selected(condition, self.value(parts[1], inside, hint),
+                                  self.value(parts[2], inside, hint))
         if tag == "switch":
-            parts = [c for c in node if c.tag not in ("label", "attributes")]
+            parts = _parts(node)
             if not parts or parts[-1].tag == "case":
                 raise ValueError(f"{at}: switch ends with the value of no case")
-            for case in parts[:-1]:
-                pair = [c for c in case if c.tag not in ("label", "attributes")]
+            result = self.value(parts[-1], inside, hint)
+            for case in reversed(parts[:-1]):
+                pair = _parts(case)
                 if case.tag != "case" or len(pair) != 2:
                     raise ValueError(f"{self.model.source.at(case)}: a case of switch holds "
                                      "a condition and a value")
-                if self.value(pair[0], inside):
-                    return self.value(pair[1], inside)
-            return self.value(parts[-1], inside)
-        if tag == "exponential":
-            _arity(tag, args, (2, 2), at)
-            rate, t = args
-            return -math.expm1(-rate * t)
-        if tag == "GLM":
-            _arity(tag, args, (4, 4), at)
-            gamma, rate, mu, t = args
-            total = rate + mu
-            if total == 0:
-                return gamma
-            return rate / total - (rate - gamma * total) / total * math.exp(-total * t)
-        if tag == "Weibull":
-            _arity(tag, args, (4, 4), at)
-            alpha, beta, t0, t = args
-            if t <= t0:
-                return 0.0
-            return -math.expm1(-(((t - t0) / alpha) ** beta))
+                condition = self.value(pair[0], inside, hint)
+                if isinstance(condition, _Variable):
+                    result = self._selected(condition, self.value(pair[1], inside, hint),
+                                            result)
+                elif condition:
+                    result = self.value(pair[1], inside, hint)
+            return result
+        if tag in _DEVIATES or tag == "histogram":
+            return self._deviate(node, inside, hint)
         if tag == "periodic-test":
             raise ValueError(f"{at}: periodic-test is not read: the format calls its "
                              "definition tentative")
         if tag == "extern-function":
             raise ValueError(f"{at}: extern-function calls code outside the model, which is "
                              "not read")
-        if tag in _DEVIATES or tag == "histogram":
-            return self._deviate(node, inside)
         if tag in ("test-initiating-event", "test-functional-event"):
             raise ValueError(f"{at}: {tag} is meaningful only in an event tree")
+        args = [self.value(c, inside, hint) for c in _parts(node)]
+        if tag in _NUMERICAL:
+            arity, function = _NUMERICAL[tag]
+            _arity(tag, args, arity, at)
+            if not any(isinstance(a, _Variable) for a in args):
+                try:
+                    return function(*args)
+                except (ValueError, ZeroDivisionError, OverflowError) as exc:
+                    raise ValueError(f"{at}: {tag} of {args}: {exc}") from None
+            return self._numerical(tag, args, at)
+        if tag in _BOOLEAN:
+            arity, function = _BOOLEAN[tag]
+            _arity(tag, args, arity, at)
+            if not any(isinstance(a, _Variable) for a in args):
+                return function(*args)
+            return self._boolean(tag, args)
+        if tag == "exponential":
+            _arity(tag, args, (2, 2), at)
+            rate, t = args
+            if not any(isinstance(a, _Variable) for a in args):
+                return -math.expm1(-rate * t)
+            self.uses.add("exp")
+            return _Variable(f"1 - exp(-{_operand(self._numerical('mul', [rate, t], at))})",
+                             0.0, 1.0, compound=True)
+        if tag == "GLM":
+            _arity(tag, args, (4, 4), at)
+            if not any(isinstance(a, _Variable) for a in args):
+                return _glm(*args)
+            self.uses.update(("glm", "math"))
+            return self._map(tag, "glm", args, at, low=0.0, high=1.0)
+        if tag == "Weibull":
+            _arity(tag, args, (4, 4), at)
+            if not any(isinstance(a, _Variable) for a in args):
+                return _weibull(*args)
+            self.uses.update(("weibull", "math"))
+            return self._map(tag, "weibull", args, at, low=0.0, high=1.0)
         raise ValueError(f"{at}: {tag!r} is not an expression of the format")
 
-    def _deviate(self, node: ET.Element, inside: _Container) -> Any:
+    # operations on variables -------------------------------------------------------------
+
+    def _numerical(self, tag: str, args: list, at: str) -> _Variable:
+        texts = [_operand(a) for a in args]
+        if tag == "neg":
+            low, high = _bounds(args[0])
+            return _Variable(f"-{texts[0]}", -high, -low)
+        if tag == "add":
+            return _Variable(" + ".join(texts), *_sum_range(args), compound=True)
+        if tag == "sub":
+            low, high = _bounds(args[0])
+            for a in args[1:]:
+                lo, hi = _bounds(a)
+                low, high = _add(low, -hi), _add(high, -lo)
+            return _Variable(" - ".join(texts), low, high, compound=True)
+        if tag == "mul":
+            return _Variable(" * ".join(texts), *_product_range(args), compound=True)
+        if tag == "div":
+            low, high = _product_range(args[1:])
+            if low <= 0.0 <= high:
+                return _Variable(" / ".join(texts), compound=True)
+            corners = [_times(a, 1 / b) for a in _bounds(args[0]) for b in (low, high)]
+            return _Variable(" / ".join(texts), min(corners), max(corners), compound=True)
+        if tag == "mean":
+            low, high = _sum_range(args)
+            n = len(args)
+            return _Variable(f"({' + '.join(texts)}) / {n}", low / n, high / n,
+                             compound=True)
+        if tag in ("exp", "log"):
+            self.uses.add(tag)
+            low, high = _bounds(args[0])
+            if tag == "exp":
+                return _Variable(f"exp({_argument(args[0])})",
+                                 math.exp(low) if low > -math.inf else 0.0,
+                                 math.exp(high) if high < math.inf else math.inf)
+            if low <= 0.0:
+                raise ValueError(f"{at}: log of a value that can be {low}, not positive")
+            return _Variable(f"log({_argument(args[0])})", math.log(low),
+                             math.log(high) if high < math.inf else math.inf)
+        if tag in ("min", "max"):
+            self.uses.add("minimum" if tag == "min" else "maximum")
+            function = "minimum" if tag == "min" else "maximum"
+            text = texts[0]
+            for t in texts[1:]:
+                text = f"{function}({text}, {t})"
+            bounds = [_bounds(a) for a in args]
+            pick = min if tag == "min" else max
+            return _Variable(text, pick(b[0] for b in bounds), pick(b[1] for b in bounds))
+        if tag == "pow":
+            base, exponent = args
+            if (not isinstance(exponent, _Variable) and float(exponent).is_integer()
+                    and 1 <= exponent <= 8):
+                return self._numerical("mul", [base] * int(exponent), at)
+            low, high = _bounds(base)
+            return self._map(tag, "math.pow", args, at,
+                             low=0.0 if low >= 0.0 else -math.inf, high=math.inf)
+        if tag == "mod":
+            divisor = max(abs(b) for b in _bounds(args[1]))
+            return self._map(tag, "math.fmod", args, at, low=-divisor, high=divisor)
+        if tag == "pi":
+            return _Variable(repr(math.pi), math.pi, math.pi)
+        image = _IMAGES[tag](*_bounds(args[0]))
+        return self._map(tag, f"math.{tag}", args, at, low=image[0], high=image[1])
+
+    def _map(self, tag: str, function: str, args: list, at: str, low: float,
+             high: float) -> _Variable:
+        """The function named `function` of `args`, at least one a variable, as a `map`
+        recorded in the PP, of the type that ``[low, high]`` gives: the variables are
+        passed to it in their positions, the numbers written in place."""
+        variables = [a for a in args if isinstance(a, _Variable)]
+        if any(v.boolean for v in variables):
+            raise ValueError(f"{at}: {tag} of a condition")
+        if function.startswith("math."):
+            self.uses.add("math")
+        if len(variables) == len(args):
+            body = function
+        else:
+            names = iter(f"x{i}" for i in range(len(variables)))
+            call = ", ".join(next(names) if isinstance(a, _Variable) else _argument(a)
+                             for a in args)
+            body = (f"lambda {', '.join(f'x{i}' for i in range(len(variables)))}: "
+                    f"{function}({call})")
+        others = "".join(f", {v.text}" for v in variables[1:])
+        kind = _data_type(low, high)
+        self.uses.add(kind)
+        return _Variable(f"{variables[0].operand()}.map({body}{others}, data_type={kind})",
+                         low, high)
+
+    def _boolean(self, tag: str, args: list) -> _Variable:
+        texts = [_operand(a) for a in args]
+        if tag in ("and", "or", "not"):
+            if not all(isinstance(a, _Variable) and a.boolean or isinstance(a, bool)
+                       for a in args):
+                raise ValueError(f"{tag} of a number that is not a truth value")
+            if tag == "not":
+                return _Variable(f"~{texts[0]}", boolean=True)
+            joined = (" & " if tag == "and" else " | ").join(texts)
+            return _Variable(joined, compound=True, boolean=True)
+        a, b = args
+        if tag in ("eq", "df"):
+            self.uses.add("Bool")
+            left = a if isinstance(a, _Variable) else b
+            right = b if left is a else a
+            operator = "==" if tag == "eq" else "!="
+            text = (f"{left.operand()}.map(lambda x, y: x {operator} y, {_operand(right)}, "
+                    "data_type=Bool)")
+            return _Variable(text, boolean=True)
+        # comparisons with the variable on the left, the only side Pylea compares on
+        if isinstance(a, _Variable):
+            text = {"lt": f"{texts[0]} < {texts[1]}", "gt": f"{texts[0]} > {texts[1]}",
+                    "leq": f"{texts[0]} <= {texts[1]}",
+                    "geq": f"~({texts[0]} < {texts[1]})"}[tag]
+        else:
+            text = {"lt": f"{texts[1]} > {texts[0]}", "gt": f"{texts[1]} < {texts[0]}",
+                    "leq": f"~({texts[1]} < {texts[0]})",
+                    "geq": f"{texts[1]} <= {texts[0]}"}[tag]
+        return _Variable(text, compound=True, boolean=True)
+
+    def _selected(self, condition: _Variable, yes: Any, no: Any) -> _Variable:
+        """The value `yes` where `condition` holds and `no` otherwise."""
+        if not condition.boolean:
+            raise ValueError("if or switch on a value that is not a truth value")
+        self.uses.add("Real")
+        values = [v.text if isinstance(v, _Variable) else f"Real.const({_operand(v)})"
+                  for v in (yes, no)]
+        low = min(_bounds(yes)[0], _bounds(no)[0])
+        high = max(_bounds(yes)[1], _bounds(no)[1])
+        return _Variable(f"{condition.operand()}.match({{True: {values[0]}, "
+                         f"False: {values[1]}}})", low, high)
+
+    # deviates -------------------------------------------------------------------------------
+
+    def _deviate(self, node: ET.Element, inside: _Container, hint: str) -> Any:
         at = self.model.source.at(node)
         if self.deviates is None:
             raise ValueError(f"{at}: the model has random deviates; pass deviates='mean' for "
                              "their means, the format's regular context, or deviates='drawn' "
                              "for draws")
-        if self.deviates == "drawn":
-            raise ValueError(f"{at}: drawn deviates are not read yet")
         if node.tag == "histogram":
-            parts = [c for c in node if c.tag not in ("label", "attributes")]
-            if len(parts) < 2:
-                raise ValueError(f"{at}: a histogram has a lower bound and at least one bin")
-            low = self.value(parts[0], inside)
-            total, edges = 0.0, low
-            for b in parts[1:]:
-                pair = [c for c in b if c.tag not in ("label", "attributes")]
-                if b.tag != "bin" or len(pair) != 2:
-                    raise ValueError(f"{self.model.source.at(b)}: a bin holds an upper bound "
-                                     "and a value")
-                upper, value = self.value(pair[0], inside), self.value(pair[1], inside)
-                if upper <= edges:
-                    raise ValueError(f"{self.model.source.at(b)}: the bins' upper bounds must "
-                                     "increase")
-                total += (upper - edges) * value
-                edges = upper
-            return total / (edges - low)
-        args = [self.value(c, inside) for c in node if c.tag not in ("label", "attributes")]
+            return self._histogram(node, inside, hint)
+        args = [self.value(c, inside, hint) for c in _parts(node)]
         arity, mean = _DEVIATES[node.tag]
         if len(args) not in arity:
             raise ValueError(f"{at}: {node.tag} takes {' or '.join(map(str, arity))} "
                              f"arguments; got {len(args)}")
-        return mean(*args)
+        if self.deviates == "mean":
+            if any(isinstance(a, _Variable) for a in args):
+                raise AssertionError(at)     # every value is a number under "mean"
+            return mean(*args)
+        assert self.scope is not None
+        numbers = not any(isinstance(a, _Variable) for a in args)
+        tag = node.tag
+        if tag == "beta-deviate":
+            if not numbers:
+                raise ValueError(f"{at}: a beta deviate whose shapes are variables is a prior "
+                                 "with variable arguments, which the language does not have")
+            a, b = args
+            self.uses.add("Probability")
+            return self.scope.bind(hint, _Variable(
+                f"Probability.beta({_operand(a)}, {_operand(b)})", 0.0, 1.0))
+        if tag == "gamma-deviate":
+            k, theta = args
+            if isinstance(k, _Variable):
+                raise ValueError(f"{at}: a gamma deviate whose shape is a variable is a prior "
+                                 "with variable arguments, which the language does not have")
+            self.uses.add("Rate")
+            if not isinstance(theta, _Variable):
+                return self.scope.bind(hint, _Variable(
+                    f"Rate.gamma({_operand(k)}, {_operand(1 / theta)})", 0.0, math.inf))
+            unit = self.scope.bind(hint, _Variable(f"Rate.gamma({_operand(k)}, 1.0)",
+                                                   0.0, math.inf))
+            return self._numerical("mul", [theta, unit], at)
+        if tag == "uniform-deviate":
+            low, high = args
+            self.uses.add("Real")
+            if numbers:
+                return self.scope.bind(hint, _Variable(
+                    f"Real.uniform({_operand(low)}, {_operand(high)})", float(low),
+                    float(high)))
+            unit = self.scope.bind(hint, _Variable("Real.uniform(0.0, 1.0)", 0.0, 1.0))
+            width = self._numerical("sub", [high, low], at)
+            return self._numerical("add", [low, self._numerical("mul", [width, unit], at)],
+                                   at)
+        if tag == "normal-deviate":
+            m, s = args
+            self.uses.add("Real")
+            if numbers:
+                return self.scope.bind(hint, _Variable(
+                    f"Real.normal({_operand(m)}, {_operand(s)})"))
+            unit = self.scope.bind(hint, _Variable("Real.normal(0.0, 1.0)"))
+            return self._numerical("add", [m, self._numerical("mul", [s, unit], at)], at)
+        # lognormal: by its mean, error factor and level, or by mu and sigma of its logarithm
+        if len(args) == 2:
+            mu, sigma = args
+        else:
+            mean_value, factor, level = args
+            if isinstance(level, _Variable):
+                raise ValueError(f"{at}: the level of a lognormal deviate must be a number")
+            z = NormalDist().inv_cdf(float(level))
+            if not isinstance(mean_value, _Variable) and not isinstance(factor, _Variable):
+                if not factor > 1:
+                    raise ValueError(f"{at}: a lognormal deviate's error factor must be above "
+                                     "1")
+                sigma = math.log(factor) / z
+                self.uses.add("Rate")
+                return self.scope.bind(hint, _Variable(
+                    f"Rate.lognormal({_operand(mean_value * math.exp(-sigma * sigma / 2))}, "
+                    f"{_operand(factor ** (_Z95 / z))})", 0.0, math.inf))
+            if isinstance(factor, _Variable):
+                self.uses.add("log")
+                sigma = self._numerical("div", [_Variable(f"log({factor.operand()})"), z],
+                                        at)
+            else:
+                sigma = math.log(factor) / z
+            if isinstance(mean_value, _Variable) or isinstance(sigma, _Variable):
+                half = self._numerical("mul", [sigma, sigma, 0.5], at) \
+                    if isinstance(sigma, _Variable) else sigma * sigma / 2
+                logged = (self._numerical("log", [mean_value], at)
+                          if isinstance(mean_value, _Variable) else math.log(mean_value))
+                mu = self._numerical("sub", [logged, half], at) \
+                    if isinstance(logged, _Variable) or isinstance(half, _Variable) \
+                    else logged - half
+            else:
+                mu = math.log(mean_value) - sigma * sigma / 2
+        self.uses.add("Rate")
+        if not isinstance(mu, _Variable) and not isinstance(sigma, _Variable):
+            if not sigma > 0:
+                raise ValueError(f"{at}: a lognormal deviate with no spread")
+            return self.scope.bind(hint, _Variable(
+                f"Rate.lognormal({_operand(math.exp(mu))}, {_operand(math.exp(_Z95 * sigma))})",
+                0.0, math.inf))
+        self.uses.update(("Real", "exp"))
+        unit = self.scope.bind(hint, _Variable("Real.normal(0.0, 1.0)"))
+        exponent = self._numerical("add", [mu, self._numerical("mul", [sigma, unit], at)], at)
+        return self._numerical("exp", [exponent], at)
+
+    def _histogram(self, node: ET.Element, inside: _Container, hint: str) -> Any:
+        at = self.model.source.at(node)
+        parts = _parts(node)
+        if len(parts) < 2:
+            raise ValueError(f"{at}: a histogram has a lower bound and at least one bin")
+        edges = [self.value(parts[0], inside, hint)]
+        values = []
+        for b in parts[1:]:
+            pair = _parts(b)
+            if b.tag != "bin" or len(pair) != 2:
+                raise ValueError(f"{self.model.source.at(b)}: a bin holds an upper bound and "
+                                 "a value")
+            edges.append(self.value(pair[0], inside, hint))
+            values.append(self.value(pair[1], inside, hint))
+        if any(isinstance(e, _Variable) for e in edges):
+            raise ValueError(f"{at}: the bounds of a histogram's bins must be numbers")
+        widths = [b - a for a, b in zip(edges, edges[1:])]
+        if any(w <= 0 for w in widths):
+            raise ValueError(f"{at}: the upper bounds of a histogram's bins must increase")
+        total = edges[-1] - edges[0]
+        if self.deviates == "mean":
+            return sum(w * v for w, v in zip(widths, values)) / total
+        assert self.scope is not None
+        assert self.namer is not None
+        name = self.namer.claim("Bins", "class")
+        self.classes += ["", "", f"class {name}(Enum):",
+                         f"    elements = tuple(range({len(values)}))"]
+        self.uses.update(("Enum", "Real"))
+        chosen = self.scope.bind(hint + "_bin", _Variable(
+            f"{name}.random([{', '.join(_operand(w / total) for w in widths)}])"))
+        cases = ", ".join(f"{i}: {v.text if isinstance(v, _Variable) else f'Real.const({_operand(v)})'}"
+                          for i, v in enumerate(values))
+        low = min(_bounds(v)[0] for v in values)
+        high = max(_bounds(v)[1] for v in values)
+        return self.scope.bind(hint, _Variable(f"{chosen.text}.match({{{cases}}})", low,
+                                               high))
+
+
+def _parts(node: ET.Element) -> list[ET.Element]:
+    """The children of `node` that are not its label or attributes."""
+    return [c for c in node if c.tag not in ("label", "attributes")]
+
+
+def _glm(gamma: float, rate: float, mu: float, t: float) -> float:
+    """The format's `GLM`: failure on demand `gamma`, failure rate `rate`, repair rate
+    `mu`, at time `t`."""
+    total = rate + mu
+    if total == 0:
+        return gamma
+    return rate / total - (rate - gamma * total) / total * math.exp(-total * t)
+
+
+def _weibull(alpha: float, beta: float, t0: float, t: float) -> float:
+    """The format's `Weibull`: scale `alpha`, shape `beta`, time shift `t0`, at time
+    `t`."""
+    if t <= t0:
+        return 0.0
+    return -math.expm1(-(((t - t0) / alpha) ** beta))
 
 
 def _single_expression(node: ET.Element, source: _Source) -> ET.Element:
@@ -684,12 +1161,11 @@ class _Writer:
         self.names = Names(reserved=_RESERVED)
         self.basic = model.elements("basic-event")
         self.house = model.elements("house-event")
-        self.fields: dict[_Element, str] = {}
-        for e, ident in zip(self.basic + self.house,
-                            self.names.claim_all(_qualified(e) for e in
-                                                 self.basic + self.house)):
-            self.fields[e] = ident
-        self.lines: list[str] = []
+        # the fields of the records, a namespace of their own
+        self.field_names = Names(reserved=("count", "index"))
+        self.fields: dict[_Element, str] = dict(zip(
+            self.basic + self.house,
+            self.field_names.claim_all(_qualified(e) for e in self.basic + self.house)))
         # Containers written as one subroutine with their parent, where their gates and
         # the parent's read each other in a cycle.
         self.inlined: set[_Container] = set()
@@ -795,34 +1271,49 @@ class _Writer:
 
     def write(self) -> str:
         self._plan()
-        drawing = [c for c in self.model.containers
-                   if any(e.kind == "basic-event" for e in c.elements)]
+        self._plan_drawing()
         logic = self._logic_containers()
-        for c in drawing:
+        for c in self.homes:
             self.drawing[c] = self.names.claim(_container_name(c) + "_events")
         for c in logic:
             self.subroutine[c] = self.names.claim(_container_name(c) if c.path else "model")
         tops = {g: self.names.claim("top_" + "_".join(g.path)) for g in self.logic.tops}
+        self.expressions.namer = self.names
 
         body: list[str] = []
         body += self._records()
-        for c in drawing:
+        for c in self.homes:
             body += self._drawing(c)
-        body += self._basic_events(drawing)
+        body += self._basic_events()
         for c in sorted(logic, key=lambda c: -len(c.path)):
             body += self._logic(c)
         for g, name in tops.items():
             body += self._top(g, name)
 
         head: list[str] = []
-        renamed = self.names.renamed()
+        renamed = self.field_names.renamed() + self.names.renamed()
         if renamed:
             head.append("# Names in the file written differently here:")
             head += [f"#     {_quoted(original)} -> {ident}" for original, ident in renamed]
-        head += ["from typing import NamedTuple", "",
-                 "from pylea.syntax.dpp import DPP, Bool, at_least",
-                 "from pylea.syntax.flip import flip"]
-        return "\n".join(head + body)
+        uses = self.expressions.uses
+        if "math" in uses:
+            head.append("import math")
+        head.append("from typing import NamedTuple")
+        head.append("")
+        continuous = [n for n in ("Probability", "Rate", "Real", "exp", "log", "maximum",
+                                  "minimum") if n in uses]
+        if continuous:
+            head.append(f"from pylea.syntax.continuous import {', '.join(continuous)}")
+        head.append("from pylea.syntax.dpp import DPP, Bool, at_least")
+        if "Enum" in uses:
+            head.append("from pylea.syntax.enum import Enum")
+        head.append("from pylea.syntax.flip import flip")
+        if self.pp:
+            head.append("from pylea.syntax.pp import PP")
+        for helper in ("glm", "weibull"):
+            if helper in uses:
+                head += ["", ""] + _HELPERS[helper].splitlines()
+        return "\n".join(head + self.expressions.classes + body)
 
     def _records(self) -> list[str]:
         out: list[str] = []
@@ -831,47 +1322,130 @@ class _Writer:
                 continue
             out += ["", "", f"class {name}(NamedTuple):"]
             for e in elements:
-                comment = f"  # {e.label}" if e.label else ""
+                comment = f"  # {_one_line(e.label)}" if e.label else ""
                 out.append(f"    {self.fields[e]}: Bool{comment}")
         return out
 
+    # the drawing of the basic events -------------------------------------------------------
+
+    def _plan_drawing(self) -> None:
+        """The container whose drawing subroutine computes each basic event and each
+        parameter whose value is a variable that one reads, in order of what they read,
+        with every subroutine's inputs and outputs."""
+        ex = self.expressions
+        for e in self.basic:
+            if not _parts(e.node):
+                raise ValueError(f"{self.model.source.at(e.node)}: basic event {e.name!r} "
+                                 "has no expression, so no probability")
+        needed: list[_Element] = []
+        pending = [p for e in self.basic for p in ex.reads(e)]
+        while pending:
+            p = pending.pop()
+            if p not in needed:
+                needed.append(p)
+                pending += ex.reads(p)
+        home = {e: e.container for e in self.basic + needed}
+        homes = [c for c in self.model.containers if any(home.get(e) is c
+                                                          for e in c.elements)]
+        reads = {c: [p for e in self.basic + needed if home[e] is c for p in ex.reads(e)
+                     if home[p] is not c] for c in homes}
+        if _cycle_among(homes, {c: [home[p] for p in reads[c]] for c in homes}) is not None:
+            # containers whose parameters read each other in a cycle: one subroutine
+            home = {e: self.model.root for e in home}
+            homes = [self.model.root]
+            reads = {self.model.root: []}
+        order = topological_order([".".join(c.path) for c in homes],
+                                  {".".join(c.path): list(dict.fromkeys(
+                                      ".".join(home[p].path) for p in reads[c]))
+                                   for c in homes})
+        by_path = {".".join(c.path): c for c in homes}
+        self.homes = [by_path[k] for k in order]
+        self.home = home
+        self.draw_inputs = {c: list(dict.fromkeys(reads[c])) for c in self.homes}
+        self.draw_outputs = {c: [e for e in self.basic if home[e] is c]
+                             + [p for p in needed if home[p] is c
+                                and any(p in self.draw_inputs[d] for d in self.homes)]
+                             for c in self.homes}
+        self.ranges: dict[_Element, tuple[float, float]] = {}
+        self.kinds: dict[_Container, str] = {}
+        self.pp = False
+
     def _drawing(self, c: _Container) -> list[str]:
-        events = [e for e in c.elements if e.kind == "basic-event"]
-        local = Names(reserved=_RESERVED)
-        idents = local.claim_all(self.fields[e] for e in events)
-        out = ["", "", "@DPP", f"def {self.drawing[c]}() -> {_tuple(len(events))}:"]
-        for e, ident in zip(events, idents):
-            p = self._probability(e)
-            comment = f"  # {e.label}" if e.label else ""
-            out.append(f"    {ident} = flip({p!r}){comment}")
-        out.append(f"    return {', '.join(idents)}")
+        ex = self.expressions
+        scope = _Scope(_RESERVED + tuple(self.names.identifiers()))
+        ex.scope = scope
+        params = []
+        for p in self.draw_inputs[c]:
+            low, high = self.ranges[p]
+            ident = scope.names.claim(p.name, "variable")
+            scope.parameters[p] = _Variable(ident, low, high)
+            params.append(f"{ident}: {_data_type(low, high)}")
+            ex.uses.add(_data_type(low, high))
+        flips = []
+        varies = bool(params)
+        for e in [e for e in self.basic if self.home[e] is c]:
+            value = ex.value(_single_expression(e.node, self.model.source), e.container,
+                             self.fields[e] + "_draw")
+            ident = scope.names.claim(self.fields[e])
+            comment = f"  # {_one_line(e.label)}" if e.label else ""
+            if isinstance(value, _Variable):
+                varies = True
+                if value.boolean or not (value.low >= 0.0 and value.high <= 1.0):
+                    raise ValueError(
+                        f"{self.model.source.at(e.node)}: the probability of basic event "
+                        f"{e.name!r} has the range [{value.low}, {value.high}], not within "
+                        "[0, 1]; the format bounds an expression with min and max, as "
+                        "min(..., 1)")
+                scope.statements.append(f"    {ident} = flip({value.text}){comment}")
+            else:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"{self.model.source.at(e.node)}: basic event "
+                                     f"{e.name!r} has the value {value!r}, which is not a "
+                                     "number")
+                if not 0.0 <= value <= 1.0:
+                    raise ValueError(f"{self.model.source.at(e.node)}: basic event "
+                                     f"{e.name!r} has the probability {value!r}, outside "
+                                     "[0, 1]; the format bounds an expression with min and "
+                                     "max")
+                scope.statements.append(f"    {ident} = flip({float(value)!r}){comment}")
+            flips.append(ident)
+        returned = list(flips)
+        types = ["Bool"] * len(flips)
+        for p in self.draw_outputs[c][len(flips):]:
+            value = ex.parameter(p)
+            assert isinstance(value, _Variable)
+            self.ranges[p] = (value.low, value.high)
+            returned.append(value.text)
+            types.append(_data_type(value.low, value.high))
+            varies = True
+        varies = varies or scope.varies
+        self.kinds[c] = "PP" if varies else "DPP"
+        self.pp = self.pp or varies
+        ex.scope = None
+        annotation = types[0] if len(types) == 1 else f"tuple[{', '.join(types)}]"
+        out = ["", "", f"@{self.kinds[c]}",
+               f"def {self.drawing[c]}({', '.join(params)}) -> {annotation}:"]
+        out += scope.statements
+        out.append(f"    return {', '.join(returned)}")
         return out
 
-    def _probability(self, e: _Element) -> float:
-        source = self.model.source
-        parts = [c for c in e.node if c.tag not in ("label", "attributes")]
-        if not parts:
-            raise ValueError(f"{source.at(e.node)}: basic event {e.name!r} has no expression, "
-                             "so no probability")
-        value = self.expressions.value(_single_expression(e.node, source), e.container)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{source.at(e.node)}: basic event {e.name!r} has the value "
-                             f"{value!r}, which is not a number")
-        if not 0.0 <= value <= 1.0:
-            raise ValueError(f"{source.at(e.node)}: basic event {e.name!r} has the "
-                             f"probability {value!r}, outside [0, 1]; the format's min and "
-                             "max bound an expression")
-        return float(value)
-
-    def _basic_events(self, drawing: list[_Container]) -> list[str]:
+    def _basic_events(self) -> list[str]:
         if not self.basic:
             return []
-        out = ["", "", "@DPP", "def basic_events() -> BasicEvents:"]
-        for c in drawing:
-            events = [e for e in c.elements if e.kind == "basic-event"]
-            out.append(f"    {', '.join(self.fields[e] for e in events)} = "
-                       f"{self.drawing[c]}()")
-        out.append(f"    return BasicEvents({', '.join(self.fields[e] for e in self.basic)})")
+        kind = "PP" if self.pp else "DPP"
+        out = ["", "", f"@{kind}", "def basic_events() -> BasicEvents:"]
+        local = Names(reserved=_RESERVED + tuple(self.names.identifiers()))
+        held: dict[_Element, str] = {}
+        for e in self.basic:
+            held[e] = local.claim(self.fields[e])
+        for c in self.homes:
+            for p in self.draw_outputs[c]:
+                if p.kind == "parameter":
+                    held[p] = local.claim(p.name, "variable")
+            targets = ", ".join(held[x] for x in self.draw_outputs[c])
+            arguments = ", ".join(held[p] for p in self.draw_inputs[c])
+            out.append(f"    {targets} = {self.drawing[c]}({arguments})")
+        out.append(f"    return BasicEvents({', '.join(held[e] for e in self.basic)})")
         return out
 
     def _arguments(self) -> list[str]:
@@ -976,7 +1550,7 @@ class _Writer:
         raise ValueError(f"{at}: {tag!r} is not part of a formula")
 
     def _top(self, g: _Element, name: str) -> list[str]:
-        out = ["", "", "@DPP", f"def {name}() -> Bool:"]
+        out = ["", "", "@PP" if self.pp else "@DPP", f"def {name}() -> Bool:"]
         if self.basic:
             out.append("    e = basic_events()")
         if self.house:
@@ -1024,6 +1598,29 @@ class _Writer:
         while c.parent is not None and c.parent is not self.model.root:
             c = c.parent
         return c
+
+
+# The built-ins of the format that a generated module defines where it computes them from
+# variables, through `map`.
+_HELPERS = {
+    "glm": '''def glm(gamma, rate, mu, t):
+    """The format's GLM: failure on demand `gamma`, failure rate `rate`, repair rate `mu`,
+    at time `t`."""
+    total = rate + mu
+    if total == 0:
+        return gamma
+    return rate / total - (rate - gamma * total) / total * math.exp(-total * t)''',
+    "weibull": '''def weibull(alpha, beta, t0, t):
+    """The format's Weibull: scale `alpha`, shape `beta`, time shift `t0`, at time `t`."""
+    if t <= t0:
+        return 0.0
+    return -math.expm1(-(((t - t0) / alpha) ** beta))''',
+}
+
+
+def _one_line(text: str) -> str:
+    """`text` on one line, for a comment."""
+    return " ".join(text.split())
 
 
 def _unit_key(u: _Unit) -> str:

@@ -148,6 +148,16 @@ class Names:
             self.claim(o, kind)
         return [self.claim(o, kind) for o in originals]
 
+    def identifiers(self) -> list[str]:
+        """Every identifier taken, reserved or claimed, in sorted order.
+
+            >>> names = Names(reserved=["flip"])
+            >>> _ = names.claim("pump a")
+            >>> names.identifiers()
+            ['flip', 'pump_a']
+        """
+        return sorted(self._taken)
+
     def renamed(self) -> list[tuple[str, str]]:
         """``(original, identifier)`` for every name claimed whose identifier is not the
         name itself, apart from the case `kind` sets."""
