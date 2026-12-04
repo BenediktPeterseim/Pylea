@@ -58,7 +58,8 @@ class of models.
   probability of winning in the *Monty Hall problem* and in *Texas hold'em poker*.
 
 `pylea.utility` converts Bayesian networks in the `.bif` format and fault trees in the
-`.dft` format into DPPs.  More example DPPs are in `pylea.examples`.
+`.dft` format into DPPs, and models of the Open-PSA model exchange format into DPPs and
+PPs.  More example DPPs are in `pylea.examples`.
 
 
 ## Writing a DPP
@@ -641,7 +642,8 @@ conditioning is not drawn at all.
   * `pylea.sample`, the sampling engine and the portfolio algorithm, which chooses between
     the two engines.
   * `pylea.draw`, drawing a DPP as a diagram.
-  * `pylea.utility`, converters from `.bif` Bayesian networks and `.dft` fault trees.
+  * `pylea.utility`, converters from `.bif` Bayesian networks, `.dft` fault trees and
+    models of the Open-PSA model exchange format.
   * `pylea.common_cause`, common cause failures of groups of components, by the models of
     the Open-PSA format.
   * `pylea.examples`, example DPPs.
