@@ -33,9 +33,9 @@ def _events(**probabilities: float) -> str:
         for n, p in probabilities.items()) + "</model-data>"
 
 
-def _tree(formula: str, name: str = "T", gate: str = "top") -> str:
-    return (f'<define-fault-tree name="{name}"><define-gate name="{gate}">{formula}'
-            "</define-gate></define-fault-tree>")
+def _tree(formula: str, name: str = "T", gate: str = "top", role: str = "public") -> str:
+    return (f'<define-fault-tree name="{name}"><define-gate name="{gate}" role="{role}">'
+            f"{formula}</define-gate></define-fault-tree>")
 
 
 def _be(*names: str) -> str:
@@ -539,3 +539,195 @@ def test_a_substitution_with_a_source_is_refused():
       </define-substitution>""")
     with pytest.raises(ValueError, match="cannot be interpreted with a Boolean logic"):
         openpsa_to_python_text(text)
+
+
+# -- event trees --------------------------------------------------------------------------------
+
+F, G, H = 0.1, 0.2, 0.3
+# three fault trees, each with a private gate named top, as the generic PWR's are
+SYSTEMS = (_tree(_be("f"), name="FT_F", role="private")
+           + _tree(_be("g"), name="FT_G", role="private")
+           + _tree(_be("h"), name="FT_H", role="private") + _events(f=F, g=G, h=H))
+
+
+def _collect(gate: str, negated: bool = False) -> str:
+    formula = f'<gate name="{gate}.top"/>'
+    return f"<collect-formula>{'<not>' + formula + '</not>' if negated else formula}" \
+           "</collect-formula>"
+
+
+def _sequences(text: str, program: str, **kwargs) -> dict[str, float]:
+    """The probability of each sequence of the program `program` of the model `text`."""
+    from pylea import DPP, Bool
+    module = _module(text, **kwargs)
+    out = {}
+    names = [f for f in module if f.startswith("Sequences_")]
+    fields = module[names[0]]._fields
+    for field in fields:
+        @DPP
+        def ends() -> Bool:
+            return getattr(module[program](), field)
+        out[field] = float(prob(ends, method="exact"))
+    return out
+
+
+def test_the_formats_event_tree_with_a_branch_and_a_bypass_has_its_sequences():
+    tree = f"""
+      <define-event-tree name="my-first-event-tree">
+        <define-functional-event name="F"/><define-functional-event name="G"/>
+        <define-functional-event name="H"/>
+        <define-sequence name="S1"/><define-sequence name="S2"/>
+        <define-sequence name="S5"/><define-sequence name="S6"/>
+        <define-branch name="sub-tree7">
+          <fork functional-event="H">
+            <path state="success">{_collect('FT_H', True)}<sequence name="S1"/></path>
+            <path state="failure">{_collect('FT_H')}<sequence name="S2"/></path>
+          </fork>
+        </define-branch>
+        <initial-state>
+          <fork functional-event="F">
+            <path state="success">{_collect('FT_F', True)}<branch name="sub-tree7"/></path>
+            <path state="failure">{_collect('FT_F')}
+              <fork functional-event="G">
+                <path state="success">{_collect('FT_G', True)}<branch name="sub-tree7"/></path>
+                <path state="failure">{_collect('FT_G')}
+                  <fork functional-event="H">
+                    <path state="bypass"><sequence name="S5"/></path>
+                    <path state="failure">{_collect('FT_H')}<sequence name="S6"/></path>
+                  </fork>
+                </path>
+              </fork>
+            </path>
+          </fork>
+        </initial-state>
+      </define-event-tree>"""
+    sequences = _sequences(_model(SYSTEMS, tree), "my_first_event_tree")
+    reach = (1 - F) + F * (1 - G)            # success of F, or failure of F and success of G
+    assert sequences["S1"] == pytest.approx(reach * (1 - H), rel=1e-12)
+    assert sequences["S2"] == pytest.approx(reach * H, rel=1e-12)
+    # the bypass collects nothing, so S5 holds S6: sequences need not exclude each other
+    assert sequences["S5"] == pytest.approx(F * G, rel=1e-12)
+    assert sequences["S6"] == pytest.approx(F * G * H, rel=1e-12)
+
+
+def _simple_tree(body: str, name: str = "ET", sequences: str = "S1 S2") -> str:
+    declared = "".join(f'<define-sequence name="{s}"/>' for s in sequences.split())
+    return (f'<define-event-tree name="{name}"><define-functional-event name="F"/>'
+            f'<define-functional-event name="G"/>{declared}'
+            f"<initial-state>{body}</initial-state></define-event-tree>")
+
+
+def test_an_initiating_event_names_its_program_and_collects_its_basic_event():
+    text = _model(SYSTEMS, _simple_tree(f"{_collect('FT_F')}<sequence name=\"S1\"/>",
+                                        sequences="S1"),
+                  '<define-initiating-event name="IE" event-tree="ET">'
+                  '<basic-event name="g"/></define-initiating-event>')
+    assert _sequences(text, "IE")["S1"] == pytest.approx(F * G, rel=1e-12)
+
+
+def test_house_events_set_on_a_path_give_the_fault_trees_collected_after_them():
+    model = _model(f"""
+      <define-fault-tree name="FT">
+        <define-gate name="top"><or><and><house-event name="cross"/><basic-event name="g"/>
+          </and><basic-event name="f"/></or></define-gate>
+        <define-house-event name="cross"/>
+      </define-fault-tree>""", _events(f=F, g=G), _simple_tree(f"""
+        <fork functional-event="F">
+          <path state="one">{_collect('FT')}<sequence name="S1"/></path>
+          <path state="two"><set-house-event name="cross"><constant value="true"/>
+            </set-house-event>{_collect('FT')}<sequence name="S2"/></path>
+        </fork>"""))
+    sequences = _sequences(model, "ET")
+    assert sequences["S1"] == pytest.approx(F, rel=1e-12)
+    assert sequences["S2"] == pytest.approx(1 - (1 - F) * (1 - G), rel=1e-12)
+
+
+def test_a_house_event_set_backwards_gives_the_fault_trees_collected_before_it():
+    model = _model(f"""
+      <define-fault-tree name="FT">
+        <define-gate name="top"><and><house-event name="on"/><basic-event name="f"/></and>
+        </define-gate>
+        <define-house-event name="on"/>
+      </define-fault-tree>""", _events(f=F), _simple_tree(f"""
+        {_collect('FT')}<set-house-event name="on" direction="backward">
+          <constant value="true"/></set-house-event><sequence name="S1"/>""", sequences="S1"))
+    assert _sequences(model, "ET")["S1"] == pytest.approx(F, rel=1e-12)
+
+
+def test_conditions_on_the_initiating_event_and_functional_events_choose_instructions():
+    rule = (f'<define-rule name="collect-g">{_collect("FT_G")}</define-rule>'
+            '<define-initiating-event-group name="all" event-tree="ET">'
+            '<initiating-event name="one"/><initiating-event name="two"/>'
+            '</define-initiating-event-group>'
+            '<define-initiating-event name="one"/><define-initiating-event name="two"/>')
+    body = f"""
+      <fork functional-event="F">
+        <path state="failure">{_collect('FT_F')}
+          <if><test-initiating-event name="two"/><rule name="collect-g"/></if>
+          <if><test-functional-event name="F" state="failure"/>{_collect('FT_H')}
+            {_collect('FT_H', True)}</if>
+          <sequence name="S1"/></path>
+        <path state="success">{_collect('FT_F', True)}<sequence name="S2"/></path>
+      </fork>"""
+    text = _model(SYSTEMS, rule, _simple_tree(body))
+    assert _sequences(text, "one")["S1"] == pytest.approx(F * H, rel=1e-12)
+    assert _sequences(text, "two")["S1"] == pytest.approx(F * G * H, rel=1e-12)
+
+
+def test_a_sequence_linking_to_another_tree_ends_in_its_sequences():
+    first = (f'<define-event-tree name="first"><define-functional-event name="F"/>'
+             f'<define-sequence name="go"><event-tree name="second"/></define-sequence>'
+             f"<initial-state>{_collect('FT_F')}<sequence name=\"go\"/></initial-state>"
+             "</define-event-tree>")
+    second = (f'<define-event-tree name="second"><define-functional-event name="G"/>'
+              '<define-sequence name="T1"/><define-sequence name="T2"/><initial-state>'
+              f'<fork functional-event="G"><path state="s">{_collect("FT_G", True)}'
+              f'<sequence name="T1"/></path><path state="f">{_collect("FT_G")}'
+              '<sequence name="T2"/></path></fork></initial-state></define-event-tree>')
+    text = _model(SYSTEMS, first, second,
+                  '<define-initiating-event name="IE" event-tree="first"/>')
+    sequences = _sequences(text, "IE")
+    assert sequences == pytest.approx({"T1": F * (1 - G), "T2": F * G}, rel=1e-12)
+
+
+def test_a_consequence_group_is_the_or_of_its_sequences():
+    text = _model(SYSTEMS, _simple_tree(f"""
+        <fork functional-event="F">
+          <path state="failure">{_collect('FT_F')}<sequence name="S1"/></path>
+          <path state="success">{_collect('FT_F', True)}{_collect('FT_G')}<sequence name="S2"/>
+          </path>
+        </fork>"""), '<define-initiating-event name="IE" event-tree="ET"/>'
+                     '<define-consequence name="c1"><initiating-event name="IE"/>'
+                     '<sequence name="S1"/></define-consequence>'
+                     '<define-consequence name="c2"><initiating-event name="IE"/>'
+                     '<sequence name="S2"/></define-consequence>'
+                     '<define-consequence-group name="damage"><consequence name="c1"/>'
+                     '<consequence name="c2"/></define-consequence-group>')
+    assert _top(text, "damage_IE") == pytest.approx(F + (1 - F) * G, rel=1e-12)
+
+
+def test_a_collected_expression_is_a_coin_flip_of_its_value():
+    text = _model(SYSTEMS, _simple_tree(
+        f'{_collect("FT_F")}<collect-expression><float value="0.5"/></collect-expression>'
+        '<sequence name="S1"/>', sequences="S1"))
+    assert _sequences(text, "ET")["S1"] == pytest.approx(F * 0.5, rel=1e-12)
+
+
+def test_substitutions_constrain_every_sequence():
+    text = _model(SYSTEMS, _simple_tree(f'{_collect("FT_F")}<sequence name="S1"/>',
+                                        sequences="S1"), """
+      <define-substitution><hypothesis><basic-event name="f"/></hypothesis>
+        <target><basic-event name="g"/></target></define-substitution>""")
+    assert _sequences(text, "ET")["S1"] == pytest.approx(F * G, rel=1e-12)
+
+
+@pytest.mark.parametrize("body, match", [
+    ('<fork functional-event="X"><path state="a"><sequence name="S1"/></path></fork>',
+     "defines no functional event 'X'"),
+    ('<sequence name="nowhere"/>', "no event tree defines the sequence 'nowhere'"),
+    ('<event-tree name="ET"/><sequence name="S1"/>', "is an instruction of a sequence"),
+    ('<branch name="loop"/>', "defines no branch 'loop'"),
+])
+def test_ill_formed_event_trees_are_refused(body, match):
+    with pytest.raises(ValueError, match=match):
+        openpsa_to_python_text(_model(SYSTEMS, _simple_tree(body)))

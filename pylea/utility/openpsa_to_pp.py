@@ -47,6 +47,24 @@ command-line tool, described by its `--help`.
   every top event is the conjunction with the constraints, not conditioned on them.  A
   substitution with a source removes events from minimal cut sets, which the format says
   cannot be interpreted with a Boolean logic, and is refused.
+* An **event tree** is walked path by path, from its initial state through its forks
+  (with any number of paths, a bypass collecting nothing), named branches, and its
+  sequences, a sequence linking to another tree continuing there.  A sequence is the OR,
+  over the paths reaching it, of the AND of what each collects: a formula, read on the
+  house events in force there, or an expression, a coin flip with its value.  The format
+  does not require sequences to exclude each other, and a program returns one `Bool` per
+  sequence.  Instructions are resolved on each path as they are met: `set-house-event`
+  (in the directions `forward`, `backward` and `both`), `if` on a condition that the
+  initiating event (`test-initiating-event`) and the states of the functional events on
+  the path (`test-functional-event`) decide, `block`, and `rule`.  `set-gate`,
+  `set-basic-event`, `set-parameter`, conditions on drawn values and alignments are
+  refused.
+* An **initiating event** gives the program of its event tree, or of its group's, its
+  `test-initiating-event` holding for its name and its groups'.  A basic event or gate it
+  collects is ANDed into every sequence; consequences or consequence groups it stands
+  for, the sequences of another tree, likewise, on the same basic events.  A
+  **consequence group** is, for each initiating event among its consequences, the OR of
+  their sequences.
 * An expression read as a probability must lie within ``[0, 1]``, its range computed by
   interval arithmetic as Pylea computes it; one that does not is refused, naming the basic
   event and the format's own bound, ``min(..., 1)``.
@@ -74,6 +92,12 @@ One module:
   each takes the basic events, the house events and the gates of other containers it
   reads, and returns its gates that are read from outside it;
 * `constraints`, the conjunction of the substitutions' constraints, where there are any;
+* for each initiating event with an event tree, and each event tree no initiating event
+  has, a record of its sequences (``Sequences_`` and the tree's name), a subroutine
+  taking the basic events and returning the record (its name with ``_sequences``), and a
+  program named after the initiating event or tree, which draws the basic events and calls
+  it; a sequence's probability is the query of a program returning its field;
+* a program per consequence group and initiating event, named ``group_initiating``;
 * a **top event** program per gate that no gate reads, named after its path with the
   prefix ``top_``, which draws the basic events, sets the house events to their values
   and returns the gate, and the constraints.
@@ -297,6 +321,19 @@ class _Group:
         self.factors = factors
 
 
+class _Tree:
+    """An event tree: its functional events, sequences and branches by name, and its
+    initial state."""
+
+    def __init__(self, name: str, node: ET.Element) -> None:
+        self.name = name
+        self.node = node
+        self.functional: set[str] = set()
+        self.sequences: dict[str, ET.Element] = {}
+        self.branches: dict[str, ET.Element] = {}
+        self.initial: ET.Element | None = None
+
+
 class _Substitution:
     """A substitution without a source: the global constraint that its hypothesis implies
     its target, a list of basic events or a constant."""
@@ -329,15 +366,24 @@ class _Model:
         self.containers: list[_Container] = [self.root]
         self.groups: list[_Group] = []
         self.substitutions: list[_Substitution] = []
+        self.trees: dict[str, _Tree] = {}
+        # initiating events, their groups, consequences, their groups and rules, by name
+        self.named: dict[str, dict[str, ET.Element]] = {
+            "define-initiating-event": {}, "define-initiating-event-group": {},
+            "define-consequence": {}, "define-consequence-group": {}, "define-rule": {}}
         for node in root:
             if node.tag == "define-fault-tree":
                 self._container("fault-tree", node, self.root)
             elif node.tag == "model-data":
                 self._declarations(node, self.root, holder="model-data")
-            elif node.tag in ("define-event-tree", "define-initiating-event",
-                              "define-initiating-event-group", "define-consequence",
-                              "define-consequence-group", "define-rule", "define-alignment"):
-                self._refuse(node, "event trees and their constructs")
+            elif node.tag == "define-event-tree":
+                self._tree(node)
+            elif node.tag in ("define-initiating-event", "define-initiating-event-group",
+                              "define-consequence", "define-consequence-group",
+                              "define-rule"):
+                self._named(node)
+            elif node.tag == "define-alignment":
+                self._refuse(node, "alignments")
             elif node.tag == "define-CCF-group":
                 self._group(node, self.root)
             elif node.tag == "define-substitution":
@@ -386,6 +432,41 @@ class _Model:
             else:
                 raise ValueError(f"{self.source.at(child)}: {child.tag!r} is not a declaration "
                                  f"of {container.shown()}")
+
+    def _tree(self, node: ET.Element) -> None:
+        at = self.source.at(node)
+        name = node.get("name")
+        if not name:
+            raise ValueError(f"{at}: define-event-tree without a name")
+        if name in self.trees:
+            raise ValueError(f"{at}: the event tree {name!r} is defined twice")
+        tree = _Tree(name, node)
+        for child in _parts(node):
+            if child.tag == "define-functional-event":
+                tree.functional.add(child.get("name", ""))
+            elif child.tag in ("define-sequence", "define-branch"):
+                table = tree.sequences if child.tag == "define-sequence" else tree.branches
+                key = child.get("name")
+                if not key or key in table:
+                    raise ValueError(f"{self.source.at(child)}: {child.tag} without a name, "
+                                     "or with a name given twice")
+                table[key] = child
+            elif child.tag == "initial-state":
+                tree.initial = child
+            else:
+                raise ValueError(f"{self.source.at(child)}: {child.tag!r} is not part of an "
+                                 "event tree")
+        if tree.initial is None:
+            raise ValueError(f"{at}: event tree {name!r} has no initial-state")
+        self.trees[name] = tree
+
+    def _named(self, node: ET.Element) -> None:
+        name = node.get("name")
+        table = self.named[node.tag]
+        if not name or name in table:
+            raise ValueError(f"{self.source.at(node)}: {node.tag} without a name, or with a "
+                             "name given twice")
+        table[name] = node
 
     def _group(self, node: ET.Element, container: _Container) -> None:
         at = self.source.at(node)
@@ -656,6 +737,9 @@ class _Expressions:
         self.uses: set[str] = set()         # what the generated module imports
         self.classes: list[str] = []        # classes of bins of drawn histograms
         self.namer: Names | None = None     # the identifiers of the generated module
+        # while a path of an event tree is walked: the names of its initiating event and the
+        # groups holding it, and the states of the functional events so far
+        self.path: tuple[set[str], dict[str, str]] | None = None
         self._pending: list[_Element] = []
         self._varies: dict[_Element, bool] = {}
 
@@ -670,18 +754,18 @@ class _Expressions:
             self._pending.append(element)
             try:
                 node = _single_expression(element.node, self.model.source)
-                self._varies[element] = self._depends(node, element.container)
+                self._varies[element] = self.depends(node, element.container)
             finally:
                 self._pending.pop()
         return self._varies[element]
 
-    def _depends(self, node: ET.Element, inside: _Container) -> bool:
+    def depends(self, node: ET.Element, inside: _Container) -> bool:
         if node.tag in _DEVIATES or node.tag == "histogram":
             return self.deviates == "drawn"
         if node.tag == "parameter":
             return self.varies(self.model.resolve(node.get("name", ""), "parameter",
                                                   inside, node))
-        return any(self._depends(c, inside) for c in node
+        return any(self.depends(c, inside) for c in node
                    if c.tag not in ("label", "attributes"))
 
     def reads(self, element: _Element) -> list[_Element]:
@@ -804,7 +888,13 @@ class _Expressions:
             raise ValueError(f"{at}: extern-function calls code outside the model, which is "
                              "not read")
         if tag in ("test-initiating-event", "test-functional-event"):
-            raise ValueError(f"{at}: {tag} is meaningful only in an event tree")
+            if self.path is None:
+                raise ValueError(f"{at}: {tag} is meaningful only in an event tree")
+            initiating, states = self.path
+            name = node.get("name", "")
+            if tag == "test-initiating-event":
+                return name in initiating
+            return states.get(name) == node.get("state")
         args = [self.value(c, inside, hint) for c in _parts(node)]
         if tag in _NUMERICAL:
             arity, function = _NUMERICAL[tag]
@@ -1314,6 +1404,8 @@ class _Writer:
         self.subroutine: dict[_Container, str] = {}
         self.drawing: dict[_Container, str] = {}
         self.constrained = False
+        # gates read by event trees, which their fault trees return
+        self.external: set[_Element] = set()
 
     # structure -----------------------------------------------------------------------------
 
@@ -1369,7 +1461,7 @@ class _Writer:
                 r for g in inside for r in self.logic.reads[g]
                 if r.kind == "gate" and not self._owner(r).within(c)))
             self.outputs[c] = [g for g in inside
-                               if not self.logic.readers[g]
+                               if not self.logic.readers[g] or g in self.external
                                or any(not self._owner(r).within(c)
                                       for r in self.logic.readers[g])]
 
@@ -1410,6 +1502,8 @@ class _Writer:
     # writing ------------------------------------------------------------------------------
 
     def write(self) -> str:
+        self.trees = _EventTrees(self)
+        self.trees.plan()
         self._plan()
         self._plan_drawing()
         logic = self._logic_containers()
@@ -1418,6 +1512,7 @@ class _Writer:
         for c in logic:
             self.subroutine[c] = self.names.claim(_container_name(c) if c.path else "model")
         tops = {g: self.names.claim("top_" + "_".join(g.path)) for g in self.logic.tops}
+        self.trees.name()
         self.expressions.namer = self.names
 
         body: list[str] = []
@@ -1430,6 +1525,7 @@ class _Writer:
         body += self._constraints()
         for g, name in tops.items():
             body += self._top(g, name)
+        body += self.trees.write()
 
         head: list[str] = []
         renamed = self.field_names.renamed() + self.names.renamed()
@@ -1701,20 +1797,29 @@ class _Writer:
                                 ident, top=True)
 
     def _expression(self, node: ET.Element, inside: _Container,
-                    ident: dict[_Element, str], top: bool = False) -> str:
-        """The Python expression of the formula `node`, read from inside `inside`; a
-        compound one is parenthesised unless it is the whole formula, `top`."""
+                    ident: dict[_Element, str], top: bool = False, events: str = "e",
+                    house: str = "h") -> str:
+        """The Python expression of the formula `node`, read from inside `inside`, the
+        gates it reads named by `ident`, the basic events fields of the record `events` and
+        the house events fields of the record `house`; a compound one is parenthesised
+        unless it is the whole formula, `top`."""
         tag = node.tag
         if tag in _EVENTS or tag == "event":
             element = self.model.resolve(node.get("name", ""), "event", inside, node)
+            if tag != "event" and element.kind != tag:
+                raise ValueError(f"{self.model.source.at(node)}: {node.get('name')!r} names "
+                                 f"a {element.kind}, not a {tag}")
             if element.kind == "gate":
+                if element not in ident:
+                    raise ValueError(f"{self.model.source.at(node)}: {element.shown()} is "
+                                     "read where only basic events are read")
                 return ident[element]
-            prefix = "e" if element.kind == "basic-event" else "h"
+            prefix = events if element.kind == "basic-event" else house
             return f"{prefix}.{self.fields[element]}"
         if tag == "constant":
             return "Bool.const(True)" if node.get("value") == "true" else "Bool.const(False)"
-        args = [self._expression(c, inside, ident) for c in node
-                if c.tag not in ("label", "attributes")]
+        args = [self._expression(c, inside, ident, events=events, house=house)
+                for c in node if c.tag not in ("label", "attributes")]
         at = self.model.source.at(node)
 
         def compound(text: str) -> str:
@@ -1818,10 +1923,12 @@ class _Writer:
         for child in _parts(node):
             self._over_basic_events(child, inside)
 
-    def _evaluate(self, wanted: list[_Element], local: Names,
-                  ident: dict[_Element, str]) -> list[str]:
+    def _evaluate(self, wanted: list[_Element], local: Names, ident: dict[_Element, str],
+                  events: str = "e", house: str = "h", suffix: str = "") -> list[str]:
         """Statements calling the subroutines of the fault trees that compute `wanted`,
-        and those they read, in order, binding the gates they return in `ident`."""
+        and those they read, in order, on the records `events` and `house`, binding the
+        gates they return in `ident` to identifiers named after their paths and `suffix`,
+        which tells apart the gates of several evaluations in one body."""
         needed: list[_Container] = []
         pending = [self._top_container(g) for g in wanted]
         while pending:
@@ -1839,9 +1946,10 @@ class _Writer:
             c = by_key[k]
             for g in self.outputs[c]:
                 if g not in ident:
-                    ident[g] = local.claim("_".join(g.path))
-            args = [a.split(":")[0] for a in self._arguments()] + [ident[g] for g in
-                                                                     self.inputs[c]]
+                    ident[g] = local.claim("_".join(g.path) + suffix)
+            records = {"e": events, "h": house}
+            args = [records[a.split(":")[0]] for a in self._arguments()]
+            args += [ident[g] for g in self.inputs[c]]
             out.append(f"    {', '.join(ident[g] for g in self.outputs[c])} = "
                        f"{self.subroutine[c]}({', '.join(args)})")
         return out
@@ -1853,6 +1961,520 @@ class _Writer:
         while c.parent is not None and c.parent is not self.model.root:
             c = c.parent
         return c
+
+
+# -- event trees -------------------------------------------------------------------------------
+
+class _Item:
+    """One thing a path collects: a formula, or the number of an expression, a coin flip
+    with that probability; `position` counts the items collected before it."""
+
+    __slots__ = ("formula", "value", "position")
+
+    def __init__(self, position: int, formula: ET.Element | None = None,
+                 value: float | None = None) -> None:
+        self.position = position
+        self.formula = formula
+        self.value = value
+
+
+class _Setting:
+    """A house event set on a path: where, to what, and in which direction."""
+
+    __slots__ = ("position", "house", "value", "direction")
+
+    def __init__(self, position: int, house: _Element, value: bool, direction: str) -> None:
+        self.position = position
+        self.house = house
+        self.value = value
+        self.direction = direction
+
+
+class _Path:
+    """A path being walked: the states of the functional events so far, what it has
+    collected, the house events it has set; and, once it ends, its sequence."""
+
+    def __init__(self) -> None:
+        self.states: dict[str, str] = {}
+        self.items: list[_Item] = []
+        self.settings: list[_Setting] = []
+        self.sequence: str | None = None
+
+    def copy(self) -> _Path:
+        other = _Path()
+        other.states = dict(self.states)
+        other.items = list(self.items)
+        other.settings = list(self.settings)
+        return other
+
+    def house(self, position: int) -> tuple[tuple[_Element, bool], ...]:
+        """The house events set at the item at `position`: a setting applies forwards to
+        the items collected after it, backwards to those before it, or both, the last
+        applying setting on the path deciding."""
+        values: dict[_Element, bool] = {}
+        for s in self.settings:
+            forwards = s.direction in ("forward", "both") and s.position <= position
+            backwards = s.direction in ("backward", "both") and s.position > position
+            if forwards or backwards:
+                values[s.house] = s.value
+        return tuple(sorted(values.items(), key=lambda kv: kv[0].path))
+
+
+class _Program:
+    """The program of an event tree for one initiating event, or for none."""
+
+    def __init__(self, tree: _Tree, initiating: str | None) -> None:
+        self.tree = tree
+        self.initiating = initiating
+        self.paths: list[_Path] = []
+        self.name = ""
+        self.logic = ""
+
+
+class _EventTrees:
+    """The programs of a model's event trees: walking their paths, and writing them."""
+
+    def __init__(self, writer: _Writer) -> None:
+        self.writer = writer
+        self.model = writer.model
+        self.source = writer.model.source
+        self.programs: list[_Program] = []
+        self.records: dict[str, tuple[str, list[str], dict[str, str]]] = {}
+        self._active: list[tuple[str, str]] = []
+
+    # initiating events ---------------------------------------------------------------------
+
+    def _groups_of(self, name: str) -> set[str]:
+        """`name` and every initiating event group holding it, at any depth."""
+        found = {name}
+        changed = True
+        while changed:
+            changed = False
+            for group, node in self.model.named["define-initiating-event-group"].items():
+                if group in found:
+                    continue
+                members = {m.get("name") for m in _parts(node)}
+                if members & found:
+                    found.add(group)
+                    changed = True
+        return found
+
+    def _tree_of(self, initiating: str) -> _Tree | None:
+        """The event tree of the initiating event `initiating`: its own, or its group's."""
+        named = self.model.named
+        for name in [initiating] + sorted(self._groups_of(initiating) - {initiating}):
+            node = named["define-initiating-event"].get(name)
+            if node is None:        # an element without children is false, so no `or`
+                node = named["define-initiating-event-group"].get(name)
+            if node is None:
+                continue
+            tree = node.get("event-tree")
+            if tree is not None:
+                if tree not in self.model.trees:
+                    raise ValueError(f"{self.source.at(node)}: no event tree named {tree!r}")
+                return self.model.trees[tree]
+        return None
+
+    def plan(self) -> None:
+        """Every program, its paths walked, and the gates they read marked as read from
+        outside their fault trees."""
+        used: set[str] = set()
+        for initiating in self.model.named["define-initiating-event"]:
+            tree = self._tree_of(initiating)
+            if tree is not None:
+                self.programs.append(_Program(tree, initiating))
+                used.add(tree.name)
+        for tree in self.model.trees.values():
+            if tree.name not in used:
+                self.programs.append(_Program(tree, None))
+        for program in self.programs:
+            program.paths = self._walk(program)
+            for path in program.paths:
+                for item in path.items:
+                    if item.formula is not None:
+                        self._mark(item.formula)
+            node = self._initiating_node(program)
+            if node is not None:
+                for part in _parts(node):
+                    if part.tag in ("gate", "basic-event"):
+                        self._mark(part)
+
+    def _initiating_node(self, program: _Program) -> ET.Element | None:
+        if program.initiating is None:
+            return None
+        return self.model.named["define-initiating-event"][program.initiating]
+
+    def _mark(self, formula: ET.Element) -> None:
+        if formula.tag in _EVENTS or formula.tag == "event":
+            element = self.model.resolve(formula.get("name", ""), "event", self.model.root,
+                                         formula)
+            if element.kind == "gate":
+                self.writer.external.add(element)
+        for child in _parts(formula):
+            self._mark(child)
+
+    # walking --------------------------------------------------------------------------------
+
+    def _walk(self, program: _Program) -> list[_Path]:
+        names = (self._groups_of(program.initiating) if program.initiating is not None
+                 else set())
+        assert program.tree.initial is not None
+        return self._branch(program.tree, program.tree.initial, _Path(), names)
+
+    def _branch(self, tree: _Tree, node: ET.Element, path: _Path,
+                initiating: set[str]) -> list[_Path]:
+        """The paths that end below the branch `node` of `tree`, `path` leading to it."""
+        parts = _parts(node)
+        if not parts or parts[-1].tag not in ("fork", "sequence", "branch"):
+            raise ValueError(f"{self.source.at(node)}: a branch ends with a fork, a sequence "
+                             "or a branch")
+        link = self._instructions(tree, parts[:-1], path, initiating, in_sequence=False)
+        assert link is None
+        end = parts[-1]
+        at = self.source.at(end)
+        if end.tag == "fork":
+            event = end.get("functional-event", "")
+            if event not in tree.functional:
+                raise ValueError(f"{at}: event tree {tree.name!r} defines no functional "
+                                 f"event {event!r}")
+            out = []
+            for p in _parts(end):
+                if p.tag != "path":
+                    raise ValueError(f"{self.source.at(p)}: a fork holds paths")
+                branch = path.copy()
+                branch.states[event] = p.get("state", "")
+                out += self._branch(tree, p, branch, initiating)
+            return out
+        if end.tag == "branch":
+            name = end.get("name", "")
+            if name not in tree.branches:
+                raise ValueError(f"{at}: event tree {tree.name!r} defines no branch {name!r}")
+            return self._entered((tree.name, "branch " + name), at, lambda: self._branch(
+                tree, tree.branches[name], path, initiating))
+        name = end.get("name", "")
+        owner = tree if name in tree.sequences else next(
+            (t for t in self.model.trees.values() if name in t.sequences), None)
+        if owner is None:
+            raise ValueError(f"{at}: no event tree defines the sequence {name!r}")
+        link = self._instructions(owner, _parts(owner.sequences[name]), path, initiating,
+                                  in_sequence=True)
+        if link is None:
+            path.sequence = name
+            return [path]
+        if link not in self.model.trees:
+            raise ValueError(f"{at}: sequence {name!r} links to no event tree {link!r}")
+        linked = self.model.trees[link]
+        assert linked.initial is not None
+        return self._entered((link, "tree"), at, lambda: self._branch(
+            linked, linked.initial, path, initiating))      # type: ignore[arg-type]
+
+    def _entered(self, key: tuple[str, str], at: str, walk: Callable[[], Any]) -> Any:
+        """`walk()`, refused where it enters `key` while walking it already."""
+        if key in self._active:
+            raise ValueError(f"{at}: the branches and links of the event trees reach "
+                             f"{key[1]} of {key[0]!r} again on one path, which never ends")
+        self._active.append(key)
+        try:
+            return walk()
+        finally:
+            self._active.pop()
+
+    def _instructions(self, tree: _Tree, nodes: list[ET.Element], path: _Path,
+                      initiating: set[str], in_sequence: bool) -> str | None:
+        """Nothing, having applied the instructions `nodes` to `path`; or the name of the
+        event tree a sequence links to, with which the path continues."""
+        ex = self.writer.expressions
+        for i, node in enumerate(nodes):
+            at = self.source.at(node)
+            tag = node.tag
+            if tag == "collect-formula":
+                parts = _parts(node)
+                if len(parts) != 1:
+                    raise ValueError(f"{at}: collect-formula holds one formula")
+                path.items.append(_Item(len(path.items), formula=parts[0]))
+            elif tag == "collect-expression":
+                if ex.depends(_single_expression(node, self.source), self.model.root):
+                    raise ValueError(f"{at}: a collected expression of drawn values is not "
+                                     "read yet")
+                ex.path = (initiating, path.states)
+                try:
+                    value = ex.value(_single_expression(node, self.source), self.model.root,
+                                     "collected")
+                finally:
+                    ex.path = None
+                if isinstance(value, _Variable):
+                    raise ValueError(f"{at}: a collected expression of drawn values is not "
+                                     "read yet")
+                if isinstance(value, bool) or not 0.0 <= value <= 1.0:
+                    raise ValueError(f"{at}: the collected expression has the value "
+                                     f"{value!r}, not a probability")
+                path.items.append(_Item(len(path.items), value=float(value)))
+            elif tag == "set-house-event":
+                house = self.model.resolve(node.get("name", ""), "event", self.model.root,
+                                           node)
+                if house.kind != "house-event":
+                    raise ValueError(f"{at}: {house.shown()} is not a house event")
+                parts = _parts(node)
+                if len(parts) != 1 or parts[0].tag not in ("constant", "bool") or \
+                        parts[0].get("value") not in ("true", "false"):
+                    raise ValueError(f"{at}: set-house-event holds the constant true or false")
+                direction = node.get("direction", "forward")
+                if direction not in ("forward", "backward", "both"):
+                    raise ValueError(f"{at}: the direction {direction!r} is none of forward, "
+                                     "backward and both")
+                path.settings.append(_Setting(len(path.items), house,
+                                              parts[0].get("value") == "true", direction))
+            elif tag in ("set-gate", "set-basic-event", "set-parameter"):
+                raise ValueError(f"{at}: {tag} is not read yet")
+            elif tag == "if":
+                parts = _parts(node)
+                if len(parts) not in (2, 3):
+                    raise ValueError(f"{at}: if holds a condition and one or two "
+                                     "instructions")
+                if ex.depends(parts[0], self.model.root):
+                    raise ValueError(f"{at}: a condition on drawn values is not read yet")
+                ex.path = (initiating, path.states)
+                try:
+                    condition = ex.value(parts[0], self.model.root, "condition")
+                finally:
+                    ex.path = None
+                if isinstance(condition, _Variable):
+                    raise ValueError(f"{at}: a condition on drawn values is not read yet")
+                chosen = parts[1] if condition else (parts[2] if len(parts) == 3 else None)
+                if chosen is not None:
+                    link = self._instructions(tree, [chosen], path, initiating, in_sequence)
+                    if link is not None:
+                        return self._last(link, nodes, i, at)
+            elif tag == "block":
+                link = self._instructions(tree, _parts(node), path, initiating, in_sequence)
+                if link is not None:
+                    return self._last(link, nodes, i, at)
+            elif tag == "rule":
+                name = node.get("name", "")
+                rule = self.model.named["define-rule"].get(name)
+                if rule is None:
+                    raise ValueError(f"{at}: no rule named {name!r}")
+                body = _parts(rule)
+                link = self._entered(("rules", name), at, lambda: self._instructions(
+                    tree, body, path, initiating, in_sequence))
+                if link is not None:
+                    return self._last(link, nodes, i, at)
+            elif tag == "event-tree":
+                if not in_sequence:
+                    raise ValueError(f"{at}: a link to an event tree is an instruction of a "
+                                     "sequence")
+                return self._last(node.get("name", ""), nodes, i, at)
+            else:
+                raise ValueError(f"{at}: {tag!r} is not an instruction of the format")
+        return None
+
+    @staticmethod
+    def _last(link: str, nodes: list[ET.Element], i: int, at: str) -> str:
+        if i != len(nodes) - 1:
+            raise ValueError(f"{at}: instructions follow a link to an event tree")
+        return link
+
+    # writing ---------------------------------------------------------------------------------
+
+    def name(self) -> None:
+        """The names of the programs and of the records of sequences."""
+        names = self.writer.names
+        for program in self.programs:
+            base = program.initiating if program.initiating is not None else program.tree.name
+            program.name = names.claim(base)
+            program.logic = names.claim(base + "_sequences")
+        for program in self.programs:
+            tree = program.tree.name
+            if tree not in self.records:
+                self.records[tree] = (names.claim("Sequences_" + tree, "class"), [], {})
+            _, sequences, _ = self.records[tree]
+            for path in program.paths:
+                assert path.sequence is not None
+                if path.sequence not in sequences:
+                    sequences.append(path.sequence)
+        for tree, (record, sequences, fields) in self.records.items():
+            local = Names(reserved=("count", "index"))
+            fields.update(zip(sequences, local.claim_all(sequences)))
+
+    def write(self) -> list[str]:
+        out: list[str] = []
+        for record, sequences, fields in self.records.values():
+            out += ["", "", f"class {record}(NamedTuple):"]
+            out += [f"    {fields[s]}: Bool" for s in sequences]
+        for program in self.programs:
+            out += self._logic(program)
+            out += self._program(program)
+        out += self._consequences()
+        return out
+
+    def _logic(self, program: _Program) -> list[str]:
+        w = self.writer
+        record, sequences, fields = self.records[program.tree.name]
+        local = Names(reserved=_RESERVED + ("e",) + tuple(w.names.identifiers()))
+        statements: list[str] = []
+        # the house events of each setting found on a path, and the gates read under it
+        settings: dict[tuple, str] = {}
+        gates: dict[tuple, dict[_Element, str]] = {}
+        wanted: dict[tuple, list[_Element]] = {}
+        for path in program.paths:
+            for item in path.items:
+                if item.formula is not None:
+                    key = path.house(item.position)
+                    wanted.setdefault(key, [])
+                    self._gates_in(item.formula, wanted[key])
+        initiating = self._initiating_node(program)
+        start: list[str] = []
+        if initiating is not None:
+            for part in _parts(initiating):
+                if part.tag in ("gate", "basic-event"):
+                    self._gates_in(part, wanted.setdefault((), []))
+        for k, (key, read) in enumerate(wanted.items()):
+            suffix = "" if k == 0 else f"_{k + 1}"
+            house = "h"
+            if w.house:
+                house = local.claim("h" + suffix, "variable")
+                overrides = dict(key)
+                values = ", ".join(
+                    f"Bool.const({overrides.get(h, _house_value(h, self.source))})"
+                    for h in w.house)
+                statements.append(f"    {house} = HouseEvents({values})")
+            settings[key] = house
+            gates[key] = {}
+            statements += w._evaluate(read, local, gates[key], house=house, suffix=suffix)
+        if initiating is not None:
+            start = self._initiating(program, initiating, local, statements, gates)
+        flips: dict[tuple[int, int], str] = {}
+        terms: dict[str, list[str]] = {s: [] for s in sequences}
+        for n, path in enumerate(program.paths):
+            factors = list(start)
+            for item in path.items:
+                if item.formula is not None:
+                    key = path.house(item.position)
+                    factors.append(_parenthesised(w._expression(
+                        item.formula, self.model.root, gates[key], top=True,
+                        house=settings[key])))
+                else:
+                    ident = local.claim(f"collected_{len(flips) + 1}", "variable")
+                    flips[n, item.position] = ident
+                    statements.append(f"    {ident} = flip({item.value!r})")
+                    factors.append(ident)
+            assert path.sequence is not None
+            terms[path.sequence].append(" & ".join(factors) if factors
+                                        else "Bool.const(True)")
+        values = []
+        for s in sequences:
+            ident = local.claim(fields[s], "variable")
+            if not terms[s]:
+                statements.append(f"    {ident} = Bool.const(False)")
+            else:
+                joined = " | ".join(_parenthesised(t) if len(terms[s]) > 1 else t
+                                    for t in terms[s])
+                if w.constrained:
+                    joined = f"({joined}) & constraints(e)"
+                statements.append(f"    {ident} = {joined}")
+            values.append(ident)
+        parameters = ", ".join(a for a in w._arguments() if a.startswith("e:"))
+        return (["", "", "@DPP", f"def {program.logic}({parameters}) -> {record}:"]
+                + statements + [f"    return {record}({', '.join(values)})"])
+
+    def _gates_in(self, formula: ET.Element, found: list[_Element]) -> None:
+        if formula.tag in _EVENTS or formula.tag == "event":
+            element = self.model.resolve(formula.get("name", ""), "event", self.model.root,
+                                         formula)
+            if element.kind == "gate" and element not in found:
+                found.append(element)
+        for child in _parts(formula):
+            self._gates_in(child, found)
+
+    def _initiating(self, program: _Program, node: ET.Element, local: Names,
+                    statements: list[str], gates: dict[tuple, dict[_Element, str]]
+                    ) -> list[str]:
+        """The factors every sequence of `program` has from its initiating event `node`:
+        its collected basic event or gate, or the consequences it stands for."""
+        w = self.writer
+        out = []
+        for part in _parts(node):
+            at = self.source.at(part)
+            if part.tag in ("gate", "basic-event"):
+                out.append(w._expression(part, self.model.root, gates.get((), {}), top=True))
+            elif part.tag in ("consequence", "consequence-group"):
+                ended = []
+                for initiating, sequence in self._consequences_of(part):
+                    upstream = next((p for p in self.programs
+                                     if p.initiating == initiating), None)
+                    if upstream is None or upstream is program:
+                        raise ValueError(f"{at}: the consequence's initiating event "
+                                         f"{initiating!r} has no event tree of its own")
+                    record = local.claim(upstream.logic + "_value", "variable")
+                    if f"    {record} =" not in "".join(statements):
+                        statements.append(f"    {record} = {upstream.logic}(e)")
+                    fields = self.records[upstream.tree.name][2]
+                    ended.append(f"{record}.{fields[sequence]}")
+                out.append(_parenthesised(" | ".join(ended)))
+            elif part.tag == "parameter":
+                continue        # a frequency, written as a program of its own
+            else:
+                raise ValueError(f"{at}: an initiating event collects a basic event, a gate, a "
+                                 "parameter, or consequences")
+        return out
+
+    def _consequences_of(self, node: ET.Element) -> list[tuple[str, str]]:
+        """The (initiating event, sequence) pairs of a consequence or consequence group."""
+        named = self.model.named
+        name = node.get("name", "")
+        at = self.source.at(node)
+        if node.tag == "consequence":
+            definition = named["define-consequence"].get(name)
+            if definition is None:
+                raise ValueError(f"{at}: no consequence named {name!r}")
+            initiating = definition.find("initiating-event")
+            sequence = definition.find("sequence")
+            if initiating is None or sequence is None:
+                raise ValueError(f"{self.source.at(definition)}: a consequence names an "
+                                 "initiating event and a sequence")
+            return [(initiating.get("name", ""), sequence.get("name", ""))]
+        definition = named["define-consequence-group"].get(name)
+        if definition is None:
+            raise ValueError(f"{at}: no consequence group named {name!r}")
+        return self._entered(("consequence groups", name), at, lambda: [
+            pair for member in _parts(definition) for pair in self._consequences_of(member)])
+
+    def _program(self, program: _Program) -> list[str]:
+        w = self.writer
+        record = self.records[program.tree.name][0]
+        out = ["", "", "@PP" if w.pp else "@DPP", f"def {program.name}() -> {record}:"]
+        if w.basic:
+            out.append("    e = basic_events()")
+            out.append(f"    return {program.logic}(e)")
+        else:
+            out.append(f"    return {program.logic}()")
+        return out
+
+    def _consequences(self) -> list[str]:
+        """A program per consequence group and initiating event among its consequences,
+        the OR of their sequences."""
+        out = []
+        w = self.writer
+        for group, node in self.model.named["define-consequence-group"].items():
+            pairs = self._consequences_of(_with_name(node, "consequence-group"))
+            for initiating in dict.fromkeys(i for i, _ in pairs):
+                program = next((p for p in self.programs if p.initiating == initiating), None)
+                if program is None:
+                    raise ValueError(f"{self.source.at(node)}: the initiating event "
+                                     f"{initiating!r} has no event tree")
+                fields = self.records[program.tree.name][2]
+                name = w.names.claim(f"{group}_{initiating}")
+                ends = [f"sequences.{fields[s]}" for i, s in pairs if i == initiating]
+                out += ["", "", "@PP" if w.pp else "@DPP", f"def {name}() -> Bool:",
+                        f"    sequences = {program.name}()",
+                        f"    return {' | '.join(dict.fromkeys(ends))}"]
+        return out
+
+
+def _with_name(node: ET.Element, tag: str) -> ET.Element:
+    """A reference element `tag` naming the definition `node`."""
+    reference = ET.Element(tag, {"name": node.get("name", "")})
+    return reference
 
 
 # The built-ins of the format that a generated module defines where it computes them from
