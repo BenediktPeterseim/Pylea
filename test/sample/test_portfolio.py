@@ -712,3 +712,24 @@ def test_a_second_sampling_lane_answers_only_where_predicted_faster():
         assert (p.engine == "batched") == faster and lane.runs == int(faster)
         assert f"auto: the second lane predicts {seconds} s" in p.trace
         assert ("auto: the second sampling lane is predicted faster" in p.trace) == faster
+
+
+def test_dead_steps_do_not_inflate_the_predicted_exact_time():
+    # A grid of exclusive-or gates whose results nothing reads, beside the answer: the
+    # exact engine removes them before contracting, so the probe prices the program
+    # without them and the query is answered exactly.
+    n = 14
+
+    @DPP
+    def answer_beside_a_dead_grid() -> Bool:
+        cells = [[flip(0.5) for _ in range(n)] for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                if i + 1 < n:
+                    cells[i + 1][j] = cells[i + 1][j] ^ cells[i][j]
+                if j + 1 < n:
+                    cells[i][j + 1] = cells[i][j + 1] ^ cells[i][j]
+        return flip(0.3)
+
+    estimate = prob(answer_beside_a_dead_grid, seed=0)
+    assert estimate.engine == "exact" and float(estimate) == pytest.approx(0.3, rel=1e-12)

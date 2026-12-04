@@ -8,7 +8,8 @@ compile_kwargs, name)`` with `program` a `pylea.ir.program.Program` and `name` t
 name, for messages, and one pickled response on stdout.  Mode ``"evaluate"`` compiles with
 the full ladder and evaluates, responding with `array` and `scale` as
 `pylea.syntax.compiled.Compiled.matrix` returns them, plus `trace`; mode ``"predict"``
-compiles a greedy unsimplified plan and responds with `predicted_ms`, so the portfolio
+compiles a greedy plan of the program without its dead steps (`live`) and responds with
+`predicted_ms`, so the portfolio
 algorithm can budget the predictor by killing this process; mode ``"importance"`` takes
 for `program` the split program of `pylea.syntax.importance`, the number of variables and
 whether the DPP conditions on nothing, and responds with the `parts` of
@@ -47,14 +48,26 @@ def evaluate_program(program, compile_kwargs: dict, name: str | None = None):
     return array, scale, trace
 
 
+def live(program):
+    """`program` without the steps whose results nothing reads, by
+    `pylea.simplify.dce.dce`: the program the exact engine contracts wherever its
+    contraction costs more than one compile, since dead-code elimination is the first rule
+    of the planner's simplification stage.  The probes price it rather than `program`:
+    dead steps can join many variables, so that a greedy tree over them costs decades more
+    than any contraction the exact engine runs, while removing them takes time linear in
+    the size of `program` and leaves the semantics unchanged."""
+    from pylea.simplify.dce import dce
+    return dce(program)
+
+
 def probe_compile_kwargs(compile_kwargs: dict) -> dict:
     """The compile options of the greedy exact-cost probe: cotengra's greedy tree, no
-    simplification, and the query's `kappa`.
+    simplification beyond the removal of dead steps that `live` makes first, and the
+    query's `kappa`.
 
-    `pylea.sample.portfolio` compiles through `pylea.syntax.dpp.DPP.compiled` with these
-    in this process and this worker through `pylea.syntax.compiled.planned` with the
-    same, so the two probes price the exact lane identically; `GreedyOrderFinder`'s
-    value equality is what lets the in-process route hit the per-DPP compiled cache.
+    `pylea.sample.portfolio` compiles the live program with these in this process, and
+    this worker likewise, both through `pylea.syntax.compiled.planned`, so the two probes
+    price the exact lane identically.
     """
     from pylea.compile.order import GreedyOrderFinder
     from pylea.syntax.compiled import DEFAULT_KAPPA
@@ -64,7 +77,8 @@ def probe_compile_kwargs(compile_kwargs: dict) -> dict:
 
 
 def predict_program(program, compile_kwargs: dict, name: str | None = None) -> float:
-    """The greedy unsimplified plan's predicted evaluation cost, in milliseconds.
+    """The predicted evaluation cost, in milliseconds, of the greedy plan of the live
+    program, `live`.
 
     Raises `pylea.compile.lower.ExactInferenceTooLarge` where the DPP exceeds the size
     limit of the query's `kappa`.
@@ -74,7 +88,8 @@ def predict_program(program, compile_kwargs: dict, name: str | None = None) -> f
 
     options = probe_compile_kwargs(compile_kwargs)
     _program, plans, _root, _trace = planned(
-        program, options["order_finder"], options["kappa"], options["simplify"], name)
+        live(program), options["order_finder"], options["kappa"], options["simplify"],
+        name)
     return predicted_ms(plans)
 
 

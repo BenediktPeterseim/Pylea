@@ -8,8 +8,12 @@ with every stage's own cost bounded:
      the collapse pass runs the exact lane outright.  The count is the one
      `pylea.sample.query.collapsed` caches, the same count the sampling entry points
      test, so the two lanes agree on what is samplable.
-  2. **Probe order by traced size.**  Greedy planning cost grows with the size of the
-     DPP while the pilot's cost is linear in the unfolded size, so small DPPs run the greedy
+  2. **Probe order by size.**  The exact predictor prices the DPP without its dead steps,
+     those whose results nothing reads (`pylea.sample._exact_worker.live`): the exact engine
+     removes them before any contraction that costs more than a compile, and over them a
+     greedy tree can cost decades more than the contraction it would run.  Greedy
+     planning cost grows with the size of that program while the pilot's cost is linear in
+     the unfolded size, so small DPPs run the greedy
      exact predictor first and large ones the pilot first; either way the first probe's
      fast path can commit without paying for the second.  For a small DPP the greedy
      tree is first priced unsliced, a lower bound on the prediction, and sliced only where
@@ -79,7 +83,7 @@ import numpy as np
 from pylea.compile._process_tree import DeadlineExceeded
 from pylea.compile.lower import ExactInferenceInfeasible, ExactInferenceTooLarge
 from pylea.ir.program import op_count
-from pylea.sample._exact_worker import probe_compile_kwargs
+from pylea.sample._exact_worker import live, probe_compile_kwargs
 from pylea.sample.cost_model import (
     DEADLINE_HEADROOM, E_HI, E_LO, EXACT_COMMIT_SHARE, PREDICTOR_BUDGET_FACTOR,
     PREDICTOR_BUDGET_MIN_S, PROBE_ORDER_TRACED_OPS, T_FAST_S, TABLE_OUT_BITS_CAP,
@@ -306,7 +310,7 @@ def _choose(dpp, pilot_values: np.ndarray, price, *, rel_err: float, confidence:
 
     pred_exact = math.nan
     exact_bound = math.nan
-    traced_ops = op_count(dpp.program())
+    traced_ops = op_count(_live(dpp))
     if traced_ops <= PROBE_ORDER_TRACED_OPS:
         exact_bound = _greedy_bound(dpp, compile_kwargs, trace)
         if exact_bound < T_FAST_S:
@@ -450,17 +454,45 @@ def _lane(pred_exact: float, pred_mc: float, deadline: Deadline) -> str:
     return "hedge"
 
 
+def _live(dpp):
+    """`dpp`'s program without its dead steps, `pylea.sample._exact_worker.live`, cached
+    per DPP: what the probes price and the probe order counts."""
+    entry = cache_entry(dpp)
+    program = entry.get("live program")
+    if program is None:
+        program = entry["live program"] = live(dpp.program())
+    return program
+
+
+def _probed(dpp, compile_kwargs: dict, kappa: int | None) -> float:
+    """The predicted seconds of the greedy plan of `dpp`'s live program at `kappa`,
+    cached per DPP and `kappa`; `math.inf` where exact inference would exceed the size
+    limit."""
+    from pylea.compile.cost import predicted_ms
+    from pylea.syntax.compiled import planned
+
+    key = ("greedy prediction", kappa)
+    entry = cache_entry(dpp)
+    if key not in entry:
+        options = probe_compile_kwargs(compile_kwargs)
+        try:
+            _program, plans, _root, _trace = planned(
+                _live(dpp), options["order_finder"], kappa, options["simplify"],
+                dpp.name())
+            entry[key] = predicted_ms(plans) / 1e3
+        except ExactInferenceTooLarge:
+            entry[key] = math.inf
+    return entry[key]
+
+
 def _greedy_bound(dpp, compile_kwargs: dict, trace: list[str]) -> float:
     """A lower bound on `_greedy_prediction`, in seconds: the same greedy tree, unsliced.
 
     Slicing repeats steps and never removes a multiplication, and the prediction grows
     with both, so the unsliced plan predicts no more than the sliced one.
     """
-    from pylea.compile.cost import predicted_ms
-
     started = time.perf_counter()
-    compiled = dpp.compiled(**{**probe_compile_kwargs(compile_kwargs), "kappa": None})
-    bound = predicted_ms(compiled.plans) / 1e3
+    bound = _probed(dpp, compile_kwargs, None)
     trace.append(f"auto: lower bound on the exact engine's predicted time {bound:.3g} s, "
                  f"from a "
                  f"greedy contraction tree without slicing (found in "
@@ -469,17 +501,13 @@ def _greedy_bound(dpp, compile_kwargs: dict, trace: list[str]) -> float:
 
 
 def _greedy_prediction(dpp, compile_kwargs: dict, trace: list[str]) -> float:
-    """The exact lane's greedy prediction in seconds, computed in this process through
-    the per-DPP compiled cache."""
-    from pylea.compile.cost import predicted_ms
-
+    """The exact lane's greedy prediction in seconds, computed in this process and
+    cached per DPP and `kappa`."""
     started = time.perf_counter()
-    try:
-        compiled = dpp.compiled(**probe_compile_kwargs(compile_kwargs))
-    except ExactInferenceTooLarge:
+    prediction = _probed(dpp, compile_kwargs, probe_compile_kwargs(compile_kwargs)["kappa"])
+    if math.isinf(prediction):
         trace.append(_TOO_LARGE_LINE)
         return math.inf
-    prediction = predicted_ms(compiled.plans) / 1e3
     trace.append(f"auto: predicted exact engine time {prediction:.3g} s, from a greedy "
                  f"contraction tree (found in {time.perf_counter() - started:.3g} s)")
     return prediction

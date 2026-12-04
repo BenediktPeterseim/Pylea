@@ -146,9 +146,10 @@ COLLAPSE_IN_BITS = 12
 COLLAPSE_OUT_BITS = 8
 COLLAPSE_COST_CAP = 1e6
 
-# Thresholds of the portfolio algorithm.  Probe order flips at the traced size where
-# greedy planning cost starts to dominate the pilot's, set by timing on an Apple M3 Pro
-# and not reproducible from this repository; the fast path commits a lane predicted
+# Thresholds of the portfolio algorithm.  Probe order flips at the size, in ops of the
+# program without its dead steps that the probes price, where greedy planning cost starts
+# to dominate the pilot's, set by timing on an Apple M3 Pro, with the traced size, and not
+# reproducible from this repository; the fast path commits a lane predicted
 # below `T_FAST_S`, a choice, without running the second probe.  `E_LO` and `E_HI`
 # bracket the exact predictor's error as predicted over actual time.  Each is set a
 # factor beyond the extreme observed in a leave-one-family-out calibration over four
