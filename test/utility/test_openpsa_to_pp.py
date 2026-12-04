@@ -414,3 +414,128 @@ def test_a_built_in_of_a_drawn_value_is_computed_by_a_function_of_the_module():
     assert "weibull" in module
     exact = quad(lambda s: (1 - math.exp(-((20 / s) ** 2))) / 20, 40, 60)[0]
     assert _interval_holds(module, exact)
+
+
+# -- common cause groups and substitutions ---------------------------------------------------
+
+def _group(model: str, members: list[str], total: str, factors: list[tuple[int | None, str]]
+           ) -> str:
+    listed = "".join(f'<basic-event name="{m}"/>' for m in members)
+    given = "".join(f'<factor{"" if level is None else f" level={chr(34)}{level}{chr(34)}"}>'
+                    f"{value}</factor>" for level, value in factors)
+    return (f'<define-CCF-group name="pumps" model="{model}"><members>{listed}</members>'
+            f"<distribution>{total}</distribution><factors>{given}</factors>"
+            "</define-CCF-group>")
+
+
+def _all_fail(members: list[str]) -> str:
+    return _tree("<and>" + "".join(f'<event name="{m}"/>' for m in members) + "</and>")
+
+
+def _float(x: float) -> str:
+    return f'<float value="{x}"/>'
+
+
+def test_the_formats_mgl_group_of_four_pumps_equals_the_library():
+    from test.test_common_cause import enumerated
+    pumps = ["pumpA", "pumpB", "pumpC", "pumpD"]
+    q, (r2, r3, r4) = 0.01, (0.10, 0.20, 0.30)
+    text = _model('<define-fault-tree name="T"><define-gate name="top"><and>'
+                  + "".join(f'<event name="{m}"/>' for m in pumps) + "</and></define-gate>"
+                  + _group("MGL", pumps, _float(q),
+                           [(2, _float(r2)), (3, _float(r3)), (4, _float(r4))])
+                  + "</define-fault-tree>")
+    joint = enumerated(4, {1: (1 - r2) * q, 2: r2 * (1 - r3) * q / 3,
+                           3: r2 * r3 * (1 - r4) * q / 3, 4: r2 * r3 * r4 * q})
+    assert _top(text, "top_T_top") == pytest.approx(joint[True, True, True, True], rel=1e-12)
+
+
+def test_the_formats_alpha_factor_model_is_the_non_staggered_one():
+    from test.test_common_cause import enumerated
+    q, (a1, a2) = 0.01, (0.95, 0.05)
+    # a group declared at the top of the model, its members read by a fault tree
+    text = _model(_all_fail(["x", "y"]),
+                  _group("alpha-factor", ["x", "y"], _float(q),
+                         [(1, _float(a1)), (2, _float(a2))]))
+    weighted = a1 + 2 * a2
+    joint = enumerated(2, {1: a1 * q / weighted, 2: 2 * a2 * q / weighted})
+    assert _top(text, "top_T_top") == pytest.approx(joint[True, True], rel=1e-12)
+
+
+def test_a_beta_factor_group_fails_together_with_probability_beta_q():
+    q, b = 0.01, 0.1
+    text = _model('<define-fault-tree name="T"><define-gate name="top"><and>'
+                  '<event name="x"/><event name="y"/></and></define-gate>'
+                  + _group("beta-factor", ["x", "y"], _float(q), [(2, _float(b))])
+                  + "</define-fault-tree>")
+    together, alone = b * q, (1 - b) * q
+    assert _top(text, "top_T_top") == pytest.approx(together + (1 - together) * alone ** 2,
+                                                    rel=1e-12)
+
+
+def test_a_group_whose_distribution_is_drawn_shares_it_among_its_members():
+    a, b, beta = 2.0, 50.0, 0.1
+    text = _model('<define-fault-tree name="T"><define-gate name="top"><and>'
+                  '<event name="x"/><event name="y"/></and></define-gate>'
+                  + _group("beta-factor", ["x", "y"],
+                           f"<beta-deviate>{_float(a)}{_float(b)}</beta-deviate>",
+                           [(None, _float(beta))])
+                  + "</define-fault-tree>")
+
+    def moment(n: int) -> float:
+        return math.prod((a + i) / (a + b + i) for i in range(n))
+    # E[beta q + (1 - beta q) ((1 - beta) q)**2]
+    exact = beta * moment(1) + (1 - beta) ** 2 * moment(2) - beta * (1 - beta) ** 2 * moment(3)
+    assert _top(text, "top_T_top", deviates="drawn") == pytest.approx(exact, rel=1e-10)
+
+
+@pytest.mark.parametrize("extra, match", [
+    ('<define-basic-event name="x"><float value="0.1"/></define-basic-event>',
+     "member of common cause group 'pumps' and defined again"),
+])
+def test_a_member_defined_again_is_refused(extra, match):
+    text = _model('<define-fault-tree name="T"><define-gate name="top"><and>'
+                  '<event name="x"/><event name="y"/></and></define-gate>'
+                  + _group("beta-factor", ["x", "y"], _float(0.01), [(None, _float(0.1))])
+                  + extra + "</define-fault-tree>")
+    with pytest.raises(ValueError, match=match):
+        openpsa_to_python_text(text)
+
+
+def test_factors_at_the_wrong_level_are_refused():
+    text = _model('<define-fault-tree name="T"><define-gate name="top"><and>'
+                  '<event name="x"/><event name="y"/></and></define-gate>'
+                  + _group("alpha-factor", ["x", "y"], _float(0.01),
+                           [(2, _float(0.9)), (1, _float(0.1))])
+                  + "</define-fault-tree>")
+    with pytest.raises(ValueError, match="is of level 1, not 2"):
+        openpsa_to_python_text(text)
+
+
+def test_a_delete_term_excludes_its_hypothesis_from_every_top_event():
+    text = _model(_tree(f"<or>{_be('a', 'b')}</or>"), ABC, """
+      <define-substitution name="exclusive" type="delete-terms">
+        <hypothesis><and><basic-event name="a"/><basic-event name="b"/></and></hypothesis>
+        <target><constant value="false"/></target>
+      </define-substitution>""")
+    # the top event and the constraint, a conjunction rather than a condition
+    assert _top(text, "top_T_top") == pytest.approx(A * (1 - B) + (1 - A) * B, rel=1e-12)
+
+
+def test_a_recovery_rule_read_as_a_constraint_adds_its_target():
+    text = _model(_tree(f"<or>{_be('a', 'b')}</or>"), ABC, """
+      <define-substitution type="recovery-rule">
+        <hypothesis><and><basic-event name="a"/><basic-event name="b"/></and></hypothesis>
+        <target><basic-event name="c"/></target>
+      </define-substitution>""")
+    assert _top(text, "top_T_top") == pytest.approx(
+        1 - (1 - A) * (1 - B) - A * B * (1 - C), rel=1e-12)
+
+
+def test_a_substitution_with_a_source_is_refused():
+    text = _model(_tree(_be("a")), ABC, """
+      <define-substitution><hypothesis><basic-event name="a"/></hypothesis>
+        <source><basic-event name="a"/></source><target><basic-event name="b"/></target>
+      </define-substitution>""")
+    with pytest.raises(ValueError, match="cannot be interpreted with a Boolean logic"):
+        openpsa_to_python_text(text)

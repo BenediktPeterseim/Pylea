@@ -37,6 +37,16 @@ command-line tool, described by its `--help`.
   is a prior with variable arguments, which the language does not have, and is refused.
   An operation on drawn values that the language does not have, such as `sqrt` or
   `cos`, is a `map` of the Python function, which the batched evaluation samples.
+* A **common cause group** declares its members, basic events, and draws them by one call
+  of the function of `pylea.common_cause` for its model: `alpha-factor`, the format's
+  non-staggered model, `MGL`, `beta-factor` and `phi-factor`, its distribution and factors
+  being expressions.  A member defined again is refused.
+* A **substitution** without a source is, in the format's words, the global constraint
+  that its hypothesis, a formula over basic events, implies its target, basic events or
+  a constant, and "each top event (or event tree sequence) is rewritten as top and C":
+  every top event is the conjunction with the constraints, not conditioned on them.  A
+  substitution with a source removes events from minimal cut sets, which the format says
+  cannot be interpreted with a Boolean logic, and is refused.
 * An expression read as a probability must lie within ``[0, 1]``, its range computed by
   interval arithmetic as Pylea computes it; one that does not is refused, naming the basic
   event and the format's own bound, ``min(..., 1)``.
@@ -63,9 +73,10 @@ One module:
 * a **logic subroutine** per fault tree and component, nested as the file nests them:
   each takes the basic events, the house events and the gates of other containers it
   reads, and returns its gates that are read from outside it;
+* `constraints`, the conjunction of the substitutions' constraints, where there are any;
 * a **top event** program per gate that no gate reads, named after its path with the
   prefix ``top_``, which draws the basic events, sets the house events to their values
-  and returns the gate.
+  and returns the gate, and the constraints.
 
 The logic and the drawing are separate programs, so that a fault tree is evaluated
 under several values of the house events on the same basic events, and so that a study
@@ -152,7 +163,8 @@ __all__ = ["openpsa_to_python", "openpsa_to_python_text"]
 # Identifiers the generated module uses at its top level.
 _RESERVED = ("DPP", "PP", "Bool", "at_least", "flip", "NamedTuple", "BasicEvents",
              "HouseEvents", "basic_events", "Probability", "Rate", "Real", "exp", "log",
-             "minimum", "maximum", "Enum", "math", "glm", "weibull")
+             "minimum", "maximum", "Enum", "math", "glm", "weibull", "alpha_factor",
+             "mgl", "beta_factor", "phi_factor", "constraints")
 _EVENTS = ("gate", "basic-event", "house-event")
 _CONNECTIVES = ("and", "or", "not", "xor", "iff", "nand", "nor", "imply", "atleast",
                 "cardinality")
@@ -255,6 +267,8 @@ class _Element:
         self.public = public
         self.node = node
         self.label = node.findtext("label")
+        # the common cause group drawing it, for a basic event that is a member of one
+        self.ccf: _Group | None = None
 
     @property
     def group(self) -> str:
@@ -266,6 +280,39 @@ class _Element:
 
     def shown(self) -> str:
         return f"{self.kind} {'.'.join(self.path)!r}"
+
+
+class _Group:
+    """A common cause group: its model, members, distribution and factors by level."""
+
+    def __init__(self, name: str, model: str, container: _Container, node: ET.Element,
+                 members: list[_Element], distribution: ET.Element,
+                 factors: list[ET.Element]) -> None:
+        self.name = name
+        self.model = model
+        self.container = container
+        self.node = node
+        self.members = members
+        self.distribution = distribution
+        self.factors = factors
+
+
+class _Substitution:
+    """A substitution without a source: the global constraint that its hypothesis implies
+    its target, a list of basic events or a constant."""
+
+    def __init__(self, container: _Container, node: ET.Element, hypothesis: ET.Element,
+                 target: list[ET.Element] | bool) -> None:
+        self.container = container
+        self.node = node
+        self.hypothesis = hypothesis
+        self.target = target
+
+
+# The first level of the factors of each model of common cause failure, and the function
+# of `pylea.common_cause` computing it.
+_CCF_MODELS = {"alpha-factor": (1, "alpha_factor"), "MGL": (2, "mgl"),
+               "beta-factor": (None, "beta_factor"), "phi-factor": (1, "phi_factor")}
 
 
 class _Model:
@@ -280,6 +327,8 @@ class _Model:
         self.declared: dict[tuple[tuple[str, ...], str, str], _Element] = {}
         self.public: dict[tuple[str, str], _Element] = {}
         self.containers: list[_Container] = [self.root]
+        self.groups: list[_Group] = []
+        self.substitutions: list[_Substitution] = []
         for node in root:
             if node.tag == "define-fault-tree":
                 self._container("fault-tree", node, self.root)
@@ -289,8 +338,10 @@ class _Model:
                               "define-initiating-event-group", "define-consequence",
                               "define-consequence-group", "define-rule", "define-alignment"):
                 self._refuse(node, "event trees and their constructs")
-            elif node.tag in ("define-CCF-group", "define-substitution"):
-                self._refuse(node, "common cause groups and substitutions")
+            elif node.tag == "define-CCF-group":
+                self._group(node, self.root)
+            elif node.tag == "define-substitution":
+                self._substitution(node, self.root)
             elif node.tag in ("define-parameter", "define-basic-event",
                               "define-house-event", "define-gate"):
                 raise ValueError(f"{source.at(node)}: {node.tag} at the top of the model; "
@@ -326,13 +377,87 @@ class _Model:
                 if holder == "model-data" and child.tag == "define-gate":
                     raise ValueError(f"{self.source.at(child)}: model-data declares no gates")
                 self._declare(child, container)
-            elif child.tag in ("define-CCF-group", "define-substitution"):
-                self._refuse(child, "common cause groups and substitutions")
+            elif child.tag == "define-CCF-group" and holder is None:
+                self._group(child, container)
+            elif child.tag == "define-substitution" and holder is None:
+                self._substitution(child, container)
             elif child.tag in ("label", "attributes"):
                 continue
             else:
                 raise ValueError(f"{self.source.at(child)}: {child.tag!r} is not a declaration "
                                  f"of {container.shown()}")
+
+    def _group(self, node: ET.Element, container: _Container) -> None:
+        at = self.source.at(node)
+        name, model = node.get("name"), node.get("model")
+        if not name:
+            raise ValueError(f"{at}: define-CCF-group without a name")
+        if model not in _CCF_MODELS:
+            raise ValueError(f"{at}: the model {model!r} of a common cause group is none of "
+                             + ", ".join(_CCF_MODELS))
+        members_node = node.find("members")
+        distribution = node.find("distribution")
+        factors_node = node.find("factors")
+        single = node.find("factor")
+        if members_node is None or distribution is None or (factors_node is None
+                                                              and single is None):
+            raise ValueError(f"{at}: a common cause group holds members, a distribution "
+                             "and factors")
+        factors = list(factors_node) if factors_node is not None else []
+        if single is not None and factors_node is None:
+            factors = [single]
+        members = []
+        for ref in members_node:
+            if ref.tag != "basic-event" or not ref.get("name"):
+                raise ValueError(f"{self.source.at(ref)}: a member of a common cause group is "
+                                 "a basic event")
+            members.append(ref)
+        if len({r.get("name") for r in members}) != len(members):
+            raise ValueError(f"{at}: a member of common cause group {name!r} is listed twice")
+        if len(members) < 2:
+            raise ValueError(f"{at}: common cause group {name!r} has fewer than 2 members")
+        elements = []
+        for ref in members:
+            element = _Element("basic-event", ref.get("name", ""), container,
+                               container.public, ref)
+            key = (container.path, "event", element.name)
+            if key in self.declared or (element.public and
+                                        ("event", element.name) in self.public):
+                raise ValueError(f"{self.source.at(ref)}: {element.name!r} is a member of "
+                                 f"common cause group {name!r} and defined again; the group "
+                                 "defines its members")
+            self.declared[key] = element
+            container.elements.append(element)
+            if element.public:
+                self.public[("event", element.name)] = element
+            elements.append(element)
+        group = _Group(name, model, container, node, elements, distribution, factors)
+        for element in elements:
+            element.ccf = group
+        self.groups.append(group)
+
+    def _substitution(self, node: ET.Element, container: _Container) -> None:
+        at = self.source.at(node)
+        if node.find("source") is not None:
+            raise ValueError(f"{at}: a substitution with a source removes events from minimal "
+                             "cut sets, which, in the format's words, cannot be interpreted "
+                             "with a Boolean logic; it is not read")
+        hypothesis, target = node.find("hypothesis"), node.find("target")
+        if hypothesis is None or target is None or len(_parts(hypothesis)) != 1:
+            raise ValueError(f"{at}: a substitution holds a hypothesis, one formula, and a "
+                             "target")
+        parts = _parts(target)
+        if len(parts) == 1 and parts[0].tag in ("constant", "bool"):
+            value = parts[0].get("value")
+            if value not in ("true", "false"):
+                raise ValueError(f"{at}: the target constant {value!r} is neither true nor "
+                                 "false")
+            goal: list[ET.Element] | bool = value == "true"
+        elif parts and all(p.tag == "basic-event" for p in parts):
+            goal = parts
+        else:
+            raise ValueError(f"{at}: a substitution's target is basic events or a constant")
+        self.substitutions.append(_Substitution(container, node, _parts(hypothesis)[0], goal))
 
     def _declare(self, node: ET.Element, container: _Container) -> None:
         kind = node.tag[len("define-"):]
@@ -347,6 +472,10 @@ class _Model:
         element = _Element(kind, name, container, public, node)
         key = (container.path, element.group, name)
         earlier = self.declared.get(key)
+        if earlier is not None and earlier.ccf is not None:
+            raise ValueError(f"{self.source.at(node)}: {name!r} is a member of common cause "
+                             f"group {earlier.ccf.name!r} and defined again; the group "
+                             "defines its members")
         if earlier is not None:
             warnings.warn(f"{self.source.at(node)}: {name!r} is defined again in "
                           f"{container.shown()}; the last definition is kept, as the format "
@@ -357,6 +486,10 @@ class _Model:
         container.elements.append(element)
         if public:
             other = self.public.get((element.group, name))
+            if other is not None and other.ccf is not None:
+                raise ValueError(f"{self.source.at(node)}: {name!r} is a member of common "
+                                 f"cause group {other.ccf.name!r} and defined again; the "
+                                 "group defines its members")
             if other is not None and other is not earlier:
                 warnings.warn(f"{self.source.at(node)}: the public name {name!r} is defined "
                               f"again; the last definition is kept, as the format says (the "
@@ -554,17 +687,23 @@ class _Expressions:
     def reads(self, element: _Element) -> list[_Element]:
         """The parameters whose values are variables that the expression of `element`
         names."""
+        return self.reads_in([_single_expression(element.node, self.model.source)],
+                             element.container)
+
+    def reads_in(self, nodes: list[ET.Element], inside: _Container) -> list[_Element]:
+        """The parameters whose values are variables that the expressions `nodes`, read
+        from inside `inside`, name."""
         found: list[_Element] = []
 
         def walk(node: ET.Element) -> None:
             if node.tag == "parameter":
-                p = self.model.resolve(node.get("name", ""), "parameter", element.container,
-                                       node)
+                p = self.model.resolve(node.get("name", ""), "parameter", inside, node)
                 if self.varies(p) and p not in found:
                     found.append(p)
             for c in node:
                 walk(c)
-        walk(_single_expression(element.node, self.model.source))
+        for node in nodes:
+            walk(node)
         return found
 
     def _cycle(self, element: _Element) -> None:
@@ -1174,6 +1313,7 @@ class _Writer:
         # per container, the names of its logic and its drawing subroutines
         self.subroutine: dict[_Container, str] = {}
         self.drawing: dict[_Container, str] = {}
+        self.constrained = False
 
     # structure -----------------------------------------------------------------------------
 
@@ -1287,6 +1427,7 @@ class _Writer:
         body += self._basic_events()
         for c in sorted(logic, key=lambda c: -len(c.path)):
             body += self._logic(c)
+        body += self._constraints()
         for g, name in tops.items():
             body += self._top(g, name)
 
@@ -1310,6 +1451,10 @@ class _Writer:
         head.append("from pylea.syntax.flip import flip")
         if self.pp:
             head.append("from pylea.syntax.pp import PP")
+        library = [f for _, f in _CCF_MODELS.values() if f in uses]
+        if library:
+            head.insert(head.index("from typing import NamedTuple") + 2,
+                        f"from pylea.common_cause import {', '.join(sorted(library))}")
         for helper in ("glm", "weibull"):
             if helper in uses:
                 head += ["", ""] + _HELPERS[helper].splitlines()
@@ -1334,11 +1479,11 @@ class _Writer:
         with every subroutine's inputs and outputs."""
         ex = self.expressions
         for e in self.basic:
-            if not _parts(e.node):
+            if e.ccf is None and not _parts(e.node):
                 raise ValueError(f"{self.model.source.at(e.node)}: basic event {e.name!r} "
                                  "has no expression, so no probability")
         needed: list[_Element] = []
-        pending = [p for e in self.basic for p in ex.reads(e)]
+        pending = [p for e in self.basic for p in self._reads(e)]
         while pending:
             p = pending.pop()
             if p not in needed:
@@ -1347,7 +1492,7 @@ class _Writer:
         home = {e: e.container for e in self.basic + needed}
         homes = [c for c in self.model.containers if any(home.get(e) is c
                                                           for e in c.elements)]
-        reads = {c: [p for e in self.basic + needed if home[e] is c for p in ex.reads(e)
+        reads = {c: [p for e in self.basic + needed if home[e] is c for p in self._reads(e)
                      if home[p] is not c] for c in homes}
         if _cycle_among(homes, {c: [home[p] for p in reads[c]] for c in homes}) is not None:
             # containers whose parameters read each other in a cycle: one subroutine
@@ -1370,6 +1515,62 @@ class _Writer:
         self.kinds: dict[_Container, str] = {}
         self.pp = False
 
+    def _group_call(self, group: _Group, scope: _Scope) -> dict[_Element, str]:
+        """Each member of `group` and its identifier, bound by the call of the library's
+        function of the group's model, written into `scope`."""
+        ex = self.expressions
+        source = self.model.source
+        start, function = _CCF_MODELS[group.model]
+        m = len(group.members)
+        hint = group.name
+        total = ex.value(_single_expression(group.distribution, source), group.container,
+                         hint + "_total")
+        values = []
+        for i, factor in enumerate(group.factors):
+            at = source.at(factor)
+            if factor.tag != "factor":
+                raise ValueError(f"{at}: the factors of a common cause group are factor "
+                                 "elements")
+            level = factor.get("level")
+            expected = m if start is None else start + i
+            if level is not None and _integer(factor, "level", at) != expected:
+                raise ValueError(f"{at}: the factor at position {i + 1} of common cause "
+                                 f"group {group.name!r} ({group.model}) is of level "
+                                 f"{expected}, not {level}")
+            values.append(ex.value(_single_expression(factor, source), group.container,
+                                   f"{hint}_factor_{expected}"))
+        for value, what in [(total, "distribution")] + [(v, "factor") for v in values]:
+            low, high = _bounds(value)
+            if not (0.0 <= low and high <= 1.0) or (isinstance(value, _Variable)
+                                                    and value.boolean):
+                raise ValueError(f"{source.at(group.node)}: the {what} of common cause "
+                                 f"group {group.name!r} has the range [{low}, {high}], not "
+                                 "within [0, 1]")
+        if start is None and len(values) != 1:
+            raise ValueError(f"{source.at(group.node)}: a beta-factor group has one factor")
+        ex.uses.add(function)
+        names = scope.names.claim_all(self.fields[e] for e in group.members)
+        members = "[" + ", ".join(repr(e.name) for e in group.members) + "]"
+        arguments = [members, _argument(total)]
+        arguments.append(_argument(values[0]) if start is None else
+                         "[" + ", ".join(_argument(v) for v in values) + "]")
+        if group.model == "alpha-factor":
+            arguments.append('testing="non-staggered"')
+        scope.statements.append(f"    {', '.join(names)} = {function}({', '.join(arguments)})"
+                                f"  # common cause group {group.name}")
+        if any(isinstance(v, _Variable) for v in [total] + values):
+            scope.varies = True
+        return dict(zip(group.members, names))
+
+    def _reads(self, e: _Element) -> list[_Element]:
+        """The drawn parameters that the drawing of `e` reads: those of its expression, or
+        of its common cause group's distribution and factors."""
+        if e.ccf is None:
+            return self.expressions.reads(e)
+        nodes = [_single_expression(n, self.model.source)
+                 for n in [e.ccf.distribution] + e.ccf.factors]
+        return self.expressions.reads_in(nodes, e.ccf.container)
+
     def _drawing(self, c: _Container) -> list[str]:
         ex = self.expressions
         scope = _Scope(_RESERVED + tuple(self.names.identifiers()))
@@ -1383,7 +1584,13 @@ class _Writer:
             ex.uses.add(_data_type(low, high))
         flips = []
         varies = bool(params)
+        members: dict[_Element, str] = {}
         for e in [e for e in self.basic if self.home[e] is c]:
+            if e.ccf is not None:
+                if e not in members:
+                    members.update(self._group_call(e.ccf, scope))
+                flips.append(members[e])
+                continue
             value = ex.value(_single_expression(e.node, self.model.source), e.container,
                              self.fields[e] + "_draw")
             ident = scope.names.claim(self.fields[e])
@@ -1560,8 +1767,56 @@ class _Writer:
         local = Names(reserved=_RESERVED + ("e", "h"))
         ident: dict[_Element, str] = {}
         out += self._evaluate([g], local, ident)
-        out.append(f"    return {ident[g]}")
+        if self.constrained:
+            out.append(f"    return {ident[g]} & constraints(e)")
+        else:
+            out.append(f"    return {ident[g]}")
         return out
+
+    def _constraints(self) -> list[str]:
+        """The program `constraints`, the conjunction of the constraints of the model's
+        substitutions, or nothing where it has none that constrains."""
+        source = self.model.source
+        local = Names(reserved=_RESERVED + ("e",))
+        statements = []
+        for i, sub in enumerate(self.model.substitutions):
+            self._over_basic_events(sub.hypothesis, sub.container)
+            if sub.target is True:
+                continue                    # H implies true: no constraint
+            hypothesis = self._expression(sub.hypothesis, sub.container, {}, top=True)
+            if sub.target is False:
+                text = f"~{_parenthesised(hypothesis)}"
+            else:
+                targets = []
+                for t in sub.target:
+                    element = self.model.resolve(t.get("name", ""), "event", sub.container, t)
+                    if element.kind != "basic-event":
+                        raise ValueError(f"{source.at(t)}: a substitution's target is basic "
+                                         "events")
+                    targets.append(f"e.{self.fields[element]}")
+                text = f"~{_parenthesised(hypothesis)} | {_parenthesised(' & '.join(targets))}"
+            name = local.claim(sub.node.get("name") or f"substitution_{i + 1}", "variable")
+            kind = sub.node.get("type")
+            comment = f"  # {kind}" if kind else ""
+            statements.append(f"    {name} = {text}{comment}")
+        self.constrained = bool(statements)
+        if not statements:
+            return []
+        names = [line.split(" = ", 1)[0].strip() for line in statements]
+        return (["", "", "@DPP", "def constraints(e: BasicEvents) -> Bool:"] + statements
+                + [f"    return {' & '.join(names)}"])
+
+    def _over_basic_events(self, node: ET.Element, inside: _Container) -> None:
+        """Nothing where the formula `node` reads basic events only, as a substitution's
+        hypothesis does; `ValueError` otherwise."""
+        if node.tag in _EVENTS or node.tag == "event":
+            element = self.model.resolve(node.get("name", ""), "event", inside, node)
+            if element.kind != "basic-event":
+                raise ValueError(f"{self.model.source.at(node)}: a substitution's hypothesis "
+                                 f"is a formula over basic events; {element.shown()} is not "
+                                 "one")
+        for child in _parts(node):
+            self._over_basic_events(child, inside)
 
     def _evaluate(self, wanted: list[_Element], local: Names,
                   ident: dict[_Element, str]) -> list[str]:
@@ -1616,6 +1871,27 @@ _HELPERS = {
         return 0.0
     return -math.expm1(-(((t - t0) / alpha) ** beta))''',
 }
+
+
+def _parenthesised(text: str) -> str:
+    """`text` in parentheses unless it is an identifier, a field or a call."""
+    plain = text.replace(".", "").replace("_", "")
+    if plain.isalnum() or (text.endswith(")") and "(" in text
+                           and text.split("(", 1)[0].replace(".", "").replace("_", "")
+                           .isalnum() and _balanced(text[text.index("("):])):
+        return text
+    return f"({text})"
+
+
+def _balanced(text: str) -> bool:
+    """Whether `text`, starting with an opening parenthesis, closes it only at its end."""
+    depth = 0
+    for i, ch in enumerate(text):
+        depth += ch == "("
+        depth -= ch == ")"
+        if depth == 0 and i < len(text) - 1:
+            return False
+    return depth == 0
 
 
 def _one_line(text: str) -> str:
