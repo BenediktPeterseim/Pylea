@@ -1442,6 +1442,27 @@ class _Eliminator:
                 self._refuse([p], (
                     f"elimination of parameters: the rate {p.where} is read by coin flips "
                     f"of total degree {p.degree}; at most {_MAX_GAMMA_DEGREE} is computed"))
+        for instance in self._instances(top):
+            for j, form in instance.forms.items():
+                self._bound_table(instance, j, form.params)
+            for j, point in instance.categoricals.items():
+                if j not in instance.removed:
+                    self._bound_table(instance, j,
+                                      _sticks_read(point, self._rows_of(instance, j)))
+
+    def _bound_table(self, instance: _Instance, j: int, params) -> None:
+        """Nothing where the table of the step at `j`, one column per pattern of the indices
+        of the parameters it reads, has at most ``2**_MAX_TABLE_BITS`` columns at the
+        degrees found; `_refuse` otherwise."""
+        read = [p for p in dict.fromkeys(params) if not p.sampled]
+        bits = sum(_index_bits_at(p) for p in read)
+        if bits > _MAX_TABLE_BITS:
+            names = " and ".join(dict.fromkeys(p.where for p in read))
+            self._refuse(read, (
+                f"elimination of parameters: {self.describe(instance.body, j)} reads "
+                f"{names}, whose Gauss rules together have 2**{bits} patterns of their "
+                f"indices; its table would have a column for each, and at most "
+                f"2**{_MAX_TABLE_BITS} are built"))
 
     def _rows_of(self, instance: _Instance, j: int) -> list[int] | None:
         """The rows the draw from a table at `j` reads, or `None` for a draw from a
@@ -2089,6 +2110,13 @@ class _Lowering:
         return chosen(parents, leaves)
 
 
+def _index_bits_at(p: Param) -> int:
+    """The number of one-bit wires of the index of `p`'s Gauss rule at its degree, before
+    the rule is computed, as `Param.index_bits` gives it after."""
+    bits = (gauss.points_for(max(p.degree, 1)) - 1).bit_length()
+    return len(p.choices) + bits if p.conditional else bits
+
+
 def _require_indices(params, index: dict) -> None:
     """Nothing, or `ExactInferenceInfeasible` where a parameter of `params` has no index
     yet: one whose updates depend on a choosing variable a call returns after a step that
@@ -2174,6 +2202,13 @@ _LARGEST_LOG = 690.0
 # 120, 61 points, took 16 s for Gamma(1.26, 7.17e6 per hour) read within 24 hours, and that
 # of degree 200 took 213 s; times whose ratio is not a small integer give degrees beyond.
 _MAX_GAMMA_DEGREE = 120
+
+# The most bits of the index of the table of one coin flip or categorical draw, over the
+# Gauss rules of the parameters it reads.  Each column is computed in Python from the
+# step's Bernstein form: about 11 microseconds per column (a coin flip of three Beta
+# parameters, 117649 columns in 1.3 s, laptop, 2026-12-04), so 2**20 columns take about
+# 12 s.  Re-measure if `Form.at` or `_Lowering._flip` changes.
+_MAX_TABLE_BITS = 20
 
 
 def _emit_choice_factor(builder: BodyBuilder, logs: list[float],

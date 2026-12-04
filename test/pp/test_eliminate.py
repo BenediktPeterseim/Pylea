@@ -410,6 +410,35 @@ def test_a_rate_read_at_times_of_no_small_integer_ratio_is_refused():
         missions.eliminated()
 
 
+def _six_parameters_read_widely() -> PP:
+    """A PP with a coin flip of the product of six parameters, each also read by 15 other
+    coin flips, so that each Gauss rule has 9 points, an index of 4 bits, and the flip's
+    table would have 2**24 columns."""
+    @PP
+    def widely_read() -> Bool:
+        ps = [Probability.beta(20 + k, 20 + k) for k in range(6)]
+        others = [flip(p) for p in ps for _ in range(15)]
+        product = ps[0]
+        for p in ps[1:]:
+            product = product * p
+        return flip(product) & Bool.any(others)
+    return widely_read
+
+
+def test_a_coin_flip_whose_table_over_its_parameters_rules_is_too_large_is_refused():
+    with pytest.raises(ExactInferenceInfeasible,
+                       match=r"together have 2\*\*24 patterns .* at most 2\*\*20 are built"):
+        _six_parameters_read_widely().eliminated()
+
+
+def test_the_batched_evaluation_samples_the_parameters_of_a_table_too_large():
+    estimate = prob(_six_parameters_read_widely(), method="batched", rel_err=0.1, seed=0,
+                    max_time=30)
+    # E[product] = 1/64, and the other coin flips include a true one but with probability
+    # prod_k E[(1 - p_k)**15], below 1e-25
+    assert estimate.target_met and estimate.low <= 1 / 64 <= estimate.high
+
+
 def test_an_observed_survival_leaves_the_base_time_alone():
     @PP
     def after_test() -> Bool:

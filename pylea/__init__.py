@@ -642,6 +642,8 @@ conditioning is not drawn at all.
     the two engines.
   * `pylea.draw`, drawing a DPP as a diagram.
   * `pylea.utility`, converters from `.bif` Bayesian networks and `.dft` fault trees.
+  * `pylea.common_cause`, common cause failures of groups of components, by the models of
+    the Open-PSA format.
   * `pylea.examples`, example DPPs.
 
 ## References
