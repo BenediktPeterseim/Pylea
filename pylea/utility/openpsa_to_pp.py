@@ -100,6 +100,15 @@ One module:
 * a **logic subroutine** per fault tree and component, nested as the file nests them:
   each takes the basic events, the house events and the gates of other containers it
   reads, and returns its gates that are read from outside it;
+* where two containers compute equal gates, a `typing.NamedTuple` `SharedGates` and a
+  subroutine `shared_gates` computing those gates, and the gates they read, once, from
+  the basic and house events; a logic subroutine reading them takes the record as `s`.
+  Two gates are equal where their formulas are, read with the names resolved: the same
+  connective, over the same basic events, house events and constants, or equal gates,
+  whatever the order of the arguments of a connective symmetric in them, a gate naming
+  one gate being that gate (and computing nothing).  Equal gates of one container are
+  computed once in its subroutine, and those on a path that sets gates once there, so
+  that each function of the basic events is computed once;
 * `constraints`, the conjunction of the substitutions' constraints, where there are any;
 * for each initiating event with an event tree, and each event tree no initiating event
   has, a record of its sequences (``Sequences_`` and the tree's name), a subroutine
@@ -201,10 +210,13 @@ __all__ = ["openpsa_to_python", "openpsa_to_python_text"]
 _RESERVED = ("DPP", "PP", "Bool", "at_least", "flip", "NamedTuple", "BasicEvents",
              "HouseEvents", "basic_events", "Probability", "Rate", "Real", "exp", "log",
              "minimum", "maximum", "Enum", "math", "glm", "weibull", "alpha_factor",
-             "mgl", "beta_factor", "phi_factor", "constraints")
+             "mgl", "beta_factor", "phi_factor", "constraints", "SharedGates",
+             "shared_gates")
 _EVENTS = ("gate", "basic-event", "house-event")
 _CONNECTIVES = ("and", "or", "not", "xor", "iff", "nand", "nor", "imply", "atleast",
                 "cardinality")
+# the connectives whose value does not change with the order of their arguments
+_SYMMETRIC = ("and", "or", "xor", "iff", "nand", "nor", "atleast", "cardinality")
 
 
 # -- reading the XML ----------------------------------------------------------------------
@@ -1358,6 +1370,72 @@ class _Logic:
                 if r.kind == "gate":
                     self.readers[r].append(g)
         self.tops = [g for g in self.gates if not self.readers[g]]
+        events = model.elements("basic-event") + model.elements("house-event")
+        self.position = {e: i for i, e in enumerate(events)}
+        # the gates, each after those it reads; per gate, the class of the gates equal to
+        # it; per class, its gates and the gate whose formula computes it
+        self.order = self.ordered(self.gates, lambda g: [r for r in self.reads[g]
+                                                         if r.kind == "gate"])
+        self.equal, self.first, self.naming = self.classes(self.order, lambda g: (
+            _single_formula(g.node, model.source), g.container))
+        self.members: dict[int, list[_Element]] = {}
+        for g in self.order:
+            self.members.setdefault(self.equal[g], []).append(g)
+
+    @staticmethod
+    def ordered(gates: list[_Element], reads: Callable[[_Element], list[_Element]]
+                ) -> list[_Element]:
+        """`gates`, each after the gates of `gates` it `reads`."""
+        keys = {g: ".".join(g.path) for g in gates}
+        by_key = {k: g for g, k in keys.items()}
+        return [by_key[k] for k in topological_order(
+            list(by_key), {keys[g]: [keys[r] for r in reads(g)] for g in gates})]
+
+    def classes(self, order: list[_Element],
+                formula: Callable[[_Element], tuple[ET.Element, _Container]]
+                ) -> tuple[dict[_Element, int], dict[int, _Element], set[_Element]]:
+        """Per gate of `order`, which lists each after the gates it reads, the class of
+        the gates equal to it, its formula and the container it is read from given by
+        `formula`; per class the first gate whose formula computes it; and the gates whose
+        formulas only name another gate.
+
+        Two gates are equal where their formulas are, read with the names resolved: the
+        same connective, with the same ``min`` and ``max``, over the same basic events,
+        house events, constants and equal gates, whatever the order of the arguments of a
+        connective that is symmetric in them; ``and`` or ``or`` of one argument, and a
+        reference to one gate, being that argument."""
+        interned: dict[tuple, int] = {}
+        equal: dict[_Element, int] = {}
+        first: dict[int, _Element] = {}
+        naming: set[_Element] = set()
+        for g in order:
+            key = self.canonical(*formula(g), lambda r: ("gate", equal[r]))
+            if key[0] == "gate":
+                equal[g] = key[1]
+                naming.add(g)
+            else:
+                equal[g] = interned.setdefault(key, len(interned))
+                first.setdefault(equal[g], g)
+        return equal, first, naming
+
+    def canonical(self, node: ET.Element, inside: _Container,
+                  gate: Callable[[_Element], tuple]) -> tuple:
+        """The formula `node`, read from inside `inside`, as a value that equal formulas
+        share (`classes` says which are equal), each gate it reads given by `gate`."""
+        tag = node.tag
+        if tag in _EVENTS or tag == "event":
+            element = self.model.resolve(node.get("name", ""), "event", inside, node)
+            if element.kind == "gate":
+                return gate(element)
+            return (element.kind, self.position[element])
+        if tag == "constant":
+            return ("constant", node.get("value", ""))
+        args = [self.canonical(c, inside, gate) for c in _parts(node)]
+        if tag in ("and", "or") and len(args) == 1:
+            return args[0]
+        if tag in _SYMMETRIC:
+            args.sort()
+        return (tag, node.get("min", ""), node.get("max", ""), tuple(args))
 
     def _collect(self, node: ET.Element, inside: _Container, found: list[_Element]) -> None:
         source = self.model.source
@@ -1453,8 +1531,52 @@ class _Writer:
         self.constrained = False
         # gates read by event trees, which their fault trees return
         self.external: set[_Element] = set()
+        # The classes of equal gates that `shared_gates` computes, each after those it
+        # reads, and their fields in `SharedGates`: the classes with gates computing them
+        # (not only naming another gate) declared in two or more containers, and those
+        # the gates computing them read.
+        logic = self.logic
+        pending = [k for k, members in logic.members.items()
+                   if len({g.container for g in members if g not in logic.naming}) > 1]
+        shared: set[int] = set()
+        while pending:
+            k = pending.pop()
+            if k not in shared:
+                shared.add(k)
+                pending += [logic.equal[r] for r in logic.reads[logic.first[k]]
+                            if r.kind == "gate"]
+        order = [logic.equal[g] for g in logic.order
+                 if logic.equal[g] in shared and logic.first[logic.equal[g]] is g]
+        names = Names(reserved=("count", "index"))
+        self.shared = dict(zip(order, names.claim_all(
+            "_".join(logic.first[k].path) for k in order)))
+        # per container, whether its subroutine reads `SharedGates`
+        self.reads_shared: dict[_Container, bool] = {}
 
     # structure -----------------------------------------------------------------------------
+
+    def _is_shared(self, gate: _Element) -> bool:
+        """Whether `shared_gates` computes `gate`."""
+        return self.logic.equal[gate] in self.shared
+
+    def _needs(self, gate: _Element) -> list[_Element]:
+        """The gates a container's subroutine computes `gate` from: none where it is
+        shared; the gate computing its class where that is another one; otherwise those
+        its formula reads that are not shared."""
+        if self._is_shared(gate):
+            return []
+        if not self._computes(gate):
+            return [self.logic.first[self.logic.equal[gate]]]
+        return [r for r in self.logic.reads[gate]
+                if r.kind == "gate" and not self._is_shared(r)]
+
+    def _computes(self, gate: _Element) -> bool:
+        """Whether `gate`'s formula computes its class of equal gates."""
+        return self.logic.first[self.logic.equal[gate]] is gate
+
+    def _computed(self) -> list[_Element]:
+        """The gates the containers' subroutines compute: those not shared."""
+        return [g for g in self.logic.gates if not self._is_shared(g)]
 
     def _owner(self, gate: _Element) -> _Container:
         """The container whose subroutine computes `gate`."""
@@ -1468,17 +1590,18 @@ class _Writer:
         """The containers with a logic subroutine of their own: the fault trees and
         components holding a gate at any depth, not written with their parent, and the
         model where fault trees reading each other in a cycle are written with it."""
-        holding = {self._owner(g) for g in self.logic.gates}
+        holding = {self._owner(g) for g in self._computed()}
         return [c for c in self.model.containers
                 if c not in self.inlined and c.kind in ("model", "fault-tree", "component")
                 and (c.kind != "model" or c in holding)
                 and any(h.within(c) for h in holding)]
 
     def _units(self, c: _Container) -> list[_Unit]:
-        units = [_Unit(gate=g) for g in self.logic.gates if self._owner(g) is c]
+        computed = self._computed()
+        units = [_Unit(gate=g) for g in computed if self._owner(g) is c]
         for child in c.children:
             if child not in self.inlined and any(self._owner(g).within(child)
-                                                 for g in self.logic.gates):
+                                                 for g in computed):
                 units.append(_Unit(container=child))
         return units
 
@@ -1502,32 +1625,37 @@ class _Writer:
             if cycle is None:
                 break
             self.inlined.update(cycle)
+        needed_by: dict[_Element, list[_Element]] = {g: [] for g in self.logic.gates}
+        for g in self._computed():
+            for r in self._needs(g):
+                needed_by[r].append(g)
         for c in self._logic_containers():
-            inside = [g for g in self.logic.gates if self._owner(g).within(c)]
+            inside = [g for g in self._computed() if self._owner(g).within(c)]
             self.inputs[c] = list(dict.fromkeys(
-                r for g in inside for r in self.logic.reads[g]
-                if r.kind == "gate" and not self._owner(r).within(c)))
+                r for g in inside for r in self._needs(g) if not self._owner(r).within(c)))
             self.outputs[c] = [g for g in inside
                                if not self.logic.readers[g] or g in self.external
-                               or any(not self._owner(r).within(c)
-                                      for r in self.logic.readers[g])]
+                               or any(not self._owner(r).within(c) for r in needed_by[g])]
+            self.reads_shared[c] = any(
+                self._is_shared(r) for g in inside if self._computes(g)
+                for r in self.logic.reads[g] if r.kind == "gate")
 
     def _dependencies(self, c: _Container) -> tuple[list[_Unit], dict[str, list[str]]]:
         """The units of `c` and, by their keys, the units each reads."""
         units = self._units(c)
+        computed = self._computed()
         parents: dict[str, list[str]] = {}
         for u in units:
             k = _unit_key(u)
             inside = ([u.gate] if u.gate is not None else
-                      [g for g in self.logic.gates if u.container is not None
+                      [g for g in computed if u.container is not None
                        and self._owner(g).within(u.container)])
             deps = []
             for g in inside:
-                for r in self.logic.reads[g]:
-                    if r.kind == "gate":
-                        v = self._unit_of(r, c)
-                        if v is not None and _unit_key(v) != k:
-                            deps.append(_unit_key(v))
+                for r in self._needs(g):
+                    v = self._unit_of(r, c)
+                    if v is not None and _unit_key(v) != k:
+                        deps.append(_unit_key(v))
             parents[k] = list(dict.fromkeys(deps))
         return units, parents
 
@@ -1568,6 +1696,7 @@ class _Writer:
         for c in self.homes:
             body += self._drawing(c)
         body += self._basic_events()
+        body += self._shared()
         for c in sorted(logic, key=lambda c: -len(c.path)):
             body += self._logic(c)
         body += self._constraints()
@@ -1822,8 +1951,14 @@ class _Writer:
         return out
 
     def _logic(self, c: _Container) -> list[str]:
-        local = Names(reserved=_RESERVED + ("e", "h"))
+        local = Names(reserved=_RESERVED + ("e", "h", "s"))
         ident: dict[_Element, str] = {}
+        if self.reads_shared[c]:
+            for g in self._computed():
+                if self._owner(g).within(c) and self._computes(g):
+                    for r in self.logic.reads[g]:
+                        if r.kind == "gate" and self._is_shared(r):
+                            ident[r] = f"s.{self.shared[self.logic.equal[r]]}"
         for g in self.inputs[c]:
             ident[g] = local.claim(_gate_name(g, c))
         units, parents = self._dependencies(c)
@@ -1834,6 +1969,9 @@ class _Writer:
             u = by_key[k]
             if u.gate is not None:
                 g = u.gate
+                if not self._computes(g):       # equal to a gate computed before it
+                    ident[g] = ident[self.logic.first[self.logic.equal[g]]]
+                    continue
                 ident[g] = local.claim(_gate_name(g, c))
                 comment = f"  # {g.label}" if g.label else ""
                 statements.append(f"    {ident[g]} = {self._formula(g, ident)}{comment}")
@@ -1843,16 +1981,40 @@ class _Writer:
                 for g in self.outputs[child]:
                     ident[g] = local.claim(_gate_name(g, c))
                 args = [a.split(":")[0] for a in self._arguments()]
+                args += ["s"] if self.reads_shared[child] else []
                 args += [ident[g] for g in self.inputs[child]]
                 targets = ", ".join(ident[g] for g in self.outputs[child])
                 statements.append(f"    {targets} = {self.subroutine[child]}({', '.join(args)})")
-        params = self._arguments() + [f"{ident[g]}: Bool" for g in self.inputs[c]]
+        params = self._arguments() + (["s: SharedGates"] if self.reads_shared[c] else [])
+        params += [f"{ident[g]}: Bool" for g in self.inputs[c]]
         outs = self.outputs[c]
         out = ["", "", "@DPP",
                f"def {self.subroutine[c]}({', '.join(params)}) -> {_tuple(len(outs))}:"]
         out += statements
         out.append(f"    return {', '.join(ident[g] for g in outs)}")
         return out
+
+    def _shared(self) -> list[str]:
+        """The record `SharedGates` and the subroutine `shared_gates` computing it, or
+        nothing where no gates are shared."""
+        if not self.shared:
+            return []
+        local = Names(reserved=_RESERVED + ("e", "h"))
+        ident: dict[_Element, str] = {}
+        fields, statements = [], []
+        for k, field in self.shared.items():
+            g = self.logic.first[k]
+            name = local.claim(field)
+            comment = f"  # {_one_line(g.label)}" if g.label else ""
+            statements.append(f"    {name} = {self._formula(g, ident)}{comment}")
+            for member in self.logic.members[k]:
+                ident[member] = name
+            fields.append(f"    {field}: Bool{comment}")
+        values = ", ".join(ident[self.logic.first[k]] for k in self.shared)
+        return (["", "", "class SharedGates(NamedTuple):"] + fields
+                + ["", "", "@DPP", f"def shared_gates({', '.join(self._arguments())}) "
+                   "-> SharedGates:"]
+                + statements + [f"    return SharedGates({values})"])
 
     def _formula(self, g: _Element, ident: dict[_Element, str]) -> str:
         return self._expression(_single_formula(g.node, self.model.source), g.container,
@@ -1986,12 +2148,13 @@ class _Writer:
 
     def _evaluate(self, wanted: list[_Element], local: Names, ident: dict[_Element, str],
                   events: str = "e", house: str = "h", suffix: str = "") -> list[str]:
-        """Statements calling the subroutines of the fault trees that compute `wanted`,
-        and those they read, in order, on the records `events` and `house`, binding the
-        gates they return in `ident` to identifiers named after their paths and `suffix`,
-        which tells apart the gates of several evaluations in one body."""
+        """Statements calling `shared_gates`, where it computes gates wanted or read, and
+        the subroutines of the fault trees that compute `wanted`, and those they read, in
+        order, on the records `events` and `house`, binding the gates in `ident` to
+        identifiers named after their paths and `suffix`, which tells apart the gates of
+        several evaluations in one body."""
         needed: list[_Container] = []
-        pending = [self._top_container(g) for g in wanted]
+        pending = [self._top_container(g) for g in wanted if not self._is_shared(g)]
         while pending:
             c = pending.pop()
             if c in needed:
@@ -2003,13 +2166,24 @@ class _Writer:
                                       for g in self.inputs[c]] for c in needed}
         by_key = dict(zip(keys, needed))
         out = []
+        records = {"e": events, "h": house}
+        arguments = [records[a.split(":")[0]] for a in self._arguments()]
+        shared = ""
+        if (any(self._is_shared(g) for g in wanted)
+                or any(self.reads_shared[c] for c in needed)):
+            shared = local.claim("s" + suffix, "variable")
+            out.append(f"    {shared} = shared_gates({', '.join(arguments)})")
+            for g in wanted:
+                if self._is_shared(g) and g not in ident:
+                    ident[g] = local.claim("_".join(g.path) + suffix)
+                    out.append(f"    {ident[g]} = {shared}."
+                               f"{self.shared[self.logic.equal[g]]}")
         for k in topological_order(keys, parents):
             c = by_key[k]
             for g in self.outputs[c]:
                 if g not in ident:
                     ident[g] = local.claim("_".join(g.path) + suffix)
-            records = {"e": events, "h": house}
-            args = [records[a.split(":")[0]] for a in self._arguments()]
+            args = arguments + ([shared] if self.reads_shared[c] else [])
             args += [ident[g] for g in self.inputs[c]]
             out.append(f"    {', '.join(ident[g] for g in self.outputs[c])} = "
                        f"{self.subroutine[c]}({', '.join(args)})")
@@ -2902,7 +3076,8 @@ class _Environment:
     def _inline(self, set_gates: dict[_Element, ET.Element], gates: dict[_Element, str],
                 events: str, house: str, suffix: str) -> list[str]:
         """Statements computing the gates wanted and those they read, one by one, each set
-        gate by its formula as set, read from the top of the model."""
+        gate by its formula as set, read from the top of the model; gates equal under the
+        settings once."""
         trees = self.trees
         w = trees.writer
         root = trees.model.root
@@ -2927,12 +3102,13 @@ class _Environment:
         if loop is not None:
             raise ValueError("the gates set on a path depend on each other in a loop: "
                              + " -> ".join(repr(".".join(g.path)) for g in loop))
-        keys = {g: ".".join(g.path) for g in reads}
-        by_key = {k: g for g, k in keys.items()}
+        order = w.logic.ordered(list(reads), lambda g: reads[g])
+        equal, first, _ = w.logic.classes(order, formula)
         out = []
-        for k in topological_order(list(by_key), {keys[g]: [keys[r] for r in reads[g]]
-                                                   for g in reads}):
-            g = by_key[k]
+        for g in order:
+            if first[equal[g]] is not g:        # equal to a gate computed before it
+                gates[g] = gates[first[equal[g]]]
+                continue
             gates[g] = self.scope.names.claim("_".join(g.path) + suffix, "variable")
             node, inside = formula(g)
             text = w._expression(node, inside, gates, top=True, events=events, house=house)

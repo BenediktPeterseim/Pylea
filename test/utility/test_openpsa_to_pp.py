@@ -151,6 +151,140 @@ def test_fault_trees_reading_each_others_gates_in_a_cycle_are_one_subroutine():
                                                                rel=1e-12)
 
 
+# -- equal gates, computed once ----------------------------------------------------------
+
+D = 0.4
+ABCD = _events(a=A, b=B, c=C, d=D)
+EITHER = 1 - (1 - A) * (1 - B)
+
+
+def _either_count(source: str) -> int:
+    """How many statements compute the OR of the basic events `a` and `b`."""
+    return sum(line.split(" = ", 1)[-1].split("  #")[0] in ("e.a | e.b", "e.b | e.a")
+               for line in source.splitlines())
+
+
+def _jointly(module: dict, *trees: str) -> float:
+    """The probability that the subroutines of `trees`, each returning its top, all
+    hold, computed on one drawing of the basic events."""
+    from pylea import DPP, Bool
+
+    @DPP
+    def joint() -> Bool:
+        e = module["basic_events"]()
+        args = [e, module["shared_gates"](e)] if "shared_gates" in module else [e]
+        return Bool.all([module[t](*args) for t in trees])
+    return float(prob(joint, method="exact"))
+
+
+def test_equal_gates_of_two_fault_trees_are_computed_once():
+    text = _model("""
+      <define-fault-tree name="one">
+        <define-gate name="top" role="private"><and><gate name="either"/>
+          <basic-event name="c"/></and></define-gate>
+        <define-gate name="either" role="private"><or><basic-event name="a"/>
+          <basic-event name="b"/></or></define-gate>
+      </define-fault-tree>
+      <define-fault-tree name="two">
+        <define-gate name="top" role="private"><and><gate name="any"/>
+          <basic-event name="d"/></and></define-gate>
+        <define-gate name="any" role="private"><or><basic-event name="b"/>
+          <basic-event name="a"/></or></define-gate>
+      </define-fault-tree>""", ABCD)
+    module = _module(text)
+    # the arguments' order aside, the two gates have one formula: computed once, by
+    # shared_gates, named after the first
+    assert module["SharedGates"]._fields == ("one_either",)
+    assert _either_count(openpsa_to_python_text(text)) == 1
+    assert _jointly(module, "one", "two") == pytest.approx(EITHER * C * D, rel=1e-12)
+    assert _top(text, "top_two_top") == pytest.approx(EITHER * D, rel=1e-12)
+
+
+def test_equal_gates_of_one_fault_tree_and_a_gate_naming_a_gate_are_computed_once():
+    text = _model("""
+      <define-fault-tree name="T">
+        <define-gate name="top"><gate name="both"/></define-gate>
+        <define-gate name="both"><and><gate name="g1"/><gate name="g2"/>
+          <basic-event name="c"/></and></define-gate>
+        <define-gate name="g1"><or><basic-event name="a"/><basic-event name="b"/></or>
+        </define-gate>
+        <define-gate name="g2"><or><basic-event name="b"/><and><basic-event name="a"/></and>
+          </or></define-gate>
+      </define-fault-tree>""", ABC)
+    source = openpsa_to_python_text(text)
+    assert "SharedGates" not in source
+    assert _either_count(source) == 1
+    assert "    return both" in source
+    assert _top(text, "top_T_top") == pytest.approx(EITHER * C, rel=1e-12)
+
+
+def test_gates_of_one_name_with_different_formulas_are_not_merged():
+    text = _model("""
+      <define-fault-tree name="one">
+        <define-gate name="top" role="private"><and><gate name="G"/><basic-event name="c"/>
+          </and></define-gate>
+        <define-gate name="G" role="private"><or><basic-event name="a"/>
+          <basic-event name="b"/></or></define-gate>
+      </define-fault-tree>
+      <define-fault-tree name="two">
+        <define-gate name="top" role="private"><gate name="G"/></define-gate>
+        <define-gate name="G" role="private"><and><basic-event name="a"/>
+          <basic-event name="b"/></and></define-gate>
+      </define-fault-tree>""", ABC)
+    module = _module(text)
+    assert "SharedGates" not in module
+    assert _jointly(module, "one", "two") == pytest.approx(A * B * C, rel=1e-12)
+
+
+def test_a_component_reading_a_shared_gate_is_passed_the_shared_gates():
+    text = _model("""
+      <define-fault-tree name="one">
+        <define-gate name="top" role="private"><gate name="A.K"/></define-gate>
+        <define-component name="A" role="private">
+          <define-gate name="G"><or><basic-event name="a"/><basic-event name="b"/></or>
+          </define-gate>
+          <define-gate name="K"><and><gate name="G"/><basic-event name="c"/></and>
+          </define-gate>
+        </define-component>
+      </define-fault-tree>
+      <define-fault-tree name="two">
+        <define-gate name="top" role="private"><and><gate name="H"/><basic-event name="d"/>
+          </and></define-gate>
+        <define-gate name="H" role="private"><or><basic-event name="b"/>
+          <basic-event name="a"/></or></define-gate>
+      </define-fault-tree>""", ABCD)
+    module = _module(text)
+    assert module["SharedGates"]._fields == ("one_A_G",)
+    assert [c.name() for c in module["one"]._callees()] == ["one_A"]
+    assert _jointly(module, "one", "two") == pytest.approx(EITHER * C * D, rel=1e-12)
+
+
+def test_the_gates_that_shared_gates_read_are_shared_too():
+    text = _model("""
+      <define-fault-tree name="three">
+        <define-gate name="X"><and><basic-event name="a"/><basic-event name="b"/></and>
+        </define-gate>
+      </define-fault-tree>
+      <define-fault-tree name="one">
+        <define-gate name="top" role="private"><and><gate name="G"/><basic-event name="d"/>
+          </and></define-gate>
+        <define-gate name="G" role="private"><or><gate name="X"/><basic-event name="c"/>
+          </or></define-gate>
+      </define-fault-tree>
+      <define-fault-tree name="two">
+        <define-gate name="top" role="private"><and><gate name="H"/><not>
+          <basic-event name="c"/></not></and></define-gate>
+        <define-gate name="H" role="private"><or><basic-event name="c"/><gate name="X"/>
+          </or></define-gate>
+      </define-fault-tree>""", ABCD)
+    module = _module(text)
+    # X, read by the equal gates G and H, is computed by shared_gates as well, and the
+    # fault tree declaring it has no subroutine left
+    assert module["SharedGates"]._fields == ("three_X", "one_G")
+    assert "three" not in module
+    assert _jointly(module, "one", "two") == pytest.approx(A * B * (1 - C) * D, rel=1e-12)
+
+
 def test_gates_depending_on_each_other_in_a_loop_are_refused():
     text = _model("""
       <define-fault-tree name="T">
@@ -757,6 +891,44 @@ def test_a_gate_set_on_a_path_is_read_with_its_formula_as_set():
     sequences = _sequences(text, "ET")
     assert sequences["S1"] == pytest.approx(F, rel=1e-12)
     assert sequences["S2"] == pytest.approx(F * G, rel=1e-12)
+
+
+def _equal_trees(one: str, two: str, house: str = "") -> str:
+    """Fault trees `one` and `two`, whose tops are `either` and `c`, and `any` and `d`."""
+    return f"""
+      <define-fault-tree name="one">
+        <define-gate name="top" role="private"><and><gate name="either"/>
+          <basic-event name="c"/></and></define-gate>
+        <define-gate name="either" role="private">{one}</define-gate>{house}
+      </define-fault-tree>
+      <define-fault-tree name="two">
+        <define-gate name="top" role="private"><and><gate name="any"/>
+          <basic-event name="d"/></and></define-gate>
+        <define-gate name="any" role="private">{two}</define-gate>
+      </define-fault-tree>"""
+
+
+def test_a_shared_gate_set_on_a_path_leaves_its_equal_gates_as_they_are():
+    trees = _equal_trees(f"<or>{_be('a', 'b')}</or>", f"<or>{_be('b', 'a')}</or>")
+    both = _collect("one") + _collect("two")
+    text = _model(trees, ABCD, _two_paths(both, f'<set-gate name="one.either"><and>'
+                                                 f'{_be("a", "b")}</and></set-gate>{both}'))
+    sequences = _sequences(text, "ET")
+    assert sequences["S1"] == pytest.approx(EITHER * C * D, rel=1e-12)
+    assert sequences["S2"] == pytest.approx(A * B * C * D, rel=1e-12)
+
+
+def test_shared_gates_read_the_house_events_in_force_on_each_path():
+    trees = _equal_trees(f'<or>{_be("a")}<and>{_be("b")}<house-event name="h"/></and></or>',
+                         f'<or><and><house-event name="h"/>{_be("b")}</and>{_be("a")}</or>',
+                         '<define-house-event name="h"/>')
+    both = _collect("one") + _collect("two")
+    text = _model(trees, ABCD, _two_paths(
+        both, f'<set-house-event name="h"><constant value="true"/></set-house-event>{both}'))
+    assert "shared_gates" in _module(text)
+    sequences = _sequences(text, "ET")
+    assert sequences["S1"] == pytest.approx(A * C * D, rel=1e-12)
+    assert sequences["S2"] == pytest.approx(EITHER * C * D, rel=1e-12)
 
 
 def test_a_basic_event_set_on_a_path_is_its_own_coin_flip_with_the_new_probability():
