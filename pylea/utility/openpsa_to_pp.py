@@ -84,10 +84,11 @@ One module:
 
 * a `typing.NamedTuple` of the model's basic events, `BasicEvents`, and one of its house
   events, `HouseEvents`, where it has any;
+* where parameters are drawn, a `typing.NamedTuple` `Parameters` and a PP `parameters`
+  drawing each once, in the order of what they read;
 * a **drawing subroutine** per container declaring basic events, returning them, and
-  `basic_events`, which calls each and returns the `BasicEvents`; a drawn parameter is
-  drawn once, by the subroutine of the container declaring it, and passed to those of the
-  containers reading it, which are PPs;
+  `basic_events`, which calls each and returns the `BasicEvents`; those reading drawn
+  parameters take the `Parameters`;
 * a **logic subroutine** per fault tree and component, nested as the file nests them:
   each takes the basic events, the house events and the gates of other containers it
   reads, and returns its gates that are read from outside it;
@@ -1517,6 +1518,7 @@ class _Writer:
 
         body: list[str] = []
         body += self._records()
+        body += self._parameters()
         for c in self.homes:
             body += self._drawing(c)
         body += self._basic_events()
@@ -1570,46 +1572,59 @@ class _Writer:
     # the drawing of the basic events -------------------------------------------------------
 
     def _plan_drawing(self) -> None:
-        """The container whose drawing subroutine computes each basic event and each
-        parameter whose value is a variable that one reads, in order of what they read,
-        with every subroutine's inputs and outputs."""
+        """The drawn parameters that anything reads, which `parameters` draws once, and
+        the containers whose drawing subroutines draw the basic events they declare."""
         ex = self.expressions
         for e in self.basic:
             if e.ccf is None and not _parts(e.node):
                 raise ValueError(f"{self.model.source.at(e.node)}: basic event {e.name!r} "
                                  "has no expression, so no probability")
+        pending = [p for e in self.basic for p in self._reads(e)] + self.trees.reads()
         needed: list[_Element] = []
-        pending = [p for e in self.basic for p in self._reads(e)]
         while pending:
-            p = pending.pop()
+            p = pending.pop(0)
             if p not in needed:
                 needed.append(p)
                 pending += ex.reads(p)
-        home = {e: e.container for e in self.basic + needed}
-        homes = [c for c in self.model.containers if any(home.get(e) is c
-                                                          for e in c.elements)]
-        reads = {c: [p for e in self.basic + needed if home[e] is c for p in self._reads(e)
-                     if home[p] is not c] for c in homes}
-        if _cycle_among(homes, {c: [home[p] for p in reads[c]] for c in homes}) is not None:
-            # containers whose parameters read each other in a cycle: one subroutine
-            home = {e: self.model.root for e in home}
-            homes = [self.model.root]
-            reads = {self.model.root: []}
-        order = topological_order([".".join(c.path) for c in homes],
-                                  {".".join(c.path): list(dict.fromkeys(
-                                      ".".join(home[p].path) for p in reads[c]))
-                                   for c in homes})
-        by_path = {".".join(c.path): c for c in homes}
-        self.homes = [by_path[k] for k in order]
-        self.home = home
-        self.draw_inputs = {c: list(dict.fromkeys(reads[c])) for c in self.homes}
-        self.draw_outputs = {c: [e for e in self.basic if home[e] is c]
-                             + [p for p in needed if home[p] is c
-                                and any(p in self.draw_inputs[d] for d in self.homes)]
-                             for c in self.homes}
+        self.needed = needed
+        self.parameter_names = Names(reserved=("count", "index"))
+        self.parameter_fields = dict(zip(needed, self.parameter_names.claim_all(
+            _qualified(p) for p in needed)))
+        self.homes = [c for c in self.model.containers
+                      if any(e.kind == "basic-event" for e in c.elements)]
+        self.reads_parameters = {c: any(self._reads(e) for e in c.elements
+                                        if e.kind == "basic-event") for c in self.homes}
         self.ranges: dict[_Element, tuple[float, float]] = {}
         self.kinds: dict[_Container, str] = {}
-        self.pp = False
+        self.pp = bool(needed)
+
+    def _parameters(self) -> list[str]:
+        """The record `Parameters` and the program `parameters` drawing every drawn
+        parameter once, in the order of what they read; nothing where there are none."""
+        if not self.needed:
+            return []
+        ex = self.expressions
+        scope = _Scope(_RESERVED + tuple(self.names.identifiers()))
+        ex.scope = scope
+        values = []
+        for p in self.needed:
+            value = ex.parameter(p)
+            assert isinstance(value, _Variable)
+            self.ranges[p] = (value.low, value.high)
+            values.append(value.text)
+        ex.scope = None
+        fields = [f"    {self.parameter_fields[p]}: {_data_type(*self.ranges[p])}"
+                  for p in self.needed]
+        ex.uses.update(_data_type(*self.ranges[p]) for p in self.needed)
+        return (["", "", "class Parameters(NamedTuple):"] + fields
+                + ["", "", "@PP", "def parameters() -> Parameters:"] + scope.statements
+                + [f"    return Parameters({', '.join(values)})"])
+
+    def prefill(self, scope: _Scope, record: str = "p") -> None:
+        """`scope` reading every drawn parameter from the record `record`."""
+        for q in self.needed:
+            low, high = self.ranges[q]
+            scope.parameters[q] = _Variable(f"{record}.{self.parameter_fields[q]}", low, high)
 
     def _group_call(self, group: _Group, scope: _Scope) -> dict[_Element, str]:
         """Each member of `group` and its identifier, bound by the call of the library's
@@ -1669,19 +1684,13 @@ class _Writer:
 
     def _drawing(self, c: _Container) -> list[str]:
         ex = self.expressions
-        scope = _Scope(_RESERVED + tuple(self.names.identifiers()))
+        scope = _Scope(_RESERVED + ("p",) + tuple(self.names.identifiers()))
+        self.prefill(scope)
         ex.scope = scope
-        params = []
-        for p in self.draw_inputs[c]:
-            low, high = self.ranges[p]
-            ident = scope.names.claim(p.name, "variable")
-            scope.parameters[p] = _Variable(ident, low, high)
-            params.append(f"{ident}: {_data_type(low, high)}")
-            ex.uses.add(_data_type(low, high))
         flips = []
-        varies = bool(params)
+        varies = self.reads_parameters[c]
         members: dict[_Element, str] = {}
-        for e in [e for e in self.basic if self.home[e] is c]:
+        for e in [e for e in self.basic if e.container is c]:
             if e.ccf is not None:
                 if e not in members:
                     members.update(self._group_call(e.ccf, scope))
@@ -1691,64 +1700,66 @@ class _Writer:
                              self.fields[e] + "_draw")
             ident = scope.names.claim(self.fields[e])
             comment = f"  # {_one_line(e.label)}" if e.label else ""
-            if isinstance(value, _Variable):
-                varies = True
-                if value.boolean or not (value.low >= 0.0 and value.high <= 1.0):
-                    raise ValueError(
-                        f"{self.model.source.at(e.node)}: the probability of basic event "
-                        f"{e.name!r} has the range [{value.low}, {value.high}], not within "
-                        "[0, 1]; the format bounds an expression with min and max, as "
-                        "min(..., 1)")
-                scope.statements.append(f"    {ident} = flip({value.text}){comment}")
-            else:
-                if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    raise ValueError(f"{self.model.source.at(e.node)}: basic event "
-                                     f"{e.name!r} has the value {value!r}, which is not a "
-                                     "number")
-                if not 0.0 <= value <= 1.0:
-                    raise ValueError(f"{self.model.source.at(e.node)}: basic event "
-                                     f"{e.name!r} has the probability {value!r}, outside "
-                                     "[0, 1]; the format bounds an expression with min and "
-                                     "max")
-                scope.statements.append(f"    {ident} = flip({float(value)!r}){comment}")
+            scope.statements.append(f"    {ident} = flip({self._probability(e, value)})"
+                                    f"{comment}")
+            varies = varies or isinstance(value, _Variable)
             flips.append(ident)
-        returned = list(flips)
-        types = ["Bool"] * len(flips)
-        for p in self.draw_outputs[c][len(flips):]:
-            value = ex.parameter(p)
-            assert isinstance(value, _Variable)
-            self.ranges[p] = (value.low, value.high)
-            returned.append(value.text)
-            types.append(_data_type(value.low, value.high))
-            varies = True
         varies = varies or scope.varies
         self.kinds[c] = "PP" if varies else "DPP"
         self.pp = self.pp or varies
         ex.scope = None
-        annotation = types[0] if len(types) == 1 else f"tuple[{', '.join(types)}]"
+        argument = "p: Parameters" if self.reads_parameters[c] else ""
         out = ["", "", f"@{self.kinds[c]}",
-               f"def {self.drawing[c]}({', '.join(params)}) -> {annotation}:"]
+               f"def {self.drawing[c]}({argument}) -> {_tuple(len(flips))}:"]
         out += scope.statements
-        out.append(f"    return {', '.join(returned)}")
+        out.append(f"    return {', '.join(flips)}")
         return out
+
+    def _probability(self, e: _Element, value: Any) -> str:
+        """The source text of the probability `value` of the basic event `e`, checked to
+        lie within ``[0, 1]``."""
+        at = self.model.source.at(e.node)
+        if isinstance(value, _Variable):
+            if value.boolean or not (value.low >= 0.0 and value.high <= 1.0):
+                raise ValueError(
+                    f"{at}: the probability of basic event {e.name!r} has the range "
+                    f"[{value.low}, {value.high}], not within [0, 1]; the format bounds an "
+                    "expression with min and max, as min(..., 1)")
+            return value.text
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{at}: basic event {e.name!r} has the value {value!r}, which is "
+                             "not a number")
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"{at}: basic event {e.name!r} has the probability {value!r}, "
+                             "outside [0, 1]; the format bounds an expression with min and "
+                             "max")
+        return repr(float(value))
 
     def _basic_events(self) -> list[str]:
         if not self.basic:
             return []
+        reads = any(self.reads_parameters.values())
         kind = "PP" if self.pp else "DPP"
-        out = ["", "", f"@{kind}", "def basic_events() -> BasicEvents:"]
-        local = Names(reserved=_RESERVED + tuple(self.names.identifiers()))
-        held: dict[_Element, str] = {}
-        for e in self.basic:
-            held[e] = local.claim(self.fields[e])
+        out = ["", "", f"@{kind}",
+               f"def basic_events({'p: Parameters' if reads else ''}) -> BasicEvents:"]
+        local = Names(reserved=_RESERVED + ("p",) + tuple(self.names.identifiers()))
+        held = {e: local.claim(self.fields[e]) for e in self.basic}
         for c in self.homes:
-            for p in self.draw_outputs[c]:
-                if p.kind == "parameter":
-                    held[p] = local.claim(p.name, "variable")
-            targets = ", ".join(held[x] for x in self.draw_outputs[c])
-            arguments = ", ".join(held[p] for p in self.draw_inputs[c])
-            out.append(f"    {targets} = {self.drawing[c]}({arguments})")
+            targets = ", ".join(held[e] for e in self.basic if e.container is c)
+            out.append(f"    {targets} = {self.drawing[c]}"
+                       f"({'p' if self.reads_parameters[c] else ''})")
         out.append(f"    return BasicEvents({', '.join(held[e] for e in self.basic)})")
+        return out
+
+    def draws(self) -> list[str]:
+        """The statements of a program drawing the parameters and the basic events, as
+        `p` and `e`."""
+        out = []
+        if self.needed:
+            out.append("    p = parameters()")
+        if self.basic:
+            reads = any(self.reads_parameters.values())
+            out.append(f"    e = basic_events({'p' if reads else ''})")
         return out
 
     def _arguments(self) -> list[str]:
@@ -1863,8 +1874,7 @@ class _Writer:
 
     def _top(self, g: _Element, name: str) -> list[str]:
         out = ["", "", "@PP" if self.pp else "@DPP", f"def {name}() -> Bool:"]
-        if self.basic:
-            out.append("    e = basic_events()")
+        out += self.draws()
         if self.house:
             values = ", ".join(f"Bool.const({_house_value(h, self.model.source)})"
                                for h in self.house)
@@ -2029,6 +2039,8 @@ class _Program:
         self.paths: list[_Path] = []
         self.name = ""
         self.logic = ""
+        # whether its paths read drawn parameters, which its subroutine then takes
+        self.reads = False
 
 
 class _EventTrees:
@@ -2041,6 +2053,19 @@ class _EventTrees:
         self.programs: list[_Program] = []
         self.records: dict[str, tuple[str, list[str], dict[str, str]]] = {}
         self._active: list[tuple[str, str]] = []
+        # the expressions met on paths whose values are computed in a subroutine of the
+        # sequences, and where they are read from
+        self.expressions: list[tuple[ET.Element, _Container]] = []
+
+    def reads(self) -> list[_Element]:
+        """The drawn parameters that the expressions met on the paths read."""
+        found: list[_Element] = []
+        ex = self.writer.expressions
+        for node, inside in self.expressions:
+            for q in ex.reads_in([node], inside):
+                if q not in found:
+                    found.append(q)
+        return found
 
     # initiating events ---------------------------------------------------------------------
 
@@ -2373,8 +2398,11 @@ class _EventTrees:
                     joined = f"({joined}) & constraints(e)"
                 statements.append(f"    {ident} = {joined}")
             values.append(ident)
-        parameters = ", ".join(a for a in w._arguments() if a.startswith("e:"))
-        return (["", "", "@DPP", f"def {program.logic}({parameters}) -> {record}:"]
+        parameters = [a for a in w._arguments() if a.startswith("e:")]
+        if program.reads:
+            parameters.append("p: Parameters")
+        return (["", "", "@PP" if program.reads else "@DPP",
+                 f"def {program.logic}({', '.join(parameters)}) -> {record}:"]
                 + statements + [f"    return {record}({', '.join(values)})"])
 
     def _gates_in(self, formula: ET.Element, found: list[_Element]) -> None:
@@ -2407,7 +2435,8 @@ class _EventTrees:
                                          f"{initiating!r} has no event tree of its own")
                     record = local.claim(upstream.logic + "_value", "variable")
                     if f"    {record} =" not in "".join(statements):
-                        statements.append(f"    {record} = {upstream.logic}(e)")
+                        arguments = ", ".join(self._inputs(upstream))
+                        statements.append(f"    {record} = {upstream.logic}({arguments})")
                     fields = self.records[upstream.tree.name][2]
                     ended.append(f"{record}.{fields[sequence]}")
                 out.append(_parenthesised(" | ".join(ended)))
@@ -2443,11 +2472,16 @@ class _EventTrees:
         w = self.writer
         record = self.records[program.tree.name][0]
         out = ["", "", "@PP" if w.pp else "@DPP", f"def {program.name}() -> {record}:"]
-        if w.basic:
-            out.append("    e = basic_events()")
-            out.append(f"    return {program.logic}(e)")
-        else:
-            out.append(f"    return {program.logic}()")
+        out += w.draws()
+        out.append(f"    return {program.logic}({', '.join(self._inputs(program))})")
+        return out
+
+    def _inputs(self, program: _Program) -> list[str]:
+        """The records the subroutine of `program` takes: the basic events, and the
+        parameters where its paths read drawn values."""
+        out = ["e"] if self.writer.basic else []
+        if program.reads:
+            out.append("p")
         return out
 
     def _consequences(self) -> list[str]:

@@ -318,7 +318,7 @@ def test_drawn_and_mean_readings_of_a_shared_parameter_differ_as_the_format_says
     assert mean == pytest.approx(0.2 ** 2, rel=1e-12)                # E[p]**2
 
 
-def test_a_parameter_of_one_container_is_passed_to_the_drawing_of_another():
+def test_a_drawn_parameter_read_in_two_containers_is_drawn_once_for_both():
     text = _model("""
       <define-fault-tree name="T">
         <define-gate name="top"><and><basic-event name="a"/><basic-event name="b"/></and>
@@ -332,7 +332,8 @@ def test_a_parameter_of_one_container_is_passed_to_the_drawing_of_another():
       </model-data>""")
     module = _module(text, deviates="drawn")
     assert float(prob(module["top_T_top"])) == pytest.approx(2 * 3 / (10 * 11), rel=1e-12)
-    assert module["T_events"].input_types() and not module["model_data_events"].input_types()
+    # drawn by `parameters`, read by the drawing subroutines of both containers
+    assert module["T_events"].input_types() and module["model_data_events"].input_types()
 
 
 def test_a_drawn_probability_whose_range_leaves_the_unit_interval_is_refused():
