@@ -53,12 +53,20 @@ command-line tool, described by its `--help`.
   over the paths reaching it, of the AND of what each collects: a formula, read on the
   house events in force there, or an expression, a coin flip with its value.  The format
   does not require sequences to exclude each other, and a program returns one `Bool` per
-  sequence.  Instructions are resolved on each path as they are met: `set-house-event`
-  (in the directions `forward`, `backward` and `both`), `if` on a condition that the
-  initiating event (`test-initiating-event`) and the states of the functional events on
-  the path (`test-functional-event`) decide, `block`, and `rule`.  `set-gate`,
-  `set-basic-event`, `set-parameter`, conditions on drawn values and alignments are
-  refused.
+  sequence.  Instructions are resolved on each path as they are met: `block`, `rule`,
+  and `if` on a condition that the initiating event (`test-initiating-event`) and the
+  states of the functional events on the path (`test-functional-event`) decide; a
+  condition on drawn values splits the path in two, one where it holds and one where it
+  fails.  The settings `set-house-event`, `set-gate`, `set-basic-event` and
+  `set-parameter` apply, in the directions `forward`, `backward` and `both`, to what the
+  path collects after them, before them, or both, the last applying one deciding.  A
+  formula is read with the gates set as set, and a basic event set, or computed from a
+  parameter set, is a coin flip of its own with its new probability, which is the
+  format's probability of each sequence; the format defines no joint distribution of
+  the sequences of different settings.  A member of a common cause group cannot be set.
+* An **alignment** draws its phase with the time fractions, which sum to 1, as
+  probabilities, and each phase's settings apply to every path: a program in it gives
+  the probability at a time drawn uniformly from the mission.
 * An **initiating event** gives the program of its event tree, or of its group's, its
   `test-initiating-event` holding for its name and its groups'.  A basic event or gate it
   collects is ANDed into every sequence; consequences or consequence groups it stands
@@ -99,6 +107,10 @@ One module:
   program named after the initiating event or tree, which draws the basic events and calls
   it; a sequence's probability is the query of a program returning its field;
 * a program per consequence group and initiating event, named ``group_initiating``;
+* per alignment, a program per initiating event or tree and per top event, named with the
+  alignment's name added, and an `Enum` of its phases;
+* per initiating event collecting a parameter, its frequency, ``frequency_`` and its
+  name, a PP returning a `Real`;
 * a **top event** program per gate that no gate reads, named after its path with the
   prefix ``top_``, which draws the basic events, sets the house events to their values
   and returns the gate, and the constraints.
@@ -371,7 +383,8 @@ class _Model:
         # initiating events, their groups, consequences, their groups and rules, by name
         self.named: dict[str, dict[str, ET.Element]] = {
             "define-initiating-event": {}, "define-initiating-event-group": {},
-            "define-consequence": {}, "define-consequence-group": {}, "define-rule": {}}
+            "define-consequence": {}, "define-consequence-group": {}, "define-rule": {},
+            "define-alignment": {}}
         for node in root:
             if node.tag == "define-fault-tree":
                 self._container("fault-tree", node, self.root)
@@ -384,7 +397,7 @@ class _Model:
                               "define-rule"):
                 self._named(node)
             elif node.tag == "define-alignment":
-                self._refuse(node, "alignments")
+                self._named(node)
             elif node.tag == "define-CCF-group":
                 self._group(node, self.root)
             elif node.tag == "define-substitution":
@@ -399,9 +412,6 @@ class _Model:
             else:
                 raise ValueError(f"{source.at(node)}: {node.tag!r} is not an element of a "
                                  "model in the format")
-
-    def _refuse(self, node: ET.Element, what: str) -> None:
-        raise ValueError(f"{self.source.at(node)}: {node.tag!r}: {what} are not read yet")
 
     def _container(self, kind: str, node: ET.Element, parent: _Container) -> None:
         name = node.get("name")
@@ -713,12 +723,22 @@ class _Scope:
         self.statements: list[str] = []
         self.parameters: dict[_Element, Any] = {}
         self.varies = False          # whether it computes a variable
+        # the parameters read from the record `Parameters`, and whether one was read
+        self.prefilled: set[_Element] = set()
+        self.reads = False
+        self._hints: dict[str, int] = {}
+
+    def fresh(self, hint: str) -> str:
+        """An identifier from `hint` that this scope has not given before."""
+        n = self._hints.get(hint, 0) + 1
+        self._hints[hint] = n
+        return self.names.claim(hint if n == 1 else f"{hint}_{n}", "variable")
 
     def bind(self, hint: str, value: _Variable) -> _Variable:
         """`value` computed once, as a statement binding it to an identifier from
         `hint`, and that identifier."""
         self.varies = True
-        ident = self.names.claim(hint, "variable")
+        ident = self.fresh(hint)
         self.statements.append(f"    {ident} = {value.text}")
         return _Variable(ident, value.low, value.high, boolean=value.boolean)
 
@@ -743,6 +763,7 @@ class _Expressions:
         self.path: tuple[set[str], dict[str, str]] | None = None
         self._pending: list[_Element] = []
         self._varies: dict[_Element, bool] = {}
+        self._closures: dict[_Element, set[_Element]] = {}
 
     # which values are variables ---------------------------------------------------------
 
@@ -791,6 +812,26 @@ class _Expressions:
             walk(node)
         return found
 
+    def closure(self, element: _Element) -> set[_Element]:
+        """Every parameter the expression of `element` reads, at any depth."""
+        if element not in self._closures:
+            self._closures[element] = set()     # cycles are refused when values are read
+            self._closures[element] = self.closure_in(
+                [_single_expression(element.node, self.model.source)], element.container)
+        return self._closures[element]
+
+    def closure_in(self, nodes: list[ET.Element], inside: _Container) -> set[_Element]:
+        """Every parameter the expressions `nodes`, read from inside `inside`, read, at any
+        depth."""
+        found: set[_Element] = set()
+        for node in nodes:
+            for reference in node.iter("parameter"):
+                q = self.model.resolve(reference.get("name", ""), "parameter", inside,
+                                       reference)
+                found.add(q)
+                found |= self.closure(q)
+        return found
+
     def _cycle(self, element: _Element) -> None:
         cycle = self._pending[self._pending.index(element):] + [element]
         raise ValueError(f"{self.model.source.at(element.node)}: the parameters "
@@ -800,8 +841,13 @@ class _Expressions:
     # values -------------------------------------------------------------------------------
 
     def parameter(self, element: _Element) -> Any:
-        """The value of the parameter `element`: a number, or the variable holding it in
-        the scope being written."""
+        """The value of the parameter `element`: its value in the scope being written,
+        where it has one (read from the record `Parameters`, or set on a path); otherwise
+        a number, or the variable computing it in that scope."""
+        if self.scope is not None and element in self.scope.parameters:
+            if element in self.scope.prefilled:
+                self.scope.reads = True
+            return self.scope.parameters[element]
         if not self.varies(element):
             if element not in self.numbers:
                 if element in self._pending:
@@ -1525,8 +1571,10 @@ class _Writer:
         for c in sorted(logic, key=lambda c: -len(c.path)):
             body += self._logic(c)
         body += self._constraints()
+        body += self.trees.classes()
         for g, name in tops.items():
             body += self._top(g, name)
+            body += self.trees.aligned_top(g, name)
         body += self.trees.write()
 
         head: list[str] = []
@@ -1625,10 +1673,13 @@ class _Writer:
         for q in self.needed:
             low, high = self.ranges[q]
             scope.parameters[q] = _Variable(f"{record}.{self.parameter_fields[q]}", low, high)
+            scope.prefilled.add(q)
 
-    def _group_call(self, group: _Group, scope: _Scope) -> dict[_Element, str]:
+    def _group_call(self, group: _Group, scope: _Scope, suffix: str = ""
+                    ) -> dict[_Element, str]:
         """Each member of `group` and its identifier, bound by the call of the library's
-        function of the group's model, written into `scope`."""
+        function of the group's model, written into `scope`; `suffix` tells apart the
+        members of several calls in one body."""
         ex = self.expressions
         source = self.model.source
         start, function = _CCF_MODELS[group.model]
@@ -1660,7 +1711,7 @@ class _Writer:
         if start is None and len(values) != 1:
             raise ValueError(f"{source.at(group.node)}: a beta-factor group has one factor")
         ex.uses.add(function)
-        names = scope.names.claim_all(self.fields[e] for e in group.members)
+        names = scope.names.claim_all(self.fields[e] + suffix for e in group.members)
         members = "[" + ", ".join(repr(e.name) for e in group.members) + "]"
         arguments = [members, _argument(total)]
         arguments.append(_argument(values[0]) if start is None else
@@ -1976,33 +2027,44 @@ class _Writer:
 # -- event trees -------------------------------------------------------------------------------
 
 class _Item:
-    """One thing a path collects: a formula, or the number of an expression, a coin flip
-    with that probability; `position` counts the items collected before it."""
+    """One thing a path collects, `position` counting the items before it: a formula
+    (`node`); a number (`value`), a coin flip with that probability; an expression of
+    drawn values (`node`), likewise; or a guard, a condition on drawn values (`node`)
+    that holds on the path where `holds` is true and fails where it is false."""
 
-    __slots__ = ("formula", "value", "position")
+    __slots__ = ("position", "kind", "node", "value", "holds")
 
-    def __init__(self, position: int, formula: ET.Element | None = None,
-                 value: float | None = None) -> None:
+    def __init__(self, position: int, kind: str, node: ET.Element | None = None,
+                 value: float | None = None, holds: bool = True) -> None:
         self.position = position
-        self.formula = formula
+        self.kind = kind
+        self.node = node
         self.value = value
+        self.holds = holds
 
 
 class _Setting:
-    """A house event set on a path: where, to what, and in which direction."""
+    """A setting on a path, at `position`, in `direction`: of a house event to a constant,
+    of a gate to a formula, or of a basic event or a parameter to an expression."""
 
-    __slots__ = ("position", "house", "value", "direction")
+    __slots__ = ("position", "kind", "target", "value", "direction")
 
-    def __init__(self, position: int, house: _Element, value: bool, direction: str) -> None:
+    def __init__(self, position: int, kind: str, target: _Element, value: Any,
+                 direction: str) -> None:
         self.position = position
-        self.house = house
+        self.kind = kind
+        self.target = target
         self.value = value
         self.direction = direction
 
 
+# The settings in force at an item: (kind, target, value) per target, sorted.
+type _Key = tuple[tuple[str, _Element, Any], ...]
+
+
 class _Path:
     """A path being walked: the states of the functional events so far, what it has
-    collected, the house events it has set; and, once it ends, its sequence."""
+    collected, its settings; and, once it ends, its sequence."""
 
     def __init__(self) -> None:
         self.states: dict[str, str] = {}
@@ -2017,30 +2079,39 @@ class _Path:
         other.settings = list(self.settings)
         return other
 
-    def house(self, position: int) -> tuple[tuple[_Element, bool], ...]:
-        """The house events set at the item at `position`: a setting applies forwards to
+    def environment(self, position: int) -> _Key:
+        """The settings in force at the item at `position`: a setting applies forwards to
         the items collected after it, backwards to those before it, or both, the last
         applying setting on the path deciding."""
-        values: dict[_Element, bool] = {}
+        values: dict[tuple[str, _Element], Any] = {}
         for s in self.settings:
             forwards = s.direction in ("forward", "both") and s.position <= position
             backwards = s.direction in ("backward", "both") and s.position > position
             if forwards or backwards:
-                values[s.house] = s.value
-        return tuple(sorted(values.items(), key=lambda kv: kv[0].path))
+                values[s.kind, s.target] = s.value
+        return tuple(sorted(((kind, target, value) for (kind, target), value in
+                             values.items()), key=lambda t: (t[0], t[1].path)))
+
+
+def _settings_of(key: _Key, kind: str) -> dict[_Element, Any]:
+    return {target: value for k, target, value in key if k == kind}
 
 
 class _Program:
-    """The program of an event tree for one initiating event, or for none."""
+    """The program of an event tree for one initiating event, or for none, in one phase
+    of an alignment, or in none."""
 
-    def __init__(self, tree: _Tree, initiating: str | None) -> None:
+    def __init__(self, tree: _Tree, initiating: str | None,
+                 phase: tuple[str, float, ET.Element] | None = None) -> None:
         self.tree = tree
         self.initiating = initiating
+        self.phase = phase
         self.paths: list[_Path] = []
         self.name = ""
         self.logic = ""
-        # whether its paths read drawn parameters, which its subroutine then takes
+        # whether its subroutine reads the drawn parameters, and is a PP
         self.reads = False
+        self.pp = False
 
 
 class _EventTrees:
@@ -2051,14 +2122,17 @@ class _EventTrees:
         self.model = writer.model
         self.source = writer.model.source
         self.programs: list[_Program] = []
+        self.phased: dict[str, list[_Program]] = {}      # per alignment, its programs
         self.records: dict[str, tuple[str, list[str], dict[str, str]]] = {}
+        self.phases: dict[str, tuple[str, list[tuple[str, float, ET.Element]]]] = {}
         self._active: list[tuple[str, str]] = []
-        # the expressions met on paths whose values are computed in a subroutine of the
-        # sequences, and where they are read from
+        # the expressions met on paths, computed in the subroutines of the sequences, and
+        # where they are read from
         self.expressions: list[tuple[ET.Element, _Container]] = []
 
     def reads(self) -> list[_Element]:
-        """The drawn parameters that the expressions met on the paths read."""
+        """The drawn parameters that the expressions met on the paths read, and those the
+        initiating events collect."""
         found: list[_Element] = []
         ex = self.writer.expressions
         for node, inside in self.expressions:
@@ -2067,7 +2141,7 @@ class _EventTrees:
                     found.append(q)
         return found
 
-    # initiating events ---------------------------------------------------------------------
+    # initiating events and alignments ---------------------------------------------------------
 
     def _groups_of(self, name: str) -> set[str]:
         """`name` and every initiating event group holding it, at any depth."""
@@ -2100,9 +2174,33 @@ class _EventTrees:
                 return self.model.trees[tree]
         return None
 
+    def _alignments(self) -> None:
+        """The phases of each alignment, with time fractions summing to 1."""
+        for name, node in self.model.named["define-alignment"].items():
+            phases = []
+            for phase in _parts(node):
+                at = self.source.at(phase)
+                if phase.tag != "define-phase" or not phase.get("name"):
+                    raise ValueError(f"{at}: an alignment holds named phases")
+                try:
+                    fraction = float(phase.get("time-fraction", ""))
+                except ValueError:
+                    raise ValueError(f"{at}: phase {phase.get('name')!r} has no time "
+                                     "fraction") from None
+                if not 0.0 <= fraction <= 1.0:
+                    raise ValueError(f"{at}: the time fraction {fraction!r} is not within "
+                                     "[0, 1]")
+                phases.append((phase.get("name", ""), fraction, phase))
+            total = math.fsum(f for _, f, _ in phases)
+            if not phases or abs(total - 1.0) > 1e-9:
+                raise ValueError(f"{self.source.at(node)}: the time fractions of the phases "
+                                 f"of alignment {name!r} sum to {total!r}, not 1")
+            self.phases[name] = ("", phases)
+
     def plan(self) -> None:
         """Every program, its paths walked, and the gates they read marked as read from
         outside their fault trees."""
+        self._alignments()
         used: set[str] = set()
         for initiating in self.model.named["define-initiating-event"]:
             tree = self._tree_of(initiating)
@@ -2112,17 +2210,33 @@ class _EventTrees:
         for tree in self.model.trees.values():
             if tree.name not in used:
                 self.programs.append(_Program(tree, None))
-        for program in self.programs:
+        for alignment, (_, phases) in self.phases.items():
+            self.phased[alignment] = [_Program(p.tree, p.initiating, phase)
+                                      for p in self.programs for phase in phases]
+        for program in self.programs + [p for ps in self.phased.values() for p in ps]:
             program.paths = self._walk(program)
             for path in program.paths:
                 for item in path.items:
-                    if item.formula is not None:
-                        self._mark(item.formula)
+                    if item.kind == "formula":
+                        assert item.node is not None
+                        self._mark(item.node)
+                for setting in path.settings:
+                    if setting.kind == "gate":
+                        self._mark(setting.value)
             node = self._initiating_node(program)
             if node is not None:
                 for part in _parts(node):
                     if part.tag in ("gate", "basic-event"):
                         self._mark(part)
+                    elif part.tag == "parameter":
+                        self.expressions.append((part, self.model.root))
+        for _, phases in self.phases.values():
+            for _, _, phase in phases:
+                path = _Path()
+                self._instructions(None, _parts(phase), [path], set(), "phase")
+                for setting in path.settings:
+                    if setting.kind == "gate":
+                        self._mark(setting.value)
 
     def _initiating_node(self, program: _Program) -> ET.Element | None:
         if program.initiating is None:
@@ -2143,8 +2257,16 @@ class _EventTrees:
     def _walk(self, program: _Program) -> list[_Path]:
         names = (self._groups_of(program.initiating) if program.initiating is not None
                  else set())
+        start = [_Path()]
+        if program.phase is not None:
+            ended = self._instructions(program.tree, _parts(program.phase[2]), start, names,
+                                       "phase")
+            start = [path for path, _ in ended]
         assert program.tree.initial is not None
-        return self._branch(program.tree, program.tree.initial, _Path(), names)
+        out = []
+        for path in start:
+            out += self._branch(program.tree, program.tree.initial, path, names)
+        return out
 
     def _branch(self, tree: _Tree, node: ET.Element, path: _Path,
                 initiating: set[str]) -> list[_Path]:
@@ -2153,9 +2275,15 @@ class _EventTrees:
         if not parts or parts[-1].tag not in ("fork", "sequence", "branch"):
             raise ValueError(f"{self.source.at(node)}: a branch ends with a fork, a sequence "
                              "or a branch")
-        link = self._instructions(tree, parts[:-1], path, initiating, in_sequence=False)
-        assert link is None
-        end = parts[-1]
+        out = []
+        for walked, link in self._instructions(tree, parts[:-1], [path], initiating,
+                                               "branch"):
+            assert link is None
+            out += self._end(tree, parts[-1], walked, initiating)
+        return out
+
+    def _end(self, tree: _Tree, end: ET.Element, path: _Path,
+             initiating: set[str]) -> list[_Path]:
         at = self.source.at(end)
         if end.tag == "fork":
             event = end.get("functional-event", "")
@@ -2181,17 +2309,21 @@ class _EventTrees:
             (t for t in self.model.trees.values() if name in t.sequences), None)
         if owner is None:
             raise ValueError(f"{at}: no event tree defines the sequence {name!r}")
-        link = self._instructions(owner, _parts(owner.sequences[name]), path, initiating,
-                                  in_sequence=True)
-        if link is None:
-            path.sequence = name
-            return [path]
-        if link not in self.model.trees:
-            raise ValueError(f"{at}: sequence {name!r} links to no event tree {link!r}")
-        linked = self.model.trees[link]
-        assert linked.initial is not None
-        return self._entered((link, "tree"), at, lambda: self._branch(
-            linked, linked.initial, path, initiating))      # type: ignore[arg-type]
+        out = []
+        for walked, link in self._instructions(owner, _parts(owner.sequences[name]), [path],
+                                               initiating, "sequence"):
+            if link is None:
+                walked.sequence = name
+                out.append(walked)
+                continue
+            if link not in self.model.trees:
+                raise ValueError(f"{at}: sequence {name!r} links to no event tree {link!r}")
+            linked = self.model.trees[link]
+            assert linked.initial is not None
+            begin: ET.Element = linked.initial
+            out += self._entered((link, "tree"), at, lambda: self._branch(
+                linked, begin, walked, initiating))
+        return out
 
     def _entered(self, key: tuple[str, str], at: str, walk: Callable[[], Any]) -> Any:
         """`walk()`, refused where it enters `key` while walking it already."""
@@ -2204,111 +2336,161 @@ class _EventTrees:
         finally:
             self._active.pop()
 
-    def _instructions(self, tree: _Tree, nodes: list[ET.Element], path: _Path,
-                      initiating: set[str], in_sequence: bool) -> str | None:
-        """Nothing, having applied the instructions `nodes` to `path`; or the name of the
-        event tree a sequence links to, with which the path continues."""
-        ex = self.writer.expressions
-        for i, node in enumerate(nodes):
-            at = self.source.at(node)
-            tag = node.tag
-            if tag == "collect-formula":
-                parts = _parts(node)
-                if len(parts) != 1:
-                    raise ValueError(f"{at}: collect-formula holds one formula")
-                path.items.append(_Item(len(path.items), formula=parts[0]))
-            elif tag == "collect-expression":
-                if ex.depends(_single_expression(node, self.source), self.model.root):
-                    raise ValueError(f"{at}: a collected expression of drawn values is not "
-                                     "read yet")
-                ex.path = (initiating, path.states)
-                try:
-                    value = ex.value(_single_expression(node, self.source), self.model.root,
-                                     "collected")
-                finally:
-                    ex.path = None
-                if isinstance(value, _Variable):
-                    raise ValueError(f"{at}: a collected expression of drawn values is not "
-                                     "read yet")
-                if isinstance(value, bool) or not 0.0 <= value <= 1.0:
-                    raise ValueError(f"{at}: the collected expression has the value "
-                                     f"{value!r}, not a probability")
-                path.items.append(_Item(len(path.items), value=float(value)))
-            elif tag == "set-house-event":
-                house = self.model.resolve(node.get("name", ""), "event", self.model.root,
-                                           node)
-                if house.kind != "house-event":
-                    raise ValueError(f"{at}: {house.shown()} is not a house event")
-                parts = _parts(node)
-                if len(parts) != 1 or parts[0].tag not in ("constant", "bool") or \
-                        parts[0].get("value") not in ("true", "false"):
-                    raise ValueError(f"{at}: set-house-event holds the constant true or false")
-                direction = node.get("direction", "forward")
-                if direction not in ("forward", "backward", "both"):
-                    raise ValueError(f"{at}: the direction {direction!r} is none of forward, "
-                                     "backward and both")
-                path.settings.append(_Setting(len(path.items), house,
-                                              parts[0].get("value") == "true", direction))
-            elif tag in ("set-gate", "set-basic-event", "set-parameter"):
-                raise ValueError(f"{at}: {tag} is not read yet")
-            elif tag == "if":
-                parts = _parts(node)
-                if len(parts) not in (2, 3):
-                    raise ValueError(f"{at}: if holds a condition and one or two "
-                                     "instructions")
-                if ex.depends(parts[0], self.model.root):
-                    raise ValueError(f"{at}: a condition on drawn values is not read yet")
-                ex.path = (initiating, path.states)
-                try:
-                    condition = ex.value(parts[0], self.model.root, "condition")
-                finally:
-                    ex.path = None
-                if isinstance(condition, _Variable):
-                    raise ValueError(f"{at}: a condition on drawn values is not read yet")
-                chosen = parts[1] if condition else (parts[2] if len(parts) == 3 else None)
-                if chosen is not None:
-                    link = self._instructions(tree, [chosen], path, initiating, in_sequence)
-                    if link is not None:
-                        return self._last(link, nodes, i, at)
-            elif tag == "block":
-                link = self._instructions(tree, _parts(node), path, initiating, in_sequence)
+    def _instructions(self, tree: _Tree | None, nodes: list[ET.Element],
+                      paths: list[_Path], initiating: set[str], where: str
+                      ) -> list[tuple[_Path, str | None]]:
+        """The paths that `paths` become under the instructions `nodes`, each with the
+        event tree a sequence links to, with which it continues, or None.  A condition on
+        drawn values splits a path in two, guarded by it holding and failing.  `where` is
+        ``"branch"``, ``"sequence"`` or ``"phase"``."""
+        current: list[tuple[_Path, str | None]] = [(p, None) for p in paths]
+        for node in nodes:
+            following: list[tuple[_Path, str | None]] = []
+            for path, link in current:
                 if link is not None:
-                    return self._last(link, nodes, i, at)
-            elif tag == "rule":
-                name = node.get("name", "")
-                rule = self.model.named["define-rule"].get(name)
-                if rule is None:
-                    raise ValueError(f"{at}: no rule named {name!r}")
-                body = _parts(rule)
-                link = self._entered(("rules", name), at, lambda: self._instructions(
-                    tree, body, path, initiating, in_sequence))
-                if link is not None:
-                    return self._last(link, nodes, i, at)
-            elif tag == "event-tree":
-                if not in_sequence:
-                    raise ValueError(f"{at}: a link to an event tree is an instruction of a "
-                                     "sequence")
-                return self._last(node.get("name", ""), nodes, i, at)
-            else:
-                raise ValueError(f"{at}: {tag!r} is not an instruction of the format")
-        return None
+                    raise ValueError(f"{self.source.at(node)}: instructions follow a link to "
+                                     "an event tree")
+                following += self._instruction(tree, node, path, initiating, where)
+            current = following
+        return current
 
-    @staticmethod
-    def _last(link: str, nodes: list[ET.Element], i: int, at: str) -> str:
-        if i != len(nodes) - 1:
-            raise ValueError(f"{at}: instructions follow a link to an event tree")
-        return link
+    def _instruction(self, tree: _Tree | None, node: ET.Element, path: _Path,
+                     initiating: set[str], where: str) -> list[tuple[_Path, str | None]]:
+        ex = self.writer.expressions
+        root = self.model.root
+        at = self.source.at(node)
+        tag = node.tag
+        if tag in ("collect-formula", "collect-expression") and where == "phase":
+            raise ValueError(f"{at}: a phase sets house events, gates, basic events and "
+                             "parameters; it collects nothing")
+        if tag == "collect-formula":
+            parts = _parts(node)
+            if len(parts) != 1:
+                raise ValueError(f"{at}: collect-formula holds one formula")
+            path.items.append(_Item(len(path.items), "formula", node=parts[0]))
+            return [(path, None)]
+        if tag == "collect-expression":
+            expression = _single_expression(node, self.source)
+            if ex.depends(expression, root) or self._reads_settings(expression, path):
+                self.expressions.append((expression, root))
+                path.items.append(_Item(len(path.items), "expression", node=expression))
+                return [(path, None)]
+            value = self._decided(expression, path, initiating)
+            if isinstance(value, bool) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"{at}: the collected expression has the value {value!r}, "
+                                 "not a probability")
+            path.items.append(_Item(len(path.items), "value", value=float(value)))
+            return [(path, None)]
+        if tag in ("set-house-event", "set-gate", "set-basic-event", "set-parameter"):
+            path.settings.append(self._setting(node, path))
+            return [(path, None)]
+        if tag == "if":
+            parts = _parts(node)
+            if len(parts) not in (2, 3):
+                raise ValueError(f"{at}: if holds a condition and one or two instructions")
+            condition = parts[0]
+            if ex.depends(condition, root) or self._reads_settings(condition, path):
+                self.expressions.append((condition, root))
+                out = []
+                for holds, chosen in ((True, parts[1]),
+                                      (False, parts[2] if len(parts) == 3 else None)):
+                    branch = path.copy()
+                    branch.items.append(_Item(len(branch.items), "guard", node=condition,
+                                              holds=holds))
+                    out += (self._instructions(tree, [chosen], [branch], initiating, where)
+                            if chosen is not None else [(branch, None)])
+                return out
+            chosen = parts[1] if self._decided(condition, path, initiating) else (
+                parts[2] if len(parts) == 3 else None)
+            if chosen is None:
+                return [(path, None)]
+            return self._instructions(tree, [chosen], [path], initiating, where)
+        if tag == "block":
+            return self._instructions(tree, _parts(node), [path], initiating, where)
+        if tag == "rule":
+            name = node.get("name", "")
+            rule = self.model.named["define-rule"].get(name)
+            if rule is None:
+                raise ValueError(f"{at}: no rule named {name!r}")
+            body = _parts(rule)
+            return self._entered(("rules", name), at, lambda: self._instructions(
+                tree, body, [path], initiating, where))
+        if tag == "event-tree":
+            if where != "sequence":
+                raise ValueError(f"{at}: a link to an event tree is an instruction of a "
+                                 "sequence")
+            return [(path, node.get("name", ""))]
+        raise ValueError(f"{at}: {tag!r} is not an instruction of the format")
+
+    def _setting(self, node: ET.Element, path: _Path) -> _Setting:
+        at = self.source.at(node)
+        kind = {"set-house-event": "house", "set-gate": "gate",
+                "set-basic-event": "event", "set-parameter": "parameter"}[node.tag]
+        group = "parameter" if kind == "parameter" else "event"
+        target = self.model.resolve(node.get("name", ""), group, self.model.root, node)
+        wanted = {"house": "house-event", "gate": "gate", "event": "basic-event",
+                  "parameter": "parameter"}[kind]
+        if target.kind != wanted:
+            raise ValueError(f"{at}: {node.tag} names {target.shown()}, not a {wanted}")
+        direction = node.get("direction", "forward")
+        if direction not in ("forward", "backward", "both"):
+            raise ValueError(f"{at}: the direction {direction!r} is none of forward, backward "
+                             "and both")
+        parts = _parts(node)
+        if len(parts) != 1:
+            raise ValueError(f"{at}: {node.tag} holds one value")
+        value: Any = parts[0]
+        if kind == "house":
+            if parts[0].tag not in ("constant", "bool") or parts[0].get("value") not in (
+                    "true", "false"):
+                raise ValueError(f"{at}: set-house-event holds the constant true or false")
+            value = parts[0].get("value") == "true"
+        elif kind == "event" and target.ccf is not None:
+            raise ValueError(f"{at}: {target.shown()} is a member of common cause group "
+                             f"{target.ccf.name!r}, whose probability the group gives")
+        elif kind in ("event", "parameter"):
+            self.expressions.append((parts[0], self.model.root))
+        return _Setting(len(path.items), kind, target, value, direction)
+
+    def _reads_settings(self, expression: ET.Element, path: _Path) -> bool:
+        """Whether `expression` reads a parameter that a setting on `path` sets, so that
+        its value is known only where the settings in force are."""
+        set_here = {s.target for s in path.settings if s.kind == "parameter"}
+        if not set_here:
+            return False
+        closure = self.writer.expressions.closure_in([expression], self.model.root)
+        return bool(closure & set_here)
+
+    def _decided(self, expression: ET.Element, path: _Path, initiating: set[str]) -> Any:
+        """The value of `expression` where it reads no drawn value: a number, decided on
+        the path by its initiating event and the states of its functional events."""
+        ex = self.writer.expressions
+        ex.path = (initiating, path.states)
+        try:
+            return ex.value(expression, self.model.root, "decided")
+        finally:
+            ex.path = None
 
     # writing ---------------------------------------------------------------------------------
 
     def name(self) -> None:
-        """The names of the programs and of the records of sequences."""
+        """The names of the programs, of the records of sequences, and of the phases."""
         names = self.writer.names
         for program in self.programs:
             base = program.initiating if program.initiating is not None else program.tree.name
             program.name = names.claim(base)
             program.logic = names.claim(base + "_sequences")
-        for program in self.programs:
+        for alignment, programs in self.phased.items():
+            for program in programs:
+                assert program.phase is not None
+                base = (program.initiating if program.initiating is not None
+                        else program.tree.name)
+                program.name = names.claim(f"{base}_{alignment}")
+                program.logic = names.claim(f"{base}_{alignment}_{program.phase[0]}"
+                                            "_sequences")
+            enum = names.claim(f"Phases_{alignment}", "class")
+            self.phases[alignment] = (enum, self.phases[alignment][1])
+        for program in self.programs + [p for ps in self.phased.values() for p in ps]:
             tree = program.tree.name
             if tree not in self.records:
                 self.records[tree] = (names.claim("Sequences_" + tree, "class"), [], {})
@@ -2321,74 +2503,75 @@ class _EventTrees:
             local = Names(reserved=("count", "index"))
             fields.update(zip(sequences, local.claim_all(sequences)))
 
-    def write(self) -> list[str]:
+    def classes(self) -> list[str]:
+        """The records of sequences, and the `Enum` of the phases of each alignment."""
         out: list[str] = []
         for record, sequences, fields in self.records.values():
             out += ["", "", f"class {record}(NamedTuple):"]
             out += [f"    {fields[s]}: Bool" for s in sequences]
+        for enum, phases in self.phases.values():
+            self.writer.expressions.uses.add("Enum")
+            listed = ", ".join(repr(name) for name, _, _ in phases)
+            out += ["", "", f"class {enum}(Enum):", f"    elements = ({listed},)"]
+        return out
+
+    def write(self) -> list[str]:
+        out: list[str] = []
         for program in self.programs:
             out += self._logic(program)
             out += self._program(program)
+        for alignment, programs in self.phased.items():
+            for program in programs:
+                out += self._logic(program)
+            out += self._aligned(alignment, programs)
         out += self._consequences()
+        out += self._frequencies()
         return out
 
     def _logic(self, program: _Program) -> list[str]:
+        """The subroutine of `program`: its sequences, from the basic events (and the
+        parameters, where its paths read drawn values)."""
         w = self.writer
         record, sequences, fields = self.records[program.tree.name]
-        local = Names(reserved=_RESERVED + ("e",) + tuple(w.names.identifiers()))
-        statements: list[str] = []
-        # the house events of each setting found on a path, and the gates read under it
-        settings: dict[tuple, str] = {}
-        gates: dict[tuple, dict[_Element, str]] = {}
-        wanted: dict[tuple, list[_Element]] = {}
-        for path in program.paths:
+        scope = _Scope(_RESERVED + ("e", "p") + tuple(w.names.identifiers()))
+        texts: dict[tuple[int, int], str] = {}
+        statements = scope.statements
+        # the items of each setting in force, the gates they read, evaluated setting by
+        # setting
+        by_key: dict[_Key, list[tuple[int, _Item]]] = {}
+        for n, path in enumerate(program.paths):
             for item in path.items:
-                if item.formula is not None:
-                    key = path.house(item.position)
-                    wanted.setdefault(key, [])
-                    self._gates_in(item.formula, wanted[key])
+                by_key.setdefault(path.environment(item.position), []).append((n, item))
         initiating = self._initiating_node(program)
+        if initiating is not None:
+            by_key.setdefault((), [])
         start: list[str] = []
-        if initiating is not None:
-            for part in _parts(initiating):
-                if part.tag in ("gate", "basic-event"):
-                    self._gates_in(part, wanted.setdefault((), []))
-        for k, (key, read) in enumerate(wanted.items()):
-            suffix = "" if k == 0 else f"_{k + 1}"
-            house = "h"
-            if w.house:
-                house = local.claim("h" + suffix, "variable")
-                overrides = dict(key)
-                values = ", ".join(
-                    f"Bool.const({overrides.get(h, _house_value(h, self.source))})"
-                    for h in w.house)
-                statements.append(f"    {house} = HouseEvents({values})")
-            settings[key] = house
-            gates[key] = {}
-            statements += w._evaluate(read, local, gates[key], house=house, suffix=suffix)
-        if initiating is not None:
-            start = self._initiating(program, initiating, local, statements, gates)
-        flips: dict[tuple[int, int], str] = {}
+        ex = w.expressions
+        for index, (key, items) in enumerate(by_key.items()):
+            wanted: list[_Element] = []
+            for _, item in items:
+                if item.kind == "formula":
+                    assert item.node is not None
+                    self._gates_in(item.node, wanted)
+            if not key and initiating is not None:
+                for part in _parts(initiating):
+                    if part.tag in ("gate", "basic-event"):
+                        self._gates_in(part, wanted)
+            with self._environment(key, wanted, scope, index) as (events, house, gates):
+                for n, item in items:
+                    texts[n, item.position] = self._item(item, gates, events, house, scope)
+                if not key and initiating is not None:
+                    start = self._initiating(program, initiating, scope, gates)
+        program.reads = scope.reads
         terms: dict[str, list[str]] = {s: [] for s in sequences}
         for n, path in enumerate(program.paths):
-            factors = list(start)
-            for item in path.items:
-                if item.formula is not None:
-                    key = path.house(item.position)
-                    factors.append(_parenthesised(w._expression(
-                        item.formula, self.model.root, gates[key], top=True,
-                        house=settings[key])))
-                else:
-                    ident = local.claim(f"collected_{len(flips) + 1}", "variable")
-                    flips[n, item.position] = ident
-                    statements.append(f"    {ident} = flip({item.value!r})")
-                    factors.append(ident)
+            factors = list(start) + [texts[n, item.position] for item in path.items]
             assert path.sequence is not None
             terms[path.sequence].append(" & ".join(factors) if factors
                                         else "Bool.const(True)")
         values = []
         for s in sequences:
-            ident = local.claim(fields[s], "variable")
+            ident = scope.names.claim(fields[s], "variable")
             if not terms[s]:
                 statements.append(f"    {ident} = Bool.const(False)")
             else:
@@ -2398,12 +2581,54 @@ class _EventTrees:
                     joined = f"({joined}) & constraints(e)"
                 statements.append(f"    {ident} = {joined}")
             values.append(ident)
+        program.pp = program.reads or scope.varies
         parameters = [a for a in w._arguments() if a.startswith("e:")]
         if program.reads:
             parameters.append("p: Parameters")
-        return (["", "", "@PP" if program.reads else "@DPP",
+        return (["", "", "@PP" if program.pp else "@DPP",
                  f"def {program.logic}({', '.join(parameters)}) -> {record}:"]
                 + statements + [f"    return {record}({', '.join(values)})"])
+
+    def _item(self, item: _Item, gates: dict[_Element, str], events: str, house: str,
+              scope: _Scope) -> str:
+        """The source text of the factor `item` contributes, under the setting in force."""
+        w = self.writer
+        if item.kind == "formula":
+            assert item.node is not None
+            return _parenthesised(w._expression(item.node, self.model.root, gates, top=True,
+                                                events=events, house=house))
+        if item.kind == "value":
+            ident = scope.names.claim(f"collected_{len(scope.statements) + 1}", "variable")
+            scope.statements.append(f"    {ident} = flip({item.value!r})")
+            return ident
+        assert item.node is not None
+        value = w.expressions.value(item.node, self.model.root, "collected")
+        at = self.source.at(item.node)
+        if item.kind == "expression":
+            low, high = _bounds(value)
+            if (isinstance(value, _Variable) and value.boolean) or not (
+                    0.0 <= low and high <= 1.0):
+                raise ValueError(f"{at}: the collected expression has the range "
+                                 f"[{low}, {high}], not within [0, 1]")
+            ident = scope.names.claim(f"collected_{len(scope.statements) + 1}", "variable")
+            scope.statements.append(f"    {ident} = flip({_argument(value)})")
+            scope.varies = True
+            return ident
+        # a guard: the condition, or its negation
+        if isinstance(value, _Variable):
+            if not value.boolean:
+                raise ValueError(f"{at}: a condition that is not a truth value")
+            text = value.operand()
+        else:
+            text = "Bool.const(True)" if value else "Bool.const(False)"
+        return text if item.holds else f"~{_parenthesised(text)}"
+
+    def _environment(self, key: _Key, wanted: list[_Element], scope: _Scope, index: int):
+        """A context in which `scope` holds the settings `key`: the parameters they set
+        and those computed from them, the basic events they change drawn again, their house
+        events, and the gates `wanted` computed under them; it gives the names of the
+        records of basic and house events and of each gate."""
+        return _Environment(self, key, wanted, scope, index)
 
     def _gates_in(self, formula: ET.Element, found: list[_Element]) -> None:
         if formula.tag in _EVENTS or formula.tag == "event":
@@ -2414,9 +2639,8 @@ class _EventTrees:
         for child in _parts(formula):
             self._gates_in(child, found)
 
-    def _initiating(self, program: _Program, node: ET.Element, local: Names,
-                    statements: list[str], gates: dict[tuple, dict[_Element, str]]
-                    ) -> list[str]:
+    def _initiating(self, program: _Program, node: ET.Element, scope: _Scope,
+                    gates: dict[_Element, str]) -> list[str]:
         """The factors every sequence of `program` has from its initiating event `node`:
         its collected basic event or gate, or the consequences it stands for."""
         w = self.writer
@@ -2424,7 +2648,8 @@ class _EventTrees:
         for part in _parts(node):
             at = self.source.at(part)
             if part.tag in ("gate", "basic-event"):
-                out.append(w._expression(part, self.model.root, gates.get((), {}), top=True))
+                out.append(_parenthesised(w._expression(part, self.model.root, gates,
+                                                        top=True)))
             elif part.tag in ("consequence", "consequence-group"):
                 ended = []
                 for initiating, sequence in self._consequences_of(part):
@@ -2433,10 +2658,13 @@ class _EventTrees:
                     if upstream is None or upstream is program:
                         raise ValueError(f"{at}: the consequence's initiating event "
                                          f"{initiating!r} has no event tree of its own")
-                    record = local.claim(upstream.logic + "_value", "variable")
-                    if f"    {record} =" not in "".join(statements):
+                    record = scope.names.claim(upstream.logic + "_value", "variable")
+                    if not any(line.startswith(f"    {record} =")
+                               for line in scope.statements):
                         arguments = ", ".join(self._inputs(upstream))
-                        statements.append(f"    {record} = {upstream.logic}({arguments})")
+                        scope.statements.append(f"    {record} = {upstream.logic}"
+                                                f"({arguments})")
+                        scope.reads = scope.reads or upstream.reads
                     fields = self.records[upstream.tree.name][2]
                     ended.append(f"{record}.{fields[sequence]}")
                 out.append(_parenthesised(" | ".join(ended)))
@@ -2468,20 +2696,79 @@ class _EventTrees:
         return self._entered(("consequence groups", name), at, lambda: [
             pair for member in _parts(definition) for pair in self._consequences_of(member)])
 
-    def _program(self, program: _Program) -> list[str]:
-        w = self.writer
-        record = self.records[program.tree.name][0]
-        out = ["", "", "@PP" if w.pp else "@DPP", f"def {program.name}() -> {record}:"]
-        out += w.draws()
-        out.append(f"    return {program.logic}({', '.join(self._inputs(program))})")
-        return out
-
     def _inputs(self, program: _Program) -> list[str]:
         """The records the subroutine of `program` takes: the basic events, and the
         parameters where its paths read drawn values."""
         out = ["e"] if self.writer.basic else []
         if program.reads:
             out.append("p")
+        return out
+
+    def _program(self, program: _Program) -> list[str]:
+        w = self.writer
+        record = self.records[program.tree.name][0]
+        out = ["", "", "@PP" if w.pp or program.pp else "@DPP",
+               f"def {program.name}() -> {record}:"]
+        out += w.draws()
+        out.append(f"    return {program.logic}({', '.join(self._inputs(program))})")
+        return out
+
+    def _aligned(self, alignment: str, programs: list[_Program]) -> list[str]:
+        """Per program of `alignment`'s phases' event tree and initiating event, the
+        program drawing the phase with the time fractions and each sequence in it."""
+        w = self.writer
+        enum, phases = self.phases[alignment]
+        out = []
+        by_base: dict[tuple[str, str | None], list[_Program]] = {}
+        for program in programs:
+            by_base.setdefault((program.tree.name, program.initiating), []).append(program)
+        for group in by_base.values():
+            record, sequences, fields = self.records[group[0].tree.name]
+            body = list(w.draws())
+            fractions = ", ".join(repr(f) for _, f, _ in phases)
+            body.append(f"    phase = {enum}.random([{fractions}])")
+            local = Names(reserved=_RESERVED + ("e", "p", "phase"))
+            held = []
+            for program in group:
+                ident = local.claim(f"in_{program.phase[0]}"  # type: ignore[index]
+                                    , "variable")
+                body.append(f"    {ident} = {program.logic}"
+                            f"({', '.join(self._inputs(program))})")
+                held.append((program.phase[0], ident))       # type: ignore[index]
+            values = []
+            for s in sequences:
+                cases = ", ".join(f"{name!r}: {ident}.{fields[s]}" for name, ident in held)
+                values.append(f"phase.match({{{cases}}})")
+            pp = w.pp or any(p.pp for p in group)
+            out += (["", "", "@PP" if pp else "@DPP",
+                     f"def {group[0].name}() -> {record}:"] + body
+                    + [f"    return {record}({', '.join(values)})"])
+        return out
+
+    def aligned_top(self, g: _Element, name: str) -> list[str]:
+        """Per alignment, the program drawing the phase and the top event `g` in it."""
+        w = self.writer
+        out = []
+        for alignment, (enum, phases) in self.phases.items():
+            scope = _Scope(_RESERVED + ("e", "p", "phase") + tuple(w.names.identifiers()))
+            body = list(w.draws())
+            fractions = ", ".join(repr(f) for _, f, _ in phases)
+            scope.statements.append(f"    phase = {enum}.random([{fractions}])")
+            held = []
+            for index, (phase, _, node) in enumerate(phases):
+                path = _Path()
+                self._instructions(None, _parts(node), [path], set(), "phase")
+                key = path.environment(0)
+                with self._environment(key, [g], scope, index + 1) as (_, _, gates):
+                    held.append((phase, gates[g]))
+            cases = ", ".join(f"{phase!r}: {ident}" for phase, ident in held)
+            result = f"phase.match({{{cases}}})"
+            if w.constrained:
+                result = f"{result} & constraints(e)"
+            claimed = w.names.claim(f"{name}_{alignment}")
+            pp = w.pp or scope.varies
+            out += (["", "", "@PP" if pp else "@DPP", f"def {claimed}() -> Bool:"] + body
+                    + scope.statements + [f"    return {result}"])
         return out
 
     def _consequences(self) -> list[str]:
@@ -2499,16 +2786,169 @@ class _EventTrees:
                 fields = self.records[program.tree.name][2]
                 name = w.names.claim(f"{group}_{initiating}")
                 ends = [f"sequences.{fields[s]}" for i, s in pairs if i == initiating]
-                out += ["", "", "@PP" if w.pp else "@DPP", f"def {name}() -> Bool:",
+                out += ["", "", "@PP" if w.pp or program.pp else "@DPP",
+                        f"def {name}() -> Bool:",
                         f"    sequences = {program.name}()",
                         f"    return {' | '.join(dict.fromkeys(ends))}"]
         return out
 
+    def _frequencies(self) -> list[str]:
+        """A program per initiating event collecting a parameter, its frequency."""
+        w = self.writer
+        ex = w.expressions
+        out = []
+        for initiating, node in self.model.named["define-initiating-event"].items():
+            for part in _parts(node):
+                if part.tag != "parameter":
+                    continue
+                element = self.model.resolve(part.get("name", ""), "parameter",
+                                             self.model.root, part)
+                name = w.names.claim(f"frequency_{initiating}")
+                ex.uses.add("Real")
+                w.pp = True
+                if element in w.parameter_fields:
+                    body = ["    p = parameters()",
+                            f"    return p.{w.parameter_fields[element]}"]
+                    kind = _data_type(*w.ranges[element])
+                else:
+                    value = ex.parameter(element)
+                    body = [f"    return Real.const({_argument(value)})"]
+                    kind = "Real"
+                out += ["", "", "@PP", f"def {name}() -> {kind}:"] + body
+        return out
+
+
+class _Environment:
+    """The context `_EventTrees._environment` gives."""
+
+    def __init__(self, trees: _EventTrees, key: _Key, wanted: list[_Element],
+                 scope: _Scope, index: int) -> None:
+        self.trees = trees
+        self.key = key
+        self.wanted = wanted
+        self.scope = scope
+        self.index = index
+
+    def __enter__(self) -> tuple[str, str, dict[_Element, str]]:
+        trees, scope, key = self.trees, self.scope, self.key
+        w = trees.writer
+        ex = w.expressions
+        suffix = "" if self.index == 0 else f"_{self.index + 1}"
+        root = trees.model.root
+        # parameters: the record's, those set here, and those computed from them anew
+        self.saved = (ex.scope, ex.numbers, dict(scope.parameters))
+        ex.scope = scope
+        if not scope.parameters:
+            w.prefill(scope)
+        set_here = _settings_of(key, "parameter")
+        if set_here:
+            ex.numbers = {}
+            changed = {q for q in w.model.elements("parameter")
+                       if ex.closure(q) & set(set_here)} | set(set_here)
+            for q in changed:
+                scope.parameters.pop(q, None)
+            for q, node in set_here.items():
+                value = ex.value(node, root, q.name + suffix)
+                if isinstance(value, _Variable) and value.compound:
+                    value = scope.bind(q.name + suffix, value)
+                scope.parameters[q] = value
+        # basic events set here, or read through parameters set here, drawn again
+        events_set = _settings_of(key, "event")
+        replaced: dict[_Element, str] = {}
+        for e in w.basic:
+            if e in replaced:
+                continue
+            if e.ccf is not None:
+                nodes = [_single_expression(n, trees.source)
+                         for n in [e.ccf.distribution] + e.ccf.factors]
+                if set_here and ex.closure_in(nodes, e.ccf.container) & set(set_here):
+                    replaced.update(w._group_call(e.ccf, scope, suffix or "_set"))
+                continue
+            node = events_set.get(e)
+            own = _single_expression(e.node, trees.source)
+            if node is None and not (set_here and
+                                     ex.closure_in([own], e.container) & set(set_here)):
+                continue
+            value = (ex.value(node, root, w.fields[e] + suffix + "_draw") if node is not None
+                     else ex.value(own, e.container, w.fields[e] + suffix + "_draw"))
+            ident = scope.names.claim(w.fields[e] + suffix, "variable")
+            scope.statements.append(f"    {ident} = flip({w._probability(e, value)})")
+            replaced[e] = ident
+            scope.varies = scope.varies or isinstance(value, _Variable)
+        events = "e"
+        if replaced:
+            events = scope.names.claim("e" + (suffix or "_set"), "variable")
+            changes = ", ".join(f"{w.fields[e]}={ident}" for e, ident in replaced.items())
+            scope.statements.append(f"    {events} = e._replace({changes})")
+        # house events
+        house = "h"
+        if w.house:
+            house = scope.names.claim("h" + suffix, "variable")
+            overrides = _settings_of(key, "house")
+            values = ", ".join(
+                f"Bool.const({overrides.get(h, _house_value(h, trees.source))})"
+                for h in w.house)
+            scope.statements.append(f"    {house} = HouseEvents({values})")
+        # gates: through the subroutines, or, where gates are set, one by one
+        gates: dict[_Element, str] = {}
+        set_gates = _settings_of(key, "gate")
+        if set_gates:
+            scope.statements.extend(self._inline(set_gates, gates, events, house, suffix))
+        else:
+            scope.statements.extend(w._evaluate(self.wanted, scope.names, gates,
+                                                events=events, house=house, suffix=suffix))
+        return events, house, gates
+
+    def _inline(self, set_gates: dict[_Element, ET.Element], gates: dict[_Element, str],
+                events: str, house: str, suffix: str) -> list[str]:
+        """Statements computing the gates wanted and those they read, one by one, each set
+        gate by its formula as set, read from the top of the model."""
+        trees = self.trees
+        w = trees.writer
+        root = trees.model.root
+
+        def formula(g: _Element) -> tuple[ET.Element, _Container]:
+            if g in set_gates:
+                return set_gates[g], root
+            return _single_formula(g.node, trees.source), g.container
+
+        reads: dict[_Element, list[_Element]] = {}
+        pending = list(self.wanted)
+        while pending:
+            g = pending.pop()
+            if g in reads:
+                continue
+            node, inside = formula(g)
+            found: list[_Element] = []
+            w.logic._collect(node, inside, found)
+            reads[g] = [r for r in found if r.kind == "gate"]
+            pending += reads[g]
+        loop = _cycle_among(list(reads), reads)
+        if loop is not None:
+            raise ValueError("the gates set on a path depend on each other in a loop: "
+                             + " -> ".join(repr(".".join(g.path)) for g in loop))
+        keys = {g: ".".join(g.path) for g in reads}
+        by_key = {k: g for g, k in keys.items()}
+        out = []
+        for k in topological_order(list(by_key), {keys[g]: [keys[r] for r in reads[g]]
+                                                   for g in reads}):
+            g = by_key[k]
+            gates[g] = self.scope.names.claim("_".join(g.path) + suffix, "variable")
+            node, inside = formula(g)
+            text = w._expression(node, inside, gates, top=True, events=events, house=house)
+            out.append(f"    {gates[g]} = {text}")
+        return out
+
+    def __exit__(self, *exc: object) -> None:
+        ex = self.trees.writer.expressions
+        ex.scope, ex.numbers, parameters = self.saved
+        self.scope.parameters.clear()
+        self.scope.parameters.update(parameters)
+
 
 def _with_name(node: ET.Element, tag: str) -> ET.Element:
     """A reference element `tag` naming the definition `node`."""
-    reference = ET.Element(tag, {"name": node.get("name", "")})
-    return reference
+    return ET.Element(tag, {"name": node.get("name", "")})
 
 
 # The built-ins of the format that a generated module defines where it computes them from

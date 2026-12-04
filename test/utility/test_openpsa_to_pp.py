@@ -557,18 +557,23 @@ def _collect(gate: str, negated: bool = False) -> str:
            "</collect-formula>"
 
 
-def _sequences(text: str, program: str, **kwargs) -> dict[str, float]:
-    """The probability of each sequence of the program `program` of the model `text`."""
-    from pylea import DPP, Bool
+def _sequences(text: str, program: str, method: str = "exact", **kwargs) -> dict:
+    """The probability of each sequence of the program `program` of the model `text`, by
+    `method`: floats, or estimates with intervals for a sampling method."""
+    from pylea import DPP, PP, Bool
     module = _module(text, **kwargs)
     out = {}
     names = [f for f in module if f.startswith("Sequences_")]
     fields = module[names[0]]._fields
+    kind = PP if isinstance(module[program], PP) else DPP
     for field in fields:
-        @DPP
         def ends() -> Bool:
             return getattr(module[program](), field)
-        out[field] = float(prob(ends, method="exact"))
+        ends = kind(ends)
+        if method == "exact":
+            out[field] = float(prob(ends, method="exact"))
+        else:
+            out[field] = prob(ends, rel_err=0.02, seed=0, max_time=60)
     return out
 
 
@@ -732,3 +737,145 @@ def test_substitutions_constrain_every_sequence():
 def test_ill_formed_event_trees_are_refused(body, match):
     with pytest.raises(ValueError, match=match):
         openpsa_to_python_text(_model(SYSTEMS, _simple_tree(body)))
+
+
+# -- settings of gates, basic events and parameters; conditions; alignments ----------------
+
+def _two_paths(one: str, two: str) -> str:
+    return _simple_tree(f"""
+      <fork functional-event="F">
+        <path state="one">{one}<sequence name="S1"/></path>
+        <path state="two">{two}<sequence name="S2"/></path>
+      </fork>""")
+
+
+def test_a_gate_set_on_a_path_is_read_with_its_formula_as_set():
+    text = _model(SYSTEMS, _two_paths(
+        _collect("FT_F"),
+        '<set-gate name="FT_F.top"><and><basic-event name="f"/><basic-event name="g"/></and>'
+        f'</set-gate>{_collect("FT_F")}'))
+    sequences = _sequences(text, "ET")
+    assert sequences["S1"] == pytest.approx(F, rel=1e-12)
+    assert sequences["S2"] == pytest.approx(F * G, rel=1e-12)
+
+
+def test_a_basic_event_set_on_a_path_is_its_own_coin_flip_with_the_new_probability():
+    text = _model(SYSTEMS, _two_paths(
+        _collect("FT_F"),
+        '<set-basic-event name="f"><float value="0.5"/></set-basic-event>'
+        f'{_collect("FT_F")}{_collect("FT_G")}'))
+    sequences = _sequences(text, "ET")
+    assert sequences["S1"] == pytest.approx(F, rel=1e-12)
+    assert sequences["S2"] == pytest.approx(0.5 * G, rel=1e-12)
+
+
+def test_a_parameter_set_on_a_path_changes_the_basic_events_computed_from_it():
+    text = _model(_tree(_be("a")), """
+      <model-data>
+        <define-parameter name="rate"><float value="1e-3"/></define-parameter>
+        <define-parameter name="twice"><mul><float value="2"/><parameter name="rate"/></mul>
+        </define-parameter>
+        <define-basic-event name="a"><exponential><parameter name="twice"/>
+          <float value="24"/></exponential></define-basic-event>
+      </model-data>""", _two_paths(
+        '<collect-formula><basic-event name="a"/></collect-formula>',
+        '<set-parameter name="rate"><float value="1e-2"/></set-parameter>'
+        '<collect-formula><basic-event name="a"/></collect-formula>'))
+    sequences = _sequences(text, "ET")
+    assert sequences["S1"] == pytest.approx(-math.expm1(-2e-3 * 24), rel=1e-12)
+    assert sequences["S2"] == pytest.approx(-math.expm1(-2e-2 * 24), rel=1e-12)
+
+
+def test_a_drawn_parameter_set_on_a_path_is_drawn_again():
+    data = """<model-data>
+        <define-parameter name="p"><beta-deviate><float value="2"/><float value="8"/>
+          </beta-deviate></define-parameter>
+        <define-basic-event name="a"><parameter name="p"/></define-basic-event>
+        <define-basic-event name="b"><parameter name="p"/></define-basic-event>
+      </model-data>"""
+    text = _model(_tree(_be("a")), data, _simple_tree(
+        '<collect-formula><basic-event name="a"/></collect-formula>'
+        '<set-parameter name="p"><beta-deviate><float value="2"/><float value="8"/>'
+        '</beta-deviate></set-parameter>'
+        '<collect-formula><basic-event name="b"/></collect-formula><sequence name="S1"/>',
+        sequences="S1"))
+    # a reads p, b reads a new draw: E[p] E[p'], not E[p**2]
+    assert _sequences(text, "ET", deviates="drawn")["S1"] == pytest.approx(0.2 * 0.2,
+                                                                           rel=1e-12)
+
+
+def test_a_condition_on_a_drawn_value_splits_the_path_by_it():
+    from scipy.stats import beta
+    text = _model(SYSTEMS, """<model-data><define-parameter name="p"><beta-deviate>
+        <float value="2"/><float value="2"/></beta-deviate></define-parameter></model-data>""",
+                  _simple_tree(f"""
+        <if><lt><parameter name="p"/><float value="0.3"/></lt>{_collect('FT_F')}
+          {_collect('FT_G')}</if><sequence name="S1"/>""", sequences="S1"))
+    below = beta.cdf(0.3, 2, 2)
+    estimate = _sequences(text, "ET", method="auto", deviates="drawn")["S1"]
+    assert estimate.low <= below * F + (1 - below) * G <= estimate.high
+
+
+def test_a_collected_expression_of_a_drawn_value_is_a_coin_flip_of_it():
+    text = _model(SYSTEMS, """<model-data><define-parameter name="p"><beta-deviate>
+        <float value="2"/><float value="8"/></beta-deviate></define-parameter></model-data>""",
+                  _simple_tree('<collect-expression><parameter name="p"/></collect-expression>'
+                               '<sequence name="S1"/>', sequences="S1"))
+    assert _sequences(text, "ET", deviates="drawn")["S1"] == pytest.approx(0.2, rel=1e-12)
+
+
+ALIGNMENT = """
+  <define-alignment name="mission">
+    <define-phase name="operation" time-fraction="0.75"/>
+    <define-phase name="maintenance" time-fraction="0.25">
+      <set-house-event name="out"><constant value="true"/></set-house-event>
+    </define-phase>
+  </define-alignment>"""
+
+
+def test_an_alignment_draws_its_phase_with_the_time_fractions():
+    text = _model("""
+      <define-fault-tree name="FT">
+        <define-gate name="top" role="private"><or><house-event name="out"/>
+          <basic-event name="f"/></or></define-gate>
+        <define-house-event name="out"/>
+      </define-fault-tree>""", _events(f=F), ALIGNMENT,
+                  _simple_tree(f"{_collect('FT')}<sequence name=\"S1\"/>", sequences="S1"))
+    module = _module(text)
+    assert _sequences(text, "ET_mission")["S1"] == pytest.approx(0.75 * F + 0.25,
+                                                                 rel=1e-12)
+    assert float(prob(module["top_FT_top_mission"])) == pytest.approx(0.75 * F + 0.25,
+                                                                      rel=1e-12)
+    assert float(prob(module["top_FT_top"])) == pytest.approx(F, rel=1e-12)
+
+
+def test_an_initiating_event_collecting_a_parameter_has_a_frequency_program():
+    text = _model(SYSTEMS, _simple_tree(f"{_collect('FT_F')}<sequence name=\"S1\"/>",
+                                        sequences="S1"),
+                  '<define-initiating-event name="IE" event-tree="ET">'
+                  '<parameter name="rate"/></define-initiating-event>'
+                  '<model-data><define-parameter name="rate"><float value="0.5"/>'
+                  '</define-parameter></model-data>')
+    source = openpsa_to_python_text(text)
+    assert "def frequency_IE() -> Real:\n    return Real.const(0.5)" in source
+
+
+@pytest.mark.parametrize("extra, body, match", [
+    (_group("beta-factor", ["x", "y"], _float(0.01), [(None, _float(0.1))]),
+     '<set-basic-event name="x"><float value="0.5"/></set-basic-event><sequence name="S1"/>',
+     "whose probability the group gives"),
+    ("", '<set-gate name="FT_F.top"><gate name="FT_F.top"/></set-gate>'
+         f'{_collect("FT_F")}<sequence name="S1"/>', "depend on each other in a loop"),
+])
+def test_ill_formed_settings_are_refused(extra, body, match):
+    text = _model(SYSTEMS, f'<define-fault-tree name="CCF">{extra}</define-fault-tree>'
+                  if extra else "", _simple_tree(body, sequences="S1"))
+    with pytest.raises(ValueError, match=match):
+        openpsa_to_python_text(text)
+
+
+def test_phases_that_do_not_fill_the_mission_are_refused():
+    text = _model(SYSTEMS, ALIGNMENT.replace("0.25", "0.2"), _simple_tree(
+        f"{_collect('FT_F')}<sequence name=\"S1\"/>", sequences="S1"))
+    with pytest.raises(ValueError, match="sum to 0.95, not 1"):
+        openpsa_to_python_text(text)
